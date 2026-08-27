@@ -1598,23 +1598,27 @@ Each owned file move is atomic and ordinary installer failures use the retained 
 to roll the complete set back. No cross-platform filesystem primitive can atomically
 commit several adjacent files while also preserving unrelated files in that directory;
 a force-killed installer can therefore leave a mixed set. Rerunning the installer is
-the recovery action. The Web asset contract prevents such a mixed Web shell from
-reporting readiness in the meantime.
+the recovery action.
 
 The PowerShell installer on Windows uses the same manifest format and ownership
 rules as the POSIX installer. The installed executable must remain adjacent to every
 resource bundle so the executable can locate the native Web shell without invoking
 SwiftPM's fatal missing-bundle accessor.
-The installation manifest prevents executable/bundle version skew during replacement.
-The Web bundle also carries a contract manifest containing the supported API contract
-version and SHA-256 hashes of every required script, document, stylesheet, font, and
-icon in the browser shell. The native Web host validates this manifest before binding
-or reporting readiness. A missing,
-incomplete, incompatible, or modified resource set fails startup with a typed
-installation error. The Web-resources subsection of `khoros doctor` reports the same
-path-free compatibility state and contract version without exposing the bundle
-location; other established doctor sections may still report the configured product
-paths they diagnose.
+The installation manifest prevents accidental executable/bundle ownership skew during
+replacement. Static Web files are served through a fixed route allowlist and read from
+disk for each request. Debug/source launches prefer
+`Sources/MikroKhorosWeb/Resources`, with an explicit development root available for
+local tooling; installed releases use the adjacent SwiftPM bundle. The host performs a
+small startup availability check for `index.html`, `styles.css`, and `app.js` rather
+than coupling their bytes to a compiled version or digest. A missing shell fails with
+`web.resources_missing`. The Web subsection of `khoros doctor` reports only
+`available` or `unavailable` without exposing the selected resource path.
+
+Strict browser response validation is independent from static-file availability. A
+malformed or unfamiliar JSON payload fails only the request or domain view that read
+it, retains an opaque request ID when available, and remains retryable. It never claims
+that the executable or Web assets need reinstalling and never disables unrelated Web
+views. Only loss of the loopback listener enters the global host-offline lifecycle.
 
 The foreground CLI owns process termination signals. The reusable Web server owns its
 listener, accepted channels, and request tasks, and exposes idempotent stop semantics

@@ -783,13 +783,14 @@ extension CommandExecutor {
           "use `khoros web --available-port` to let the operating system choose",
         ]
       )
-    case .invalidInstallation:
+    case .missingWebResources:
       return .runtime(
-        "web.installation_invalid",
-        "the installed Web resources are missing, incomplete, or incompatible with this khoros binary",
+        "web.resources_missing",
+        "the local Web host could not find its HTML, CSS, or JavaScript files",
         suggestions: [
-          "reinstall mikrokhoros so the executable and resource bundles are replaced together",
-          "run `khoros doctor` to confirm the Web resource contract",
+          "when developing from source, run `khoros web` from the repository root",
+          "for an installed command, install the complete mikrokhoros resource bundle",
+          "run `khoros doctor` to check Web file availability",
         ]
       )
     case .portUnavailable(let port, let listener):
@@ -1244,8 +1245,7 @@ extension CommandExecutor {
 
   private static func printWebResourceDiagnostic(_ diagnostic: WebResourceDiagnostic) {
     print("web:")
-    print("  resources: \(diagnostic.compatibility.rawValue)")
-    print("  contract_version: \(diagnostic.contractVersion.map(String.init) ?? "null")")
+    print("  resources: \(diagnostic.availability.rawValue)")
   }
 
   /// Validates every managed world and all global references without relying on

@@ -532,12 +532,13 @@ are case-sensitive. The executable record is `khoros` on macOS/Linux and
 Do not copy only `khoros.exe`: the Web resource bundle is required for a complete
 installed browser surface.
 
-The Web resource bundle contains a contract manifest with the API contract version
-and SHA-256 hashes of every required browser-shell dependency, including scripts,
-markup, styles, fonts, and icons. The native host validates
-that manifest before it reports `web: ready`; a missing, incomplete, or mismatched
-bundle fails startup with `web.installation_invalid`. `khoros doctor` reports the
-same path-free Web-resource compatibility state and contract version.
+`khoros web` is an ordinary loopback HTTP host: it reads the allowlisted HTML, CSS,
+JavaScript, fonts, and icons when the browser requests them and serves JSON APIs from
+the same process. A source build launched from the repository reads the Web source
+directory directly, so a browser reload sees frontend edits without rebuilding an
+asset manifest. An installed release falls back to the adjacent SwiftPM resource
+bundle. Missing shell files fail startup with `web.resources_missing`, and
+`khoros doctor` reports only whether those files are available.
 
 The previous PATH setup remains valid:
 

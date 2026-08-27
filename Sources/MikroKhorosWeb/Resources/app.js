@@ -12,8 +12,10 @@ const WEB_LIFECYCLE_STATES = Object.freeze({
   bootstrapping: "bootstrapping",
   ready: "ready",
   hostOffline: "hostOffline",
-  contractMismatch: "contractMismatch",
 });
+const RESPONSE_INVALID_ERROR_CODE = "responseInvalid";
+const RESPONSE_INVALID_TITLE = "Local Web response incompatible";
+const RESPONSE_INVALID_MESSAGE = "The local host returned data this page could not read. Reload; if it persists, restart khoros web.";
 // Packages remain a compatibility route, but are no longer a human-facing
 // primary destination.  Inventory is the user's object surface; package
 // storage is an implementation detail behind it.
@@ -871,7 +873,7 @@ function scheduleCommandCompletions() {
       const result = await requestWorldCommand("completions", source);
       if (sequence !== state.consoleCompletionSequence || source !== elements.worldCommandInput.value) return;
       const suggestions = validCommandSuggestions(result);
-      if (!suggestions) throw contractMismatchError();
+      if (!suggestions) throw responseInvalidError();
       renderCommandSuggestions(suggestions.filter((value) => value.value !== source));
     } catch {
       if (sequence === state.consoleCompletionSequence) closeCommandSuggestions();
@@ -953,7 +955,7 @@ async function processConsoleQueue() {
   const parts = consoleEntry();
   try {
     const result = await requestWorldCommand("execute", source);
-    if (!validCommandExecution(result)) throw contractMismatchError();
+    if (!validCommandExecution(result)) throw responseInvalidError();
     finishConsoleEntry(parts, result);
     if (result.refreshWorld && result.exitStatus === 0) {
       await loadWorld({
@@ -969,8 +971,8 @@ async function processConsoleQueue() {
         ? "Choose an available World before running a command."
         : error?.code === "hostOffline"
           ? "The local mikrokhoros host is not running."
-          : error?.code === "contractMismatch"
-            ? "The installed Web assets do not match this khoros binary. Reinstall mikrokhoros."
+          : error?.code === RESPONSE_INVALID_ERROR_CODE
+            ? RESPONSE_INVALID_MESSAGE
           : "The World command service could not complete this request.";
     finishConsoleEntry(parts, {
       displayCommand: "command request",
@@ -1208,13 +1210,6 @@ function webLifecycleCopy() {
       action: "Retry",
     };
   }
-  if (state.webLifecycle === WEB_LIFECYCLE_STATES.contractMismatch) {
-    return {
-      title: "Web assets need reinstalling",
-      message: "The installed Web assets do not match this khoros binary. Reinstall mikrokhoros.",
-      icon: "warning-circle",
-    };
-  }
   return null;
 }
 
@@ -1227,9 +1222,7 @@ function webActionError() {
   const copy = webLifecycleCopy();
   const code = state.webLifecycle === WEB_LIFECYCLE_STATES.hostOffline
     ? "hostOffline"
-    : state.webLifecycle === WEB_LIFECYCLE_STATES.contractMismatch
-      ? "contractMismatch"
-      : "notReady";
+    : "notReady";
   return webClientError(
     code,
     copy?.message || "The local Web host is still starting. Try again in a moment.",
@@ -1560,31 +1553,6 @@ function markHostOffline(requestID = null) {
   renderGlobalWebState();
 }
 
-function markContractMismatch(requestID = null) {
-  state.webLifecycleGeneration += 1;
-  state.webLifecycle = WEB_LIFECYCLE_STATES.contractMismatch;
-  state.webLifecycleRequestID = boundedRequestID(requestID);
-  purgeWebSensitiveState();
-  state.capabilities = [];
-  state.capabilitiesLoaded = false;
-  state.capabilitiesError = "contractMismatch";
-  state.capabilitiesErrorCode = null;
-  state.capabilitiesErrorRequestID = null;
-  state.controllerTranscript = [];
-  state.consoleQueue = [];
-  cancelDomainRequests();
-  cancelWebActivity();
-  clearSensitiveFields();
-  closeActiveSurface({ restoreFocus: false });
-  closeActionSheet({ restoreFocus: false });
-  closeWorldCreateDialog({ restoreFocus: false, force: true });
-  closeAgentAddDialog({ restoreFocus: false, force: true });
-  setWorldCommandAvailability(false);
-  updateWebActionAvailability();
-  renderHelpResults();
-  renderGlobalWebState();
-}
-
 async function webResponseError(
   response,
   { generation = state.webLifecycleGeneration } = {},
@@ -1605,13 +1573,12 @@ async function webResponseError(
   const status = Number(response.status) || 0;
   const publicCode = publicWebErrorCode(payload?.error)
     || (status === 503 ? "projection_unavailable" : null);
-  const clientCode = publicCode === "contract_mismatch" ? "contractMismatch" : publicCode;
+  const clientCode = publicCode === "contract_mismatch" ? RESPONSE_INVALID_ERROR_CODE : publicCode;
   const error = webClientError(
     clientCode || "request",
     webErrorMessage(status, publicCode),
     { status, requestID, publicCode },
   );
-  if (publicCode === "contract_mismatch") markContractMismatch(requestID);
   return error;
 }
 
@@ -1622,19 +1589,18 @@ async function webJSONResponse(response, { generation = state.webLifecycleGenera
     return payload;
   } catch {
     if (!webGenerationCurrent(generation)) throw staleWebResultError(generation);
-    throw contractMismatchError(
+    throw responseInvalidError(
       response.headers?.get?.("X-mikrokhoros-Request-ID"),
     );
   }
 }
 
-function contractMismatchError(requestID = null) {
+function responseInvalidError(requestID = null) {
   const error = webClientError(
-    "contractMismatch",
-    "The installed Web assets do not match this khoros binary. Reinstall mikrokhoros.",
+    RESPONSE_INVALID_ERROR_CODE,
+    RESPONSE_INVALID_MESSAGE,
     { requestID: boundedRequestID(requestID), publicCode: "contract_mismatch" },
   );
-  markContractMismatch(error.requestID);
   return error;
 }
 
@@ -1689,7 +1655,7 @@ async function requestProductDataReset(action, token = null) {
   );
   requireWebGeneration(generation);
   let payload = null;
-  try { payload = await response.json(); } catch { throw contractMismatchError(); }
+  try { payload = await response.json(); } catch { throw responseInvalidError(); }
   requireWebGeneration(generation);
   if (!response.ok) {
     const error = webClientError(
@@ -1700,7 +1666,7 @@ async function requestProductDataReset(action, token = null) {
     throw error;
   }
   if (!payload || typeof payload !== "object" || typeof payload.state !== "string") {
-    throw contractMismatchError();
+    throw responseInvalidError();
   }
   return payload;
 }
@@ -1731,7 +1697,7 @@ async function requestInventoryScopeMove(action, { objectID = null, to = null, t
   );
   requireWebGeneration(generation);
   let payload = null;
-  try { payload = await response.json(); } catch { throw contractMismatchError(); }
+  try { payload = await response.json(); } catch { throw responseInvalidError(); }
   requireWebGeneration(generation);
   if (!response.ok) {
     const error = webClientError(
@@ -1745,7 +1711,7 @@ async function requestInventoryScopeMove(action, { objectID = null, to = null, t
     throw error;
   }
   if (!payload || typeof payload !== "object" || typeof payload.state !== "string") {
-    throw contractMismatchError();
+    throw responseInvalidError();
   }
   return payload;
 }
@@ -1858,7 +1824,7 @@ async function requestWorldCreation(name) {
     || result.name.includes("\n")
     || result.name.includes("\r")
   ) {
-    throw contractMismatchError();
+    throw responseInvalidError();
   }
   return result;
 }
@@ -1903,7 +1869,7 @@ async function requestWorldAgentOptions(worldID) {
     || result.worldID !== worldID
     || !Array.isArray(result.agents)
   ) {
-    throw contractMismatchError();
+    throw responseInvalidError();
   }
   const seen = new Set();
   for (const agent of result.agents) {
@@ -1918,7 +1884,7 @@ async function requestWorldAgentOptions(worldID) {
       || !validStates.has(agent.state)
       || !isVisualIdentity(agent.visual)
     ) {
-      throw contractMismatchError();
+      throw responseInvalidError();
     }
     seen.add(agent.id);
   }
@@ -1968,7 +1934,7 @@ async function requestWorldAgentAddition(payload) {
     || !validCoordinate(result.requested)
     || !validCoordinate(result.actual)
   ) {
-    throw contractMismatchError();
+    throw responseInvalidError();
   }
   return result;
 }
@@ -2043,7 +2009,7 @@ function worldAPIPath(route = currentRoute()) {
 
 function normalizedWorldSnapshot(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw contractMismatchError();
+    throw responseInvalidError();
   }
   const allowedKeys = new Set([
     "state",
@@ -2063,7 +2029,7 @@ function normalizedWorldSnapshot(value) {
     "inventoryObjectCount",
     "availability",
   ]);
-  if (Object.keys(value).some((key) => !allowedKeys.has(key))) throw contractMismatchError();
+  if (Object.keys(value).some((key) => !allowedKeys.has(key))) throw responseInvalidError();
   const text = (candidate, maximum = 1024) => (
     typeof candidate === "string" && candidate.length <= maximum
   );
@@ -2094,7 +2060,7 @@ function normalizedWorldSnapshot(value) {
   };
   const stateValues = new Set(["available", "empty", "unavailable"]);
   if (value.notifications !== undefined && value.reports !== undefined) {
-    throw contractMismatchError();
+    throw responseInvalidError();
   }
   const notifications = Array.isArray(value.notifications)
     ? value.notifications
@@ -2112,23 +2078,23 @@ function normalizedWorldSnapshot(value) {
     || value.worlds.length > 128 || value.primaryAgents.length > 128
     || value.otherAgents.length > 128 || usingObjects.length > 256 || value.objects.length > 256
     || notifications.length > 32
-  ) throw contractMismatchError();
+  ) throw responseInvalidError();
 
   const worldIDs = new Set();
   if (!value.worlds.every((world) => (
     world && typeof world === "object" && !Array.isArray(world)
     && isExactID(world.id) && string(world.name, 128) && typeof world.isCurrent === "boolean"
     && !worldIDs.has(world.id) && (worldIDs.add(world.id) || true)
-  ))) throw contractMismatchError();
-  if (value.currentWorldID && !worldIDs.has(value.currentWorldID)) throw contractMismatchError();
-  if (value.selectedWorldID && !worldIDs.has(value.selectedWorldID)) throw contractMismatchError();
+  ))) throw responseInvalidError();
+  if (value.currentWorldID && !worldIDs.has(value.currentWorldID)) throw responseInvalidError();
+  if (value.selectedWorldID && !worldIDs.has(value.selectedWorldID)) throw responseInvalidError();
 
   const validContainer = value.container !== undefined && value.container !== null
     && typeof value.container === "object" && !Array.isArray(value.container)
     && isExactID(value.container.id) && string(value.container.name, 128)
     && string(value.container.path, 1024) && optionalID(value.container.parentContainerID);
   if (value.container !== undefined && value.container !== null && !validContainer) {
-    throw contractMismatchError();
+    throw responseInvalidError();
   }
 
   const availability = value.availability === undefined
@@ -2148,14 +2114,14 @@ function normalizedWorldSnapshot(value) {
       && (issue.subjectID === undefined || issue.subjectID === null || strictWebString(issue.subjectID, 128))
     ))
     || (availability.state === "ready" && availability.issues.length > 0)
-  ) throw contractMismatchError();
+  ) throw responseInvalidError();
 
   // An available response is actionable only when it names both the selected
   // world and the exact container that was projected. Treating a partial
   // success as an empty World would silently discard the server's degraded
   // metadata and can send commands to the wrong context.
   if (value.state === "available" && (!isExactID(value.selectedWorldID) || !validContainer)) {
-    throw contractMismatchError();
+    throw responseInvalidError();
   }
 
   const agentIDs = new Set();
@@ -2170,7 +2136,7 @@ function normalizedWorldSnapshot(value) {
     && !agentIDs.has(agent.id) && (agentIDs.add(agent.id) || true)
   );
   if (!value.primaryAgents.every(validAgent) || !value.otherAgents.every(validAgent)) {
-    throw contractMismatchError();
+    throw responseInvalidError();
   }
   const validObject = (object) => (
     object && typeof object === "object" && !Array.isArray(object)
@@ -2182,12 +2148,12 @@ function normalizedWorldSnapshot(value) {
   );
   const objectIDs = new Set();
   if (!value.objects.every((object) => validObject(object) && !objectIDs.has(object.id) && (objectIDs.add(object.id) || true))) {
-    throw contractMismatchError();
+    throw responseInvalidError();
   }
   const usingObjectIDs = new Set();
   if (!usingObjects.every((object) => validObject(object)
     && !usingObjectIDs.has(object.id) && (usingObjectIDs.add(object.id) || true))) {
-    throw contractMismatchError();
+    throw responseInvalidError();
   }
   if (!notifications.every((report) => (
     report && typeof report === "object" && !Array.isArray(report)
@@ -2198,7 +2164,7 @@ function normalizedWorldSnapshot(value) {
     && string(report.type, 128) && text(report.title, 8_192) && text(report.body, 1_048_576)
     && boundedJSON(report.payload)
     && (report.sourceMetadata === undefined || boundedJSON(report.sourceMetadata))
-  ))) throw contractMismatchError();
+  ))) throw responseInvalidError();
   // Keep the old in-memory spelling as an alias for legacy rendering code;
   // the transport and all new callers use `notifications`.
   return { ...value, usingObjects, notifications, reports: notifications, availability };
@@ -2422,15 +2388,15 @@ function strictWebManagementContract(value) {
 }
 
 function normalizedObjectSnapshot(value) {
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw contractMismatchError();
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw responseInvalidError();
   const topLevelKeys = Object.keys(value).sort();
   const allowedKeys = new Set(["state", "message", "worldID", "object", "interface", "availability"]);
-  if (topLevelKeys.some((key) => !allowedKeys.has(key))) throw contractMismatchError();
-  if (!["available", "unavailable"].includes(value.state)) throw contractMismatchError();
-  if (value.state === "available" && !isExactID(value.worldID)) throw contractMismatchError();
-  if (value.worldID !== undefined && value.worldID !== null && !isExactID(value.worldID)) throw contractMismatchError();
+  if (topLevelKeys.some((key) => !allowedKeys.has(key))) throw responseInvalidError();
+  if (!["available", "unavailable"].includes(value.state)) throw responseInvalidError();
+  if (value.state === "available" && !isExactID(value.worldID)) throw responseInvalidError();
+  if (value.worldID !== undefined && value.worldID !== null && !isExactID(value.worldID)) throw responseInvalidError();
   if (value.message !== undefined && value.message !== null
-    && (typeof value.message !== "string" || value.message.length > 2048)) throw contractMismatchError();
+    && (typeof value.message !== "string" || value.message.length > 2048)) throw responseInvalidError();
   const availability = value.availability === undefined
     ? { state: "ready", issues: [] }
     : value.availability;
@@ -2449,20 +2415,20 @@ function normalizedObjectSnapshot(value) {
       && (issue.subjectID === undefined || issue.subjectID === null || strictWebString(issue.subjectID, 128))
     ))
     || (availability.state === "ready" && availability.issues.length > 0)
-  ) throw contractMismatchError();
+  ) throw responseInvalidError();
   if (value.interface !== undefined && value.interface !== null) {
     if (
       !strictWebObject(value.interface)
       || Object.keys(value.interface).sort().join(",") !== "base,object"
       || !strictWebJSON(value.interface.base)
       || !strictWebManagementContract(value.interface.object)
-    ) throw contractMismatchError();
+    ) throw responseInvalidError();
   } else if (value.state === "available") {
-    throw contractMismatchError();
+    throw responseInvalidError();
   }
   const object = value.object;
   if (object === undefined || object === null) {
-    if (value.state === "available") throw contractMismatchError();
+    if (value.state === "available") throw responseInvalidError();
     return value;
   }
   if (
@@ -2480,7 +2446,7 @@ function normalizedObjectSnapshot(value) {
     || typeof object.canMove !== "boolean"
     || typeof object.path !== "string" || object.path.length === 0 || object.path.length > 1024
     || !isVisualIdentity(object.visual)
-  ) throw contractMismatchError();
+  ) throw responseInvalidError();
   return value;
 }
 
@@ -2533,7 +2499,7 @@ async function loadWorld({
     if (state.webLifecycle !== WEB_LIFECYCLE_STATES.ready) return false;
     const shouldKeepSnapshot = Boolean(
       previousSnapshot
-      && error?.code !== "contractMismatch",
+      && error?.code !== RESPONSE_INVALID_ERROR_CODE,
     );
     if (shouldKeepSnapshot) {
       state.snapshot = previousSnapshot;
@@ -2683,14 +2649,11 @@ function renderUnavailable(description, error = null) {
   elements.structuralPath.textContent = "world";
   elements.notificationPreview.textContent = "No notifications";
   elements.notificationCue.hidden = true;
-  if ([
-    WEB_LIFECYCLE_STATES.hostOffline,
-    WEB_LIFECYCLE_STATES.contractMismatch,
-  ].includes(state.webLifecycle)) {
+  if (state.webLifecycle === WEB_LIFECYCLE_STATES.hostOffline) {
     clearStatus();
     return;
   }
-  const retryable = error && error?.code !== "contractMismatch";
+  const retryable = error && error?.code !== "hostOffline";
   setStatus("This world could not be opened", description, "shield", {
     requestID: error?.requestID,
     retry: retryable
@@ -3306,7 +3269,7 @@ async function pollFollow(generation) {
     renderSnapshot("follow-refresh");
   } catch (error) {
     if (webGenerationCurrent(webGeneration) && generation === state.followGeneration && state.following) {
-      if (["hostOffline", "contractMismatch"].includes(error?.code)) return;
+      if (["hostOffline", RESPONSE_INVALID_ERROR_CODE].includes(error?.code)) return;
       announce("The followed agent is no longer available. Returning to My view.");
       await restoreHumanViewForWorld(world, { historyMode: "replace" });
     }
@@ -3355,11 +3318,11 @@ async function renderPins() {
           ));
           requireWebGeneration(generation);
           if (response.worldID !== worldID || response.state !== "available" || response.object?.id !== objectID) {
-            throw contractMismatchError();
+            throw responseInvalidError();
           }
           return { objectID, object: response.object };
         } catch (error) {
-          if (error?.code === "contractMismatch" || error?.code === "stale") throw error;
+          if (error?.code === RESPONSE_INVALID_ERROR_CODE || error?.code === "stale") throw error;
           return { objectID, object: null };
         }
       }),
@@ -3367,7 +3330,9 @@ async function renderPins() {
     requireWebGeneration(generation);
   } catch (error) {
     if (error?.code === "stale" || error?.name === "AbortError") return;
-    if (error?.code !== "contractMismatch") showToast("Pinned objects could not be read.");
+    showToast(error?.code === RESPONSE_INVALID_ERROR_CODE
+      ? RESPONSE_INVALID_MESSAGE
+      : "Pinned objects could not be read.");
     return;
   }
   if (state.snapshot !== snapshotAtStart || !webGenerationCurrent(generation)) return;
@@ -3869,7 +3834,7 @@ async function openObject(objectID, returnFocus) {
     );
     requireWebGeneration(generation);
     const response = normalizedObjectSnapshot(payload);
-    if (response.worldID !== worldID || (response.state === "available" && response.object?.id !== objectID)) throw contractMismatchError();
+    if (response.worldID !== worldID || (response.state === "available" && response.object?.id !== objectID)) throw responseInvalidError();
     if (response?.state !== "available" || !response.object) {
       showToast("That exact object is no longer available.");
       return;
@@ -3880,9 +3845,9 @@ async function openObject(objectID, returnFocus) {
     elements.objectInspector.focus();
   } catch (error) {
     if (error?.code === "stale" || error?.name === "AbortError") return;
-    if (["hostOffline", "contractMismatch"].includes(error?.code)) return;
-    showToast(error?.code === "contractMismatch"
-        ? "The installed Web assets do not match this khoros binary. Reinstall mikrokhoros."
+    if (error?.code === "hostOffline") return;
+    showToast(error?.code === RESPONSE_INVALID_ERROR_CODE
+      ? RESPONSE_INVALID_MESSAGE
       : "The object interface could not be read.");
   }
 }
@@ -4553,7 +4518,6 @@ function webAutocompleteControl(form, descriptor, field) {
         render(Array.isArray(payload?.values) ? payload.values : []);
       } catch (error) {
         if (error?.name !== "AbortError" && state.webAutocomplete === active) {
-          if (error?.code === "contractMismatch") markContractMismatch(error.requestID);
           render([]);
         }
       }
@@ -4916,7 +4880,7 @@ function webErrorMessage(status, code = null) {
   if (code === "projection_unavailable") return "This local view could not load. Try again.";
   if (code === "capability_unavailable") return "This action is temporarily unavailable. Refresh its context and try again.";
   if (code === "service_stopping") return "The local host is shutting down. Restart khoros web and open its newest complete link.";
-  if (code === "contract_mismatch") return "The installed Web assets do not match this khoros binary. Reinstall mikrokhoros.";
+  if (code === "contract_mismatch") return RESPONSE_INVALID_MESSAGE;
   if (status === 503) return "This local view could not load. Try again.";
   return "The action could not be completed. Refresh its context and try again.";
 }
@@ -5730,9 +5694,8 @@ async function start() {
       markHostOffline(error.requestID);
       if (state.webView === "world") renderUnavailable("The local mikrokhoros host is not running.");
       else renderDomainView();
-    } else if (error?.code === "contractMismatch" || error?.publicCode === "contract_mismatch") {
-      markContractMismatch(error.requestID);
-      if (state.webView === "world") renderUnavailable("The installed Web assets do not match this khoros binary. Reinstall mikrokhoros.");
+    } else if (error?.code === RESPONSE_INVALID_ERROR_CODE || error?.publicCode === "contract_mismatch") {
+      if (state.webView === "world") renderUnavailable(RESPONSE_INVALID_MESSAGE, error);
       else renderDomainView();
     } else {
       markHostOffline(error?.requestID);
@@ -6563,7 +6526,7 @@ async function loadDomainSnapshot(view = state.webView, { quiet = false } = {}) 
       && typeof error?.message === "string"
       && error.message.startsWith("mikrokhoros Web returned")
     ) {
-      error = contractMismatchError(error.requestID);
+      error = responseInvalidError(error.requestID);
     }
     if (
       runtime.domainRequests.get(view) === controller
@@ -7000,8 +6963,8 @@ function settingsIcon(id) {
 function webViewErrorDescription(view, error) {
   const label = WEB_VIEW_META[view]?.label || "This view";
   if (error?.code === "hostOffline") return "The local mikrokhoros host is not running.";
-  if (error?.code === "contractMismatch" || error?.publicCode === "contract_mismatch") {
-    return "The installed Web assets do not match this khoros binary. Reinstall mikrokhoros.";
+  if (error?.code === RESPONSE_INVALID_ERROR_CODE || error?.publicCode === "contract_mismatch") {
+    return RESPONSE_INVALID_MESSAGE;
   }
   if (error?.publicCode === "product_busy") return `${label} is temporarily busy. Try again in a moment.`;
   if (error?.publicCode === "service_stopping") return "The local host is shutting down. Restart khoros web and open its newest complete link.";
@@ -7009,7 +6972,7 @@ function webViewErrorDescription(view, error) {
   if (error?.publicCode === "projection_unavailable" || error?.status === 503) {
     return `${label} could not load. Try again.`;
   }
-  if (error?.code === "contract") return "The local Web response did not match the installed contract. Reinstall mikrokhoros.";
+  if (error?.code === "contract") return RESPONSE_INVALID_MESSAGE;
   return `${label} could not load. Try again.`;
 }
 
@@ -7017,7 +6980,7 @@ function webViewErrorTitle(view, error) {
   const label = WEB_VIEW_META[view]?.label || "This view";
   if (error?.code === "hostOffline") return "Local host unavailable";
   if (error?.publicCode === "product_busy") return "Product is busy";
-  if (error?.code === "contractMismatch" || error?.publicCode === "contract_mismatch") return "Web assets need reinstalling";
+  if (error?.code === RESPONSE_INVALID_ERROR_CODE || error?.publicCode === "contract_mismatch") return RESPONSE_INVALID_TITLE;
   return `${label} could not load`;
 }
 
@@ -7046,7 +7009,7 @@ function domainUnavailableContent(view, status) {
     status.error?.code === "hostOffline" ? "circle-notch" : "warning-circle",
   );
   const actions = node("div", "native-empty-actions");
-  if (status.error?.code !== "contractMismatch") {
+  if (status.error?.code !== "hostOffline") {
     const retry = node("button", "native-button", "Retry");
     retry.type = "button";
     retry.addEventListener("click", () => retryDomainView(view));
@@ -7115,7 +7078,7 @@ function renderDomainView() {
     return;
   }
   if (status.error && !snapshot) {
-    if (["hostOffline", "contractMismatch"].includes(status.error?.code)) {
+    if (status.error?.code === "hostOffline") {
       state.activeWorkspaceScrollKey = scrollKey;
       restoreWorkspaceScroll(view, scrollKey);
       return;
@@ -8528,7 +8491,7 @@ function renderInventoryScopeMovePreview(preview, source, sequence) {
         return;
       }
       if (challenge?.state !== "awaiting_first_confirmation" || !challenge.token) {
-        throw contractMismatchError();
+        throw responseInvalidError();
       }
       state.inventoryScopeMoveToken = challenge.token;
       renderInventoryScopeMoveFirstConfirmation(challenge, source, sequence);
@@ -8579,7 +8542,7 @@ function renderInventoryScopeMoveFirstConfirmation(challenge, source, sequence) 
         return;
       }
       if (waiting?.state !== "waiting_for_second_confirmation" || !waiting.token) {
-        throw contractMismatchError();
+        throw responseInvalidError();
       }
       state.inventoryScopeMoveToken = waiting.token;
       renderInventoryScopeMoveSecondStep(waiting, source, sequence);
@@ -8644,7 +8607,7 @@ function renderInventoryScopeMoveSecondStep(challenge, source, sequence) {
       const token = state.inventoryScopeMoveToken;
       const result = await requestInventoryScopeMove("confirm_second", { token });
       if (sequence !== state.inventoryScopeMoveSequence) return;
-      if (!inventoryScopeMoveCompleted(result)) throw contractMismatchError();
+      if (!inventoryScopeMoveCompleted(result)) throw responseInvalidError();
       state.inventoryScopeMoveToken = null;
       renderInventoryScopeMoveCompleted(result, sequence);
     } catch (error) {
@@ -8721,7 +8684,7 @@ async function openInventoryScopeMoveDialog(source, trigger) {
         to: select.value,
       });
       if (sequence !== state.inventoryScopeMoveSequence || elements.actionBackdrop.hidden) return;
-      if (preview?.state !== "preview") throw contractMismatchError();
+      if (preview?.state !== "preview") throw responseInvalidError();
       if (!preview.requires_confirmation) {
         const completed = await requestInventoryScopeMove("begin", {
           objectID: source.id,
@@ -8731,7 +8694,7 @@ async function openInventoryScopeMoveDialog(source, trigger) {
           cancelInventoryScopeMoveToken(completed?.token);
           return;
         }
-        if (!inventoryScopeMoveCompleted(completed)) throw contractMismatchError();
+        if (!inventoryScopeMoveCompleted(completed)) throw responseInvalidError();
         renderInventoryScopeMoveCompleted(completed, sequence);
         return;
       }
@@ -8794,7 +8757,7 @@ function renderProductDataResetFirstStep(preview, sequence) {
         }
       if (typeof challenge?.token !== "string" || !challenge.token
         || challenge.state !== "waiting_for_second_confirmation") {
-        throw contractMismatchError();
+        throw responseInvalidError();
       }
       state.productDataResetToken = challenge.token;
       renderProductDataResetSecondStep(challenge, sequence);
@@ -8864,7 +8827,7 @@ function renderProductDataResetSecondStep(challenge, sequence) {
       const result = await requestProductDataReset("confirm_second", challenge.token);
       if (sequence !== state.productDataResetSequence) return;
       if (result?.state !== "completed" || result?.empty_state !== "first_run_empty") {
-        throw contractMismatchError();
+        throw responseInvalidError();
       }
       window.clearInterval(state.productDataResetTimer);
       state.productDataResetTimer = null;
@@ -9286,12 +9249,12 @@ async function loadCapabilities({ preserveSelection = true } = {}) {
       || Object.keys(payload).sort().join(",") !== "capabilities"
       || !Array.isArray(payload.capabilities)
       || payload.capabilities.length > 512
-    ) throw contractMismatchError();
+    ) throw responseInvalidError();
     const unique = new Map();
     for (const raw of payload.capabilities) {
       const capability = normalizedCapability(raw);
-      if (!capability) throw contractMismatchError();
-      if (unique.has(capability.id)) throw contractMismatchError();
+      if (!capability) throw responseInvalidError();
+      if (unique.has(capability.id)) throw responseInvalidError();
       unique.set(capability.id, capability);
     }
     if (state.capabilitiesGeneration !== generation || state.capabilitiesRequest !== controller) return;
@@ -9304,8 +9267,8 @@ async function loadCapabilities({ preserveSelection = true } = {}) {
     state.capabilitiesLoaded = true;
     state.capabilitiesError = error?.code === "hostOffline"
       ? "hostOffline"
-      : error?.code === "contractMismatch"
-        ? "contractMismatch"
+      : error?.code === RESPONSE_INVALID_ERROR_CODE
+        ? RESPONSE_INVALID_ERROR_CODE
         : "unavailable";
     state.capabilitiesErrorCode = publicWebErrorCode(error?.publicCode)
       || publicWebErrorCode(error?.code)
@@ -9419,12 +9382,16 @@ function openWorldActions(operationID = null) {
 }
 
 function capabilitiesUnavailableTopic() {
-  if (state.capabilitiesError !== "unavailable") return null;
+  if (!["unavailable", RESPONSE_INVALID_ERROR_CODE].includes(state.capabilitiesError)) return null;
   return {
     title: "Actions unavailable",
-    summary: "The local action catalog could not load. Retry to try again.",
+    summary: state.capabilitiesError === RESPONSE_INVALID_ERROR_CODE
+      ? RESPONSE_INVALID_MESSAGE
+      : "The local action catalog could not load. Retry to try again.",
     capabilityError: true,
-    publicCode: publicWebErrorCode(state.capabilitiesErrorCode) || "projection_unavailable",
+    publicCode: state.capabilitiesError === RESPONSE_INVALID_ERROR_CODE
+      ? "response_invalid"
+      : publicWebErrorCode(state.capabilitiesErrorCode) || "projection_unavailable",
     requestID: boundedRequestID(state.capabilitiesErrorRequestID),
   };
 }

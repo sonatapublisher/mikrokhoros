@@ -162,19 +162,19 @@ controls, not Web access credentials.
 
 Web failures are intentionally separated. A host-offline message means the local
 command is no longer running and should be restarted. A view-specific “could not
-load” message means that projection returned a bounded operational error; use that
-view's Retry action and include its request ID if you report the issue. A malformed
-response or incompatible installed Web asset is a contract error and should be
-repaired by reinstalling the matching executable and resource bundles. The browser
-never displays raw paths, persisted product values, browser credentials, or platform
-error details.
+load” message means that one response could not be read or that the projection
+returned a bounded operational error; use that view's Retry action and include its
+request ID if you report the issue. It does not disable the rest of the application
+or imply that Web files must be reinstalled. The browser never displays raw paths,
+persisted product values, browser credentials, or platform error details.
 
-`khoros doctor` reports the bundled Web resources as `compatible`, `missing`,
-`incomplete`, `mismatch`, or `unavailable`, together with the supported contract
-version when it can be read. This Web-resource subsection is path-free and does not
-inspect or print browser credentials or product values; the command's established
-product-health sections may still print the configured paths they diagnose. A host
-whose required asset hashes do not match its executable fails before it reports
+`khoros doctor` reports whether the small required Web shell is `available` or
+`unavailable`. During development the host reads the allowlisted HTML, CSS,
+JavaScript, font, and icon files from the repository on each request. An installed
+host reads the same files from its installed resource bundle. The diagnostic is
+path-free and does not inspect or print browser credentials or product values; the
+command's established product-health sections may still print the configured paths
+they diagnose. A host with missing required shell files fails before it reports
 readiness.
 
 The World page reads the same canonical product state as the CLI. It can switch the

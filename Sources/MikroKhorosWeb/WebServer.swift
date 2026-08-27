@@ -1941,121 +1941,6 @@ private enum WebRequestDiagnostics {
   }
 }
 
-public final class WebAssetStore: @unchecked Sendable {
-  public struct Asset: Sendable {
-    public let data: Data
-    public let contentType: String
-
-    public init(data: Data, contentType: String) {
-      self.data = data
-      self.contentType = contentType
-    }
-  }
-
-  private let bundle: Bundle?
-  private let phosphorIcons: [String: String] = [
-    "archive": "ph-archive",
-    "arrow-elbow-down-left": "ph-arrow-elbow-down-left",
-    "arrow-left": "ph-arrow-left",
-    "arrow-square-out": "ph-arrow-square-out",
-    "bell": "ph-bell",
-    "caret-down": "ph-caret-down",
-    "check": "ph-check",
-    "circle-notch": "ph-circle-notch",
-    "crosshair": "ph-crosshair",
-    "cube": "ph-cube",
-    "dots-three": "ph-dots-three",
-    "eye": "ph-eye",
-    "file-text": "ph-file-text",
-    "gear-six": "ph-gear-six",
-    "globe": "ph-globe",
-    "info": "ph-info",
-    "magnifying-glass": "ph-magnifying-glass",
-    "magnifying-glass-minus": "ph-magnifying-glass-minus",
-    "magnifying-glass-plus": "ph-magnifying-glass-plus",
-    "package": "ph-package",
-    "plus": "ph-plus",
-    "push-pin": "ph-push-pin",
-    "shield": "ph-shield",
-    "sidebar-simple": "ph-sidebar-simple",
-    "user-plus": "ph-user-plus",
-    "x": "ph-x",
-  ]
-  private let identityShapes: [String: String] = [
-    "heart": "identity-heart-fill",
-    "hexagon": "identity-hexagon-fill",
-    "pentagon": "identity-pentagon-fill",
-    "seal": "identity-seal-fill",
-    "shield": "identity-shield-fill",
-    "square": "identity-square-fill",
-    "star": "identity-star-fill",
-    "triangle": "identity-triangle-fill",
-  ]
-
-  public init() {
-    bundle = WebAssetContract.resourceBundle()
-  }
-
-  public init(bundle: Bundle) {
-    self.bundle = bundle
-  }
-
-  public func asset(for path: String) -> Asset? {
-    let resource: (name: String, extension: String, subdirectory: String?, type: String)?
-    switch path {
-    case "/": resource = ("index", "html", nil, "text/html; charset=utf-8")
-    case "/styles.css": resource = ("styles", "css", nil, "text/css; charset=utf-8")
-    case "/app.js": resource = ("app", "js", nil, "text/javascript; charset=utf-8")
-    case "/fonts/google-sans-flex.woff2":
-      resource = ("google-sans-flex-latin", "woff2", "fonts", "font/woff2")
-    case "/fonts/google-sans-flex-latin.woff2":
-      resource = ("google-sans-flex-latin", "woff2", "fonts", "font/woff2")
-    case "/fonts/google-sans-flex-latin-ext.woff2":
-      resource = ("google-sans-flex-latin-ext", "woff2", "fonts", "font/woff2")
-    case "/fonts/google-sans-flex-vietnamese.woff2":
-      resource = ("google-sans-flex-vietnamese", "woff2", "fonts", "font/woff2")
-    default:
-      let phosphorPrefix = "/icons/phosphor/"
-      let identityPrefix = "/identity-shapes/"
-      if path.hasPrefix(phosphorPrefix), path.hasSuffix(".svg") {
-        let name = String(path.dropFirst(phosphorPrefix.count).dropLast(4))
-        guard let resourceName = phosphorIcons[name] else { return nil }
-        resource = (resourceName, "svg", "icons/phosphor", "image/svg+xml")
-      } else if path.hasPrefix(identityPrefix), path.hasSuffix(".svg") {
-        let name = String(path.dropFirst(identityPrefix.count).dropLast(4))
-        guard let resourceName = identityShapes[name] else { return nil }
-        resource = (resourceName, "svg", "identity-shapes", "image/svg+xml")
-      } else {
-        return nil
-      }
-    }
-    guard let resource, let url = resourceURL(resource), let data = try? Data(contentsOf: url)
-    else { return nil }
-    return Asset(data: data, contentType: resource.type)
-  }
-
-  private func resourceURL(
-    _ resource: (name: String, extension: String, subdirectory: String?, type: String)
-  ) -> URL? {
-    guard let bundle else { return nil }
-    // SwiftPM may flatten processed resources into the bundle root. Keep the
-    // subdirectory lookup as a fallback for manually assembled bundles and
-    // older SwiftPM layouts, while resolving the packaged product reliably.
-    return bundle.url(
-      forResource: resource.name,
-      withExtension: resource.extension,
-      subdirectory: nil
-    )
-      ?? resource.subdirectory.flatMap {
-        bundle.url(
-          forResource: resource.name,
-          withExtension: resource.extension,
-          subdirectory: $0
-        )
-      }
-  }
-}
-
 private enum WebRandomToken {
   static func make() -> String {
     var generator = SystemRandomNumberGenerator()
@@ -4333,6 +4218,7 @@ public final class KhorosWebServer: KhorosWebServing, WebResourceDiagnosing, @un
   private let commandConsole: (any WorldCommandConsoleServing)?
   private let webCapabilities: (any WebCapabilityServing)?
   private let testLifecycleEvent: (@Sendable (KhorosWebServerLifecycleTestEvent) async -> Void)?
+  private let assets: WebAssetStore
   private let lock = NSLock()
   private var lifecycle = Lifecycle.idle
   private var channel: Channel?
@@ -4343,11 +4229,13 @@ public final class KhorosWebServer: KhorosWebServing, WebResourceDiagnosing, @un
 
   public init(
     commandConsole: (any WorldCommandConsoleServing)? = nil,
-    webCapabilities: (any WebCapabilityServing)? = nil
+    webCapabilities: (any WebCapabilityServing)? = nil,
+    assets: WebAssetStore = WebAssetStore()
   ) {
     self.commandConsole = commandConsole
     self.webCapabilities = webCapabilities
     testLifecycleEvent = nil
+    self.assets = assets
   }
 
   init(
@@ -4356,24 +4244,12 @@ public final class KhorosWebServer: KhorosWebServing, WebResourceDiagnosing, @un
     commandConsole = nil
     webCapabilities = nil
     self.testLifecycleEvent = testLifecycleEvent
+    assets = WebAssetStore()
   }
 
   public func webResourceDiagnostic() -> WebResourceDiagnostic {
-    let report = WebAssetContract.report()
-    let compatibility: WebResourceCompatibility
-    switch report.status {
-    case .compatible:
-      compatibility = .compatible
-    case .missing:
-      compatibility = .missing
-    case .incomplete:
-      compatibility = .incomplete
-    case .mismatch:
-      compatibility = .mismatch
-    }
-    return WebResourceDiagnostic(
-      compatibility: compatibility,
-      contractVersion: report.contractVersion
+    WebResourceDiagnostic(
+      availability: assets.isAvailable ? .available : .unavailable
     )
   }
 
@@ -4381,8 +4257,8 @@ public final class KhorosWebServer: KhorosWebServing, WebResourceDiagnosing, @un
     _ request: WebLaunchRequest,
     onLaunch: @escaping @Sendable (URL) -> Void
   ) async throws {
-    guard webResourceDiagnostic().compatibility == .compatible else {
-      throw WebServingError.invalidInstallation
+    guard webResourceDiagnostic().availability == .available else {
+      throw WebServingError.missingWebResources
     }
     try Task.checkCancellation()
     let startToken = try reserveStart()
@@ -4400,7 +4276,8 @@ public final class KhorosWebServer: KhorosWebServing, WebResourceDiagnosing, @un
     let router = KhorosWebRouter(
       projection: projection,
       commandConsole: commandConsole,
-      webCapabilities: webCapabilities
+      webCapabilities: webCapabilities,
+      assets: assets
     )
     let eventGroup = MultiThreadedEventLoopGroup(numberOfThreads: 1)
     let workPool = NIOThreadPool(numberOfThreads: 2)

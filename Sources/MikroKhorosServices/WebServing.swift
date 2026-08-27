@@ -50,9 +50,8 @@ public enum WebPortListenerHint: String, Equatable, Sendable {
 public enum WebServingError: Error, Equatable, Sendable {
   case alreadyRunning
   case invalidPort
-  /// The executable's adjacent SwiftPM Web resources are absent, incomplete,
-  /// or do not match the API contract compiled into this host.
-  case invalidInstallation
+  /// The local host could not find the static files needed to open the Web UI.
+  case missingWebResources
   case portUnavailable(port: Int, listener: WebPortListenerHint)
   /// The requested exact port had no reachable listener but remained in a
   /// transient operating-system teardown state through the bounded retry.
@@ -60,30 +59,23 @@ public enum WebServingError: Error, Equatable, Sendable {
   case bindFailed
 }
 
-/// Path-free installation health exposed to `khoros doctor` by the concrete
-/// Web host. Keeping this separate from ``KhorosWebServing`` preserves the
-/// reusable `serve`/`stop` service boundary for embedded and test hosts.
-public enum WebResourceCompatibility: String, Equatable, Sendable {
-  case compatible
-  case missing
-  case incomplete
-  case mismatch
+/// Path-free static-file availability exposed to `khoros doctor` by the
+/// concrete Web host. This reports whether the ordinary localhost server can
+/// read its shell files; it deliberately does not version or hash-couple those
+/// files to the API binary.
+public enum WebResourceAvailability: String, Equatable, Sendable {
+  case available
   case unavailable
 }
 
 public struct WebResourceDiagnostic: Equatable, Sendable {
-  public let compatibility: WebResourceCompatibility
-  public let contractVersion: Int?
+  public let availability: WebResourceAvailability
 
-  public init(
-    compatibility: WebResourceCompatibility,
-    contractVersion: Int? = nil
-  ) {
-    self.compatibility = compatibility
-    self.contractVersion = contractVersion
+  public init(availability: WebResourceAvailability) {
+    self.availability = availability
   }
 
-  public static let unavailable = WebResourceDiagnostic(compatibility: .unavailable)
+  public static let unavailable = WebResourceDiagnostic(availability: .unavailable)
 }
 
 public protocol WebResourceDiagnosing: Sendable {

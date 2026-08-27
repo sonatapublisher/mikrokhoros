@@ -142,15 +142,13 @@ test.describe("local Web reliability contract", () => {
     expect(host.requestCount("/api/v1/world", "GET")).toBe(settledRequestCount);
   });
 
-  test("renders a global contract-mismatch state for a malformed successful response", async ({ page, host }) => {
+  test("keeps a malformed capability response local while the World remains usable", async ({ page, host }) => {
     host.setRoute("capabilities", { body: { ok: true } });
     await page.goto(host.url());
 
     const globalState = page.locator("#globalWebState");
-    await expect(globalState).toBeVisible();
-    await expect(globalState).toContainText("Web assets need reinstalling");
-    await expect(globalState).toContainText("do not match this khoros binary");
-    await expect(page.locator("#worldCommandInput")).toBeDisabled();
+    await expect(globalState).toBeHidden();
+    await expect(page.locator("#worldCommandInput")).toBeEnabled();
   });
 
   test("accepts the canonical Inventory scope completion from the capability catalog", async ({ page, host }) => {
@@ -189,15 +187,16 @@ test.describe("local Web reliability contract", () => {
     await expect(page.locator("#worldCommandInput")).toBeEnabled();
   });
 
-  test("treats malformed World JSON as a global contract mismatch", async ({ page, host }) => {
+  test("surfaces malformed World JSON as a retryable World error", async ({ page, host }) => {
     host.setRoute("world", { body: "{malformed" });
     await page.goto(host.url());
 
     const globalState = page.locator("#globalWebState");
-    await expect(globalState).toBeVisible();
-    await expect(globalState).toContainText("Web assets need reinstalling");
-    await expect(globalState).toContainText("do not match this khoros binary");
-    await expect(page.locator("#worldStatus")).toBeHidden();
+    await expect(globalState).toBeHidden();
+    await expect(page.locator("#worldStatus")).toBeVisible();
+    await expect(page.locator("#worldStatus")).toContainText("Local Web response incompatible");
+    await expect(page.locator("#worldStatus")).toContainText("The local host returned data this page could not read");
+    await expect(page.locator("#worldStatus")).toContainText("Retry");
     await expect(page.locator("#worldCommandInput")).toBeDisabled();
   });
 
@@ -230,7 +229,7 @@ test.describe("local Web reliability contract", () => {
     await expect(page.locator("#worldCommandInput")).toBeEnabled();
   });
 
-  test("rejects an available World response without its selected container", async ({ page, host }) => {
+  test("keeps an incomplete World response local to the World view", async ({ page, host }) => {
     const current = host.setRoute("world");
     const malformed = { ...current.body };
     delete malformed.container;
@@ -238,8 +237,9 @@ test.describe("local Web reliability contract", () => {
     await page.goto(host.url());
 
     const globalState = page.locator("#globalWebState");
-    await expect(globalState).toBeVisible();
-    await expect(globalState).toContainText("Web assets need reinstalling");
+    await expect(globalState).toBeHidden();
+    await expect(page.locator("#worldStatus")).toBeVisible();
+    await expect(page.locator("#worldStatus")).toContainText("Local Web response incompatible");
     await expect(page.locator("#worldCommandInput")).toBeDisabled();
   });
 
@@ -256,9 +256,26 @@ test.describe("local Web reliability contract", () => {
     });
     await page.goto(host.url());
 
-    await expect(page.locator("#globalWebState")).toBeVisible();
-    await expect(page.locator("#globalWebState")).toContainText("Web assets need reinstalling");
+    await expect(page.locator("#globalWebState")).toBeHidden();
+    await expect(page.locator("#worldStatus")).toBeVisible();
+    await expect(page.locator("#worldStatus")).toContainText("Local Web response incompatible");
     await expect(page.locator("#worldCommandInput")).toBeDisabled();
+  });
+
+  test("keeps a malformed domain response scoped to that domain", async ({ page, host }) => {
+    await openFresh(page, host);
+    await selectWebView(page, "agentManager");
+    host.setRoute("agents", { body: { malformed: true } });
+
+    await page.locator("#workspaceRefresh").click();
+    await expect(page.locator("#globalWebState")).toBeHidden();
+    await expect(page.locator("#workspaceState")).toBeVisible();
+    await expect(page.locator("#workspaceState")).toContainText("Local Web response incompatible");
+    await expect(page.locator("#workspaceState").getByRole("button", { name: "Retry" })).toBeVisible();
+
+    await selectWebView(page, "inventory");
+    await expect(page.locator("#globalWebState")).toBeHidden();
+    await expect(page.locator("#workspaceContent .native-empty-state h2")).toHaveText("No Inventory sources");
   });
 
   test("does not let a late domain response repaint the newer view", async ({ page, host }) => {

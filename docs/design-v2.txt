@@ -916,7 +916,7 @@ Host requirements:
 - validate Host and Origin;
 - treat any local process that can reach the loopback listener as trusted;
 - never proxy, forward, tunnel, or expose the listener beyond the local machine;
-- serve versioned local static assets with restrictive content security policy;
+- serve allowlisted local static assets with restrictive content security policy;
 - encode all untrusted content as data;
 - keep credentials write-only and out of browser persistence;
 - resolve selectors to complete runtime IDs before authorization or mutation;

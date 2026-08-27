@@ -96,13 +96,16 @@ runtime and the capabilities available in the current source tree.
   be proven, and provide bounded recovery guidance.
 - Windows now has matching PowerShell install and uninstall automation using the
   same ownership manifest format.
-- The bundled Web contract now pins the API contract version and hashes every
-  required browser-shell script, document, stylesheet, font, and icon. Startup
-  validates the complete set before readiness, and the Web-resources subsection
-  of `khoros doctor` reports a path-free compatibility result.
+- The local Web host now reads allowlisted static files normally on each request.
+  Source builds can serve the repository Web directory live, installed releases use
+  the adjacent SwiftPM bundle, and `khoros doctor` reports simple file availability
+  without coupling frontend bytes to the executable through a hash manifest.
 
 ### Web reliability
 
+- Invalid or unfamiliar JSON now fails only the requesting World/domain view and is
+  retryable. It no longer disables the entire application or presents the unrelated
+  instruction to reinstall Web assets.
 - Foreground Web shutdown is signal-owned and graceful: the listener closes before
   bounded in-flight work drains, then worker resources are released before exit.
 - Exact-port bind diagnostics use a bounded loopback-only `HEAD /` probe. A typed

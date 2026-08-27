@@ -678,6 +678,13 @@ raw request bodies, filesystem paths, persisted product values, stack traces, or
 platform error numbers. Failure diagnostics use the same opaque request ID and log
 only a bounded route, method, status, duration, and typed category.
 
+`contract_mismatch` describes an unreadable or unexpected response shape, not proof
+that installed static files were modified. The browser contains it to the requesting
+World or domain view, preserves prior successful data when possible, and offers a
+retry. It must not translate this category into an installation warning, disclose the
+rejected payload, or disable unrelated views. Static files remain restricted to the
+host's explicit route allowlist and are never selected from browser input.
+
 The release installation boundary owns the executable and the adjacent SwiftPM
 runtime bundles through a v1 `.khoros-install-manifest`. The POSIX and PowerShell
 installers stage the complete set on the destination filesystem and roll back the
@@ -685,15 +692,14 @@ previous owned set when replacement fails. Uninstall reads only that manifest an
 removes only its executable and bundle entries; arbitrary files and unmanifested
 bundles remain untouched, and product data is outside the installation root. A
 manifest-free legacy uninstall removes only the legacy executable and does not guess
-at bundle ownership. The manifest prevents executable/resource version skew during
-replacement. The bundled Web contract independently records the supported API
-contract version and SHA-256 hashes of every required browser-shell dependency:
-scripts, markup, styles, fonts, and icons. The native host validates that contract
-before binding or reporting readiness; the Web resource subsection of `khoros doctor`
-exposes only the path-free compatibility state and contract version. Other established
-doctor sections retain their documented product path reporting. Missing,
-incomplete, incompatible, or modified assets therefore cannot produce a
-ready-but-partially-functional Web shell.
+at bundle ownership. The manifest keeps executable/resource ownership deterministic
+during replacement. The Web host independently limits static serving to named shell,
+font, icon, and identity-shape routes, rejects symlinks and non-regular files, and
+bounds every read. Before binding it checks only that the three shell files are
+readable. The Web subsection of `khoros doctor` exposes only path-free file
+availability; other established doctor sections retain their documented product path
+reporting. Source-directory and bundle selection are host startup decisions and are
+never controlled by an HTTP request.
 
 A manifest-free legacy upgrade likewise cannot establish ownership of an adjacent
 bundle. If a current release bundle name is already present, the installer fails
