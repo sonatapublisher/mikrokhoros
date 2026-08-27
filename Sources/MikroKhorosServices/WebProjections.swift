@@ -15,6 +15,70 @@
 import Foundation
 import MikroKhoros
 
+/// A bounded, additive explanation of whether a projection is complete.
+///
+/// Projection availability is deliberately a small public vocabulary.  The
+/// underlying persistence error may contain paths, package metadata, or other
+/// information that must not cross the Web trust boundary, so callers receive
+/// only a stable code, a bounded scope, and (when it is already public) the
+/// subject identity that could not be projected.
+public struct WebProjectionIssue: Codable, Equatable, Sendable {
+  public let code: String
+  public let scope: String
+  public let subjectID: String?
+
+  public init(code: String, scope: String, subjectID: String? = nil) {
+    self.code = String(code.prefix(64))
+    self.scope = String(scope.prefix(64))
+    self.subjectID = subjectID.map { String($0.prefix(128)) }
+  }
+}
+
+/// Additive readiness metadata shared by every domain snapshot.
+public struct WebProjectionAvailability: Codable, Equatable, Sendable {
+  public let state: String
+  public let issues: [WebProjectionIssue]
+
+  private static let maximumIssues = 32
+
+  public init(state: String = "ready", issues: [WebProjectionIssue] = []) {
+    let boundedIssues = Array(issues.prefix(Self.maximumIssues))
+    self.issues = boundedIssues
+    self.state = boundedIssues.isEmpty && state != "degraded" ? "ready" : "degraded"
+  }
+
+  public init(issues: [WebProjectionIssue]) {
+    self.init(state: issues.isEmpty ? "ready" : "degraded", issues: issues)
+  }
+
+  public static let ready = WebProjectionAvailability()
+}
+
+/// Typed failures that prevent a projection from producing even a degraded
+/// snapshot. The values intentionally carry no persistence message: callers
+/// may map ``publicCode`` to a safe response while keeping the underlying
+/// error only in a host-side diagnostic.
+public enum WebProjectionFailure: Error, Equatable, Sendable {
+  case productBusy
+  case notInitialized
+  case invalidRequiredState
+  case missingRequiredResource
+  case internalFailure
+
+  public var publicCode: String {
+    switch self {
+    case .productBusy: "product_busy"
+    // Expected uninitialized states are represented in successful snapshots.
+    // If this reaches the transport as a fatal error, keep the public
+    // vocabulary bounded rather than introducing a sixth browser code.
+    case .notInitialized: "projection_unavailable"
+    case .invalidRequiredState: "projection_unavailable"
+    case .missingRequiredResource: "projection_unavailable"
+    case .internalFailure: "projection_unavailable"
+    }
+  }
+}
+
 /// Bounded, domain-native read models for mikrokhoros Web. These snapshots
 /// are deliberately independent of the human CLI renderer: a host reads the
 /// canonical stores and receives only public product metadata.
@@ -28,6 +92,7 @@ public final class WebProjectionService: @unchecked Sendable {
   private let maximumFields: Int
   private let maximumComponents: Int
   private let maximumEquipment: Int
+  private let templateManifestLoader: @Sendable (String) throws -> ObjectPackageManifest
 
   /// Nested management metadata receives explicit, conservative ceilings. A
   /// package manifest is untrusted input, so an otherwise small inventory
@@ -46,7 +111,7 @@ public final class WebProjectionService: @unchecked Sendable {
   private static let maximumReportBodyCharacters = 1_048_576
   private static let maximumReportPayloadBytes = 1_048_576
 
-  public init(
+  public convenience init(
     layout: ProductLayout,
     maximumAgents: Int = 256,
     maximumSources: Int = 512,
@@ -56,6 +121,34 @@ public final class WebProjectionService: @unchecked Sendable {
     maximumComponents: Int = 128,
     maximumEquipment: Int = 4
   ) {
+    self.init(
+      layout: layout,
+      maximumAgents: maximumAgents,
+      maximumSources: maximumSources,
+      maximumPackages: maximumPackages,
+      maximumTemplates: maximumTemplates,
+      maximumFields: maximumFields,
+      maximumComponents: maximumComponents,
+      maximumEquipment: maximumEquipment,
+      templateManifestLoader: FirstPartyPackageCatalog.manifest(named:)
+    )
+  }
+
+  /// Internal dependency injection keeps the projection's catalog lookup
+  /// deterministic in focused tests without exposing a second runtime
+  /// dependency to callers. Production construction always uses the
+  /// first-party catalog above.
+  init(
+    layout: ProductLayout,
+    maximumAgents: Int = 256,
+    maximumSources: Int = 512,
+    maximumPackages: Int = 256,
+    maximumTemplates: Int = 64,
+    maximumFields: Int = 64,
+    maximumComponents: Int = 128,
+    maximumEquipment: Int = 4,
+    templateManifestLoader: @escaping @Sendable (String) throws -> ObjectPackageManifest
+  ) {
     self.layout = layout
     self.maximumAgents = Self.clamped(maximumAgents, upper: 512)
     self.maximumSources = Self.clamped(maximumSources, upper: 1_024)
@@ -64,311 +157,507 @@ public final class WebProjectionService: @unchecked Sendable {
     self.maximumFields = Self.clamped(maximumFields, upper: 128)
     self.maximumComponents = Self.clamped(maximumComponents, upper: 256)
     self.maximumEquipment = Self.clamped(maximumEquipment, upper: 4)
+    self.templateManifestLoader = templateManifestLoader
   }
 
   public func agents() throws -> NativeAgentManagerSnapshot {
-    try withLockedProductState { configuration, catalog, agentStore, inventory in
-      let worldNames = Dictionary(
-        uniqueKeysWithValues: catalog.allWorlds().map { ($0.id, $0.name) })
-      let sourceAgents = Array(agentStore.allAgents().prefix(maximumAgents))
-      let presences = try activePresences(
-        for: sourceAgents,
-        worldNames: worldNames,
-        configuration: configuration,
-        inventory: inventory
+    try withReadContext { context in
+      try agents(readContext: context)
+    }
+  }
+
+  /// Projects agents within an existing read transaction.
+  public func agents(readContext context: ProductReadContext) throws
+    -> NativeAgentManagerSnapshot
+  {
+    guard context.layout == layout else {
+      throw WebProjectionFailure.invalidRequiredState
+    }
+    let agentStore = try context.agentStore()
+    let allAgents = agentStore.allAgents()
+    let sourceAgents = Array(allAgents.prefix(maximumAgents))
+    var issues: [WebProjectionIssue] = []
+
+    // The catalog is useful for labels, but an unavailable catalog should
+    // not hide otherwise valid agent identities. Presence loading below can
+    // still use the exact world assignment and world document directly.
+    var worldNames: [String: String] = [:]
+    do {
+      worldNames = Dictionary(
+        uniqueKeysWithValues: try context.catalog().allWorlds().map { ($0.id, $0.name) })
+    } catch {
+      issues.append(
+        WebProjectionIssue(code: "world_catalog_unavailable", scope: "agent_assignments")
       )
-      let rows = try sourceAgents.map { source in
-        let presence = presences[source.id]
-        return NativeAgentRow(
-          id: source.id,
-          name: source.name,
-          maximumActionsPerResponse: source.maximumActionsPerResponse,
-          hasProfile: source.profile != nil,
-          worldAssignment: source.worldAssignment.map {
-            NativeAgentAssignment(
-              worldID: $0.worldID,
-              assignedAt: $0.assignedAt,
-              worldName: worldNames[$0.worldID]
-            )
-          },
-          activePresence: presence,
-          notifications: presence?.notifications ?? .none,
-          visual: try StableVisualIdentity.snapshot(for: source.id),
-          createdAt: source.createdAt,
-          updatedAt: source.updatedAt
+    }
+
+    var presences: [String: NativeAgentPresence] = [:]
+    let assignedAgents = sourceAgents.filter { $0.worldAssignment != nil }
+    if !assignedAgents.isEmpty {
+      do {
+        let result = try activePresences(
+          for: sourceAgents,
+          worldNames: worldNames,
+          context: context
+        )
+        presences = result.presences
+        issues.append(contentsOf: result.issues)
+      } catch {
+        // Inventory is needed only to materialize active world presence. A
+        // damaged inventory must not prevent the Agent Manager from showing
+        // identities and assignments.
+        issues.append(
+          WebProjectionIssue(code: "agent_presence_unavailable", scope: "agent_presence")
         )
       }
-      return NativeAgentManagerSnapshot(agents: rows, count: agentStore.allAgents().count)
     }
+
+    let rows = try sourceAgents.map { source in
+      let presence = presences[source.id]
+      return NativeAgentRow(
+        id: source.id,
+        name: source.name,
+        maximumActionsPerResponse: source.maximumActionsPerResponse,
+        hasProfile: source.profile != nil,
+        worldAssignment: source.worldAssignment.map {
+          NativeAgentAssignment(
+            worldID: $0.worldID,
+            assignedAt: $0.assignedAt,
+            worldName: worldNames[$0.worldID]
+          )
+        },
+        activePresence: presence,
+        notifications: presence?.notifications ?? .none,
+        visual: try StableVisualIdentity.snapshot(for: source.id),
+        createdAt: source.createdAt,
+        updatedAt: source.updatedAt
+      )
+    }
+    return NativeAgentManagerSnapshot(
+      agents: rows,
+      count: allAgents.count,
+      availability: WebProjectionAvailability(issues: issues)
+    )
   }
 
   public func inventory() throws -> NativeInventorySnapshot {
-    try withLockedProductState { _, _, _, inventory in
-      let allSources = inventory.allInventoryObjects()
-      let sources = Array(allSources.prefix(maximumSources))
-      let sourceCounts = Dictionary(grouping: allSources, by: \.folderID)
-        .mapValues(\.count)
-      let folders = inventory.allInventoryFolders().prefix(maximumSources).map {
-        NativeInventoryFolderRow(
-          id: $0.id,
-          name: $0.name,
-          parentID: $0.parentID,
-          sourceCount: sourceCounts[$0.id, default: 0]
-        )
-      }
-      let readinessByID = try Dictionary(
-        uniqueKeysWithValues: allSources.map { source in
-          (source.id, try inventory.readiness(of: source))
-        }
-      )
-      let readySourceCount = readinessByID.values.lazy.filter(\.ready).count
-      let rows = try sources.map { source -> NativeInventorySourceRow in
-        guard let readiness = readinessByID[source.id] else {
-          throw MikroKhorosError.persistence("Inventory source readiness disappeared")
-        }
-        let package = try inventory.package(contentHash: source.packageHash).manifest
-        return NativeInventorySourceRow(
-          id: source.id,
-          name: source.name,
-          folderID: source.folderID,
-          packageID: source.packageID,
-          packageVersion: source.packageVersion,
-          packageHash: source.packageHash,
-          revision: source.revision,
-          configurationFieldIDs: source.configuration.keys.sorted().prefix(maximumFields).map {
-            $0
-          },
-          credentialFieldIDs: source.credentialHandles.keys.sorted().prefix(maximumFields).map {
-            $0
-          },
-          requestedCapabilityIDs: source.requestedCapabilities.map(\.rawValue).sorted(),
-          grantedCapabilityIDs: source.grantedCapabilities.map(\.rawValue).sorted(),
-          readiness: NativeInventoryReadiness(
-            isReady: readiness.ready,
-            missingConfigurationFieldIDs: Array(
-              readiness.missingConfiguration.prefix(maximumFields)),
-            missingCredentialFieldIDs: Array(readiness.missingCredentials.prefix(maximumFields)),
-            missingCapabilityIDs: readiness.missingCapabilities.map(\.rawValue).sorted()
-          ),
-          management: managementContract(for: package.management),
-          worldBindingID: source.worldBinding?.worldID,
-          forkProvenance: source.forkProvenance.map {
-            NativeInventoryForkProvenance(
-              parentSourceID: $0.parentInventoryObjectID,
-              parentRevision: $0.parentRevision,
-              forkedAt: $0.forkedAt
-            )
-          },
-          templateSource: source.templateSource.map {
-            NativeTemplateSourceReference(
-              templateID: $0.templateID,
-              templateVersion: $0.templateVersion,
-              componentKey: $0.componentKey
-            )
-          },
-          visual: try StableVisualIdentity.snapshot(for: source.id),
-          updatedAt: source.updatedAt
-        )
-      }
-      return NativeInventorySnapshot(
-        folders: Array(folders),
-        sources: rows,
-        counts: NativeInventoryCounts(
-          folders: inventory.allInventoryFolders().count,
-          sources: allSources.count,
-          readySources: readySourceCount
-        )
+    try withReadContext { context in
+      try inventory(readContext: context)
+    }
+  }
+
+  /// Projects Inventory within an existing read transaction.
+  public func inventory(readContext context: ProductReadContext) throws
+    -> NativeInventorySnapshot
+  {
+    guard context.layout == layout else {
+      throw WebProjectionFailure.invalidRequiredState
+    }
+    let inventory = try context.inventoryStore()
+    let allSources = inventory.allInventoryObjects()
+    let sources = Array(allSources.prefix(maximumSources))
+    let sourceCounts = Dictionary(grouping: allSources, by: \.folderID)
+      .mapValues(\.count)
+    let folders = inventory.allInventoryFolders().prefix(maximumSources).map {
+      NativeInventoryFolderRow(
+        id: $0.id,
+        name: $0.name,
+        parentID: $0.parentID,
+        sourceCount: sourceCounts[$0.id, default: 0]
       )
     }
+    var issues: [WebProjectionIssue] = []
+    var readinessByID: [String: InventoryReadiness] = [:]
+    for source in allSources {
+      do {
+        readinessByID[source.id] = try inventory.readiness(of: source)
+      } catch {
+        issues.append(
+          WebProjectionIssue(
+            code: "inventory_readiness_unavailable",
+            scope: "inventory_source",
+            subjectID: source.id
+          )
+        )
+      }
+    }
+    var readySourceCount = readinessByID.values.lazy.filter(\.ready).count
+    let rows = sources.map { source -> NativeInventorySourceRow in
+      let readiness =
+        readinessByID[source.id]
+        ?? InventoryReadiness(
+          missingConfiguration: ["unavailable"],
+          missingCredentials: [],
+          missingCapabilities: []
+        )
+      let package = try? inventory.package(contentHash: source.packageHash).manifest
+      if readinessByID[source.id] == nil || package == nil {
+        issues.append(
+          WebProjectionIssue(
+            code: "inventory_source_unavailable",
+            scope: "inventory_source",
+            subjectID: source.id
+          )
+        )
+      }
+      if readiness.ready, package == nil { readySourceCount = max(0, readySourceCount - 1) }
+      let management =
+        package.map { managementContract(for: $0.management) }
+        ?? NativeManagementContract(fields: [], actions: [], views: [], reports: [])
+      return NativeInventorySourceRow(
+        id: source.id,
+        name: source.name,
+        folderID: source.folderID,
+        packageID: source.packageID,
+        packageVersion: source.packageVersion,
+        packageHash: source.packageHash,
+        revision: source.revision,
+        configurationFieldIDs: source.configuration.keys.sorted().prefix(maximumFields).map {
+          $0
+        },
+        credentialFieldIDs: source.credentialHandles.keys.sorted().prefix(maximumFields).map {
+          $0
+        },
+        requestedCapabilityIDs: source.requestedCapabilities.map(\.rawValue).sorted(),
+        grantedCapabilityIDs: source.grantedCapabilities.map(\.rawValue).sorted(),
+        readiness: NativeInventoryReadiness(
+          isReady: readiness.ready && package != nil,
+          missingConfigurationFieldIDs: Array(
+            readiness.missingConfiguration.prefix(maximumFields)),
+          missingCredentialFieldIDs: Array(readiness.missingCredentials.prefix(maximumFields)),
+          missingCapabilityIDs: readiness.missingCapabilities.map(\.rawValue).sorted()
+        ),
+        management: management,
+        worldBindingID: source.worldBinding?.worldID,
+        forkProvenance: source.forkProvenance.map {
+          NativeInventoryForkProvenance(
+            parentSourceID: $0.parentInventoryObjectID,
+            parentRevision: $0.parentRevision,
+            forkedAt: $0.forkedAt
+          )
+        },
+        templateSource: source.templateSource.map {
+          NativeTemplateSourceReference(
+            templateID: $0.templateID,
+            templateVersion: $0.templateVersion,
+            componentKey: $0.componentKey
+          )
+        },
+        visual: (try? StableVisualIdentity.snapshot(for: source.id))
+          ?? WorldVisualIdentitySnapshot(shapeIndex: 0, colorIndex: 0),
+        updatedAt: source.updatedAt
+      )
+    }
+    return NativeInventorySnapshot(
+      folders: Array(folders),
+      sources: rows,
+      counts: NativeInventoryCounts(
+        folders: inventory.allInventoryFolders().count,
+        sources: allSources.count,
+        readySources: readySourceCount
+      ),
+      availability: WebProjectionAvailability(issues: issues)
+    )
   }
 
   public func packages() throws -> NativePackagesSnapshot {
-    try withLockedProductState { _, _, _, inventory in
-      let retained = Array(
-        inventory.document.packages.sorted {
-          if $0.manifest.id != $1.manifest.id { return $0.manifest.id < $1.manifest.id }
-          if $0.manifest.version != $1.manifest.version {
-            return $0.manifest.version < $1.manifest.version
-          }
-          return $0.contentHash < $1.contentHash
-        }.prefix(maximumPackages))
-      let allSources = inventory.allInventoryObjects(includeDeleted: true)
-      let activeSources = inventory.allInventoryObjects()
-      let retainedRows = retained.map { package in
-        NativeRetainedPackageRow(
-          id: package.manifest.id,
-          version: package.manifest.version,
-          contentHash: package.contentHash,
-          displayName: boundedMetadata(package.manifest.displayName),
-          summary: boundedMetadata(package.manifest.object.summary),
-          runtime: package.manifest.runtime.rawValue,
-          visible: package.visible,
-          installedAt: package.installedAt,
-          sourceCount: activeSources.filter { $0.packageHash == package.contentHash }.count,
-          retainedSourceCount: allSources.filter { $0.packageHash == package.contentHash }.count,
-          management: managementSummary(for: package.manifest.management)
-        )
-      }
-      let installedVisible = Set(
-        inventory.document.packages.filter(\.visible).map {
-          "\($0.manifest.id)\u{0}\($0.manifest.version)"
+    try withReadContext { context in
+      try packages(readContext: context)
+    }
+  }
+
+  /// Projects the package catalog within an existing read transaction.
+  public func packages(readContext context: ProductReadContext) throws
+    -> NativePackagesSnapshot
+  {
+    guard context.layout == layout else {
+      throw WebProjectionFailure.invalidRequiredState
+    }
+    let inventory = try context.inventoryStore()
+    let retained = Array(
+      inventory.document.packages.sorted {
+        if $0.manifest.id != $1.manifest.id { return $0.manifest.id < $1.manifest.id }
+        if $0.manifest.version != $1.manifest.version {
+          return $0.manifest.version < $1.manifest.version
         }
-      )
-      let availableManifests = uniqueAvailableManifests(
-        FirstPartyPackageCatalog.available
-          + inventory.document.packages.filter(\.visible).map(\.manifest)
-      )
-      let availableRows = availableManifests.prefix(maximumPackages).map { manifest in
-        NativeAvailablePackageRow(
-          id: manifest.id,
-          version: manifest.version,
-          displayName: boundedMetadata(manifest.displayName),
-          summary: boundedMetadata(manifest.object.summary),
-          runtime: manifest.runtime.rawValue,
-          requestedCapabilityIDs: Array(
-            manifest.requestedCapabilities.map(\.rawValue).sorted().prefix(
-              Self.maximumManagementCapabilities
-            )
-          ),
-          isInstalled: installedVisible.contains("\(manifest.id)\u{0}\(manifest.version)"),
-          management: managementSummary(for: manifest.management)
-        )
-      }
-      return NativePackagesSnapshot(
-        packages: Array(availableRows),
-        retainedPackages: retainedRows,
-        counts: NativePackageCounts(
-          available: availableManifests.count,
-          retained: inventory.document.packages.count
-        )
+        return $0.contentHash < $1.contentHash
+      }.prefix(maximumPackages))
+    let allSources = inventory.allInventoryObjects(includeDeleted: true)
+    let activeSources = inventory.allInventoryObjects()
+    let retainedRows = retained.map { package in
+      NativeRetainedPackageRow(
+        id: package.manifest.id,
+        version: package.manifest.version,
+        contentHash: package.contentHash,
+        displayName: boundedMetadata(package.manifest.displayName),
+        summary: boundedMetadata(package.manifest.object.summary),
+        runtime: package.manifest.runtime.rawValue,
+        visible: package.visible,
+        installedAt: package.installedAt,
+        sourceCount: activeSources.filter { $0.packageHash == package.contentHash }.count,
+        retainedSourceCount: allSources.filter { $0.packageHash == package.contentHash }.count,
+        management: managementSummary(for: package.manifest.management)
       )
     }
+    let installedVisible = Set(
+      inventory.document.packages.filter(\.visible).map {
+        "\($0.manifest.id)\u{0}\($0.manifest.version)"
+      }
+    )
+    let availableManifests = uniqueAvailableManifests(
+      FirstPartyPackageCatalog.available
+        + inventory.document.packages.filter(\.visible).map(\.manifest)
+    )
+    let availableRows = availableManifests.prefix(maximumPackages).map { manifest in
+      NativeAvailablePackageRow(
+        id: manifest.id,
+        version: manifest.version,
+        displayName: boundedMetadata(manifest.displayName),
+        summary: boundedMetadata(manifest.object.summary),
+        runtime: manifest.runtime.rawValue,
+        requestedCapabilityIDs: Array(
+          manifest.requestedCapabilities.map(\.rawValue).sorted().prefix(
+            Self.maximumManagementCapabilities
+          )
+        ),
+        isInstalled: installedVisible.contains("\(manifest.id)\u{0}\(manifest.version)"),
+        management: managementSummary(for: manifest.management)
+      )
+    }
+    return NativePackagesSnapshot(
+      packages: Array(availableRows),
+      retainedPackages: retainedRows,
+      counts: NativePackageCounts(
+        available: availableManifests.count,
+        retained: inventory.document.packages.count
+      ),
+      availability: .ready
+    )
   }
 
   public func templates() throws -> NativeTemplatesSnapshot {
-    try withLockedProductState { _, _, _, _ in
-      let definitions = Array(
-        WorldTemplateCatalog.installedCLI().definitions.prefix(maximumTemplates))
-      let rows = definitions.map { definition in
-        let components = definition.components.prefix(maximumComponents).map {
-          NativeTemplateComponentRow(
-            key: $0.key,
-            packageID: $0.packageID,
-            packageVersion: $0.packageVersion,
-            inventoryName: $0.inventoryName,
-            requestedCoordinate: WorldCoordinateSnapshot($0.coordinate),
-            ownedObjectKeys: Array($0.ownedObjectKeys.prefix(maximumComponents))
-          )
-        }
-        let placements = templatePlacements(for: definition)
-        return NativeTemplateRow(
-          id: definition.id,
-          version: definition.version,
-          displayName: boundedMetadata(definition.displayName),
-          summary: boundedMetadata(definition.summary),
-          contentHash: definition.contentHash,
-          trusted: true,
-          components: components,
-          placements: placements
-        )
-      }
-      return NativeTemplatesSnapshot(
-        templates: rows, count: WorldTemplateCatalog.installedCLI().definitions.count)
+    try withReadContext { context in
+      try templates(readContext: context)
     }
   }
 
-  public func settings() throws -> NativeSettingsSnapshot {
-    try withLockedProductState { configuration, catalog, agentStore, inventory in
-      let settingRows = Dictionary(grouping: ConfigurationKey.all, by: settingsGroupID)
-      let order = ["agents", "runtime", "console", "presentation"]
-      let groups = order.compactMap { id -> NativeSettingsGroup? in
-        guard let keys = settingRows[id] else { return nil }
-        return NativeSettingsGroup(
-          id: id,
-          label: settingsGroupLabel(id),
-          settings: keys.sorted { $0.path < $1.path }.prefix(maximumFields).map {
-            NativeSettingRow(
-              key: $0.path, label: $0.path, value: $0.value(in: configuration).description)
-          }
+  /// Projects the template catalog within an existing read transaction.
+  public func templates(readContext context: ProductReadContext) throws
+    -> NativeTemplatesSnapshot
+  {
+    guard context.layout == layout else {
+      throw WebProjectionFailure.invalidRequiredState
+    }
+    let definitions = Array(
+      WorldTemplateCatalog.installedCLI().definitions.prefix(maximumTemplates))
+    var issues: [WebProjectionIssue] = []
+    let rows = definitions.map { definition in
+      let components = definition.components.prefix(maximumComponents).map {
+        NativeTemplateComponentRow(
+          key: $0.key,
+          packageID: $0.packageID,
+          packageVersion: $0.packageVersion,
+          inventoryName: $0.inventoryName,
+          requestedCoordinate: WorldCoordinateSnapshot($0.coordinate),
+          ownedObjectKeys: Array($0.ownedObjectKeys.prefix(maximumComponents))
         )
       }
-      let adapters = AIAdapterCatalog.detect().sorted { $0.definition.id < $1.definition.id }
-        .prefix(
-          maximumPackages
-        ).map {
-          NativeAdapterRow(
-            id: $0.definition.id,
-            label: $0.definition.name,
-            declared: true,
-            detected: $0.isDetected
-          )
-        }
-      return NativeSettingsSnapshot(
-        groups: groups,
-        currentWorld: catalog.currentWorld.map { NativeCurrentWorld(id: $0.id, name: $0.name) },
-        status: NativeSettingsStatus(
-          state: "ready",
-          hasCurrentWorld: catalog.currentWorld != nil
-        ),
-        counts: NativeProductCounts(
-          worlds: catalog.allWorlds().count,
-          agents: agentStore.allAgents().count,
-          inventorySources: inventory.allInventoryObjects().count,
-          packages: inventory.document.packages.count,
-          templates: WorldTemplateCatalog.installedCLI().definitions.count
-        ),
-        adapters: adapters
+      let placementResult = templatePlacements(for: definition)
+      issues.append(contentsOf: placementResult.issues)
+      return NativeTemplateRow(
+        id: definition.id,
+        version: definition.version,
+        displayName: boundedMetadata(definition.displayName),
+        summary: boundedMetadata(definition.summary),
+        contentHash: definition.contentHash,
+        trusted: true,
+        components: components,
+        placements: placementResult.placements
       )
     }
+    return NativeTemplatesSnapshot(
+      templates: rows,
+      count: WorldTemplateCatalog.installedCLI().definitions.count,
+      availability: WebProjectionAvailability(issues: issues)
+    )
+  }
+
+  public func settings() throws -> NativeSettingsSnapshot {
+    try withReadContext { context in
+      try settings(readContext: context)
+    }
+  }
+
+  /// Projects settings and its subsystem readiness within an existing read
+  /// transaction.
+  public func settings(readContext context: ProductReadContext) throws
+    -> NativeSettingsSnapshot
+  {
+    guard context.layout == layout else {
+      throw WebProjectionFailure.invalidRequiredState
+    }
+    let configuration = try context.configuration()
+    let settingRows = Dictionary(grouping: ConfigurationKey.all, by: settingsGroupID)
+    let order = ["agents", "runtime", "console", "presentation"]
+    let groups = order.compactMap { id -> NativeSettingsGroup? in
+      guard let keys = settingRows[id] else { return nil }
+      return NativeSettingsGroup(
+        id: id,
+        label: settingsGroupLabel(id),
+        settings: keys.sorted { $0.path < $1.path }.prefix(maximumFields).map {
+          NativeSettingRow(
+            key: $0.path, label: $0.path, value: $0.value(in: configuration).description)
+        }
+      )
+    }
+    let adapters = AIAdapterCatalog.detect().sorted { $0.definition.id < $1.definition.id }
+      .prefix(
+        maximumPackages
+      ).map {
+        NativeAdapterRow(
+          id: $0.definition.id,
+          label: $0.definition.name,
+          declared: true,
+          detected: $0.isDetected
+        )
+      }
+
+    var issues: [WebProjectionIssue] = []
+    var catalog: WorldCatalogStore?
+    do {
+      catalog = try context.catalog()
+    } catch {
+      issues.append(WebProjectionIssue(code: "world_catalog_unavailable", scope: "settings"))
+    }
+
+    var agentStore: AgentStore?
+    do {
+      agentStore = try context.agentStore()
+    } catch {
+      issues.append(WebProjectionIssue(code: "agent_store_unavailable", scope: "settings"))
+    }
+
+    var inventory: InventoryStore?
+    do {
+      inventory = try context.inventoryStore()
+    } catch {
+      issues.append(WebProjectionIssue(code: "inventory_store_unavailable", scope: "settings"))
+    }
+
+    let templateCount = WorldTemplateCatalog.installedCLI().definitions.count
+    return NativeSettingsSnapshot(
+      groups: groups,
+      currentWorld: catalog?.currentWorld.map {
+        NativeCurrentWorld(id: $0.id, name: $0.name)
+      },
+      status: NativeSettingsStatus(
+        state: issues.isEmpty ? "ready" : "degraded",
+        hasCurrentWorld: catalog?.currentWorld != nil
+      ),
+      counts: NativeProductCounts(
+        worlds: catalog?.allWorlds().count ?? 0,
+        agents: agentStore?.allAgents().count ?? 0,
+        inventorySources: inventory?.allInventoryObjects().count ?? 0,
+        packages: inventory?.document.packages.count ?? 0,
+        templates: templateCount
+      ),
+      adapters: adapters,
+      availability: WebProjectionAvailability(issues: issues)
+    )
+  }
+
+  private struct PresenceProjectionResult {
+    let presences: [String: NativeAgentPresence]
+    let issues: [WebProjectionIssue]
   }
 
   private func activePresences(
     for sources: [UserAgentRecord],
     worldNames: [String: String],
-    configuration: RuntimeConfiguration,
-    inventory: InventoryStore
-  ) throws -> [String: NativeAgentPresence] {
+    context: ProductReadContext
+  ) throws -> PresenceProjectionResult {
     let sourceWorlds = Set(sources.compactMap(\.worldAssignment?.worldID))
     let boundedWorlds = Array(sourceWorlds.sorted().prefix(maximumAgents))
     var result: [String: NativeAgentPresence] = [:]
+    var issues: [WebProjectionIssue] = []
     for worldID in boundedWorlds {
-      guard
-        let worldDocument = try? WorldStore.load(
-          from: layout.worldURL(for: worldID),
-          maximumBytes: configuration.runtime.maximumWorldBytes
-        ), worldDocument.worldID == worldID, worldDocument.credit != nil,
-        let runtime = try? WorldRuntime(
-          document: worldDocument,
-          configuration: configuration,
-          inventory: inventory,
-          treasuryAuthority: nil
-        )
-      else { continue }
-      for agent in runtime.harness.agents where result[agent.hash] == nil {
-        guard let source = sources.first(where: { $0.id == agent.hash }) else { continue }
-        let equipment = try agent.holdings.occupiedRoots.prefix(maximumEquipment).map {
-          NativeAgentEquipment(
-            id: $0.hash,
-            name: $0.name,
-            visual: try StableVisualIdentity.snapshot(for: $0.hash)
+      do {
+        let worldDocument = try context.worldDocument(worldID: worldID)
+        guard worldDocument.worldID == worldID, worldDocument.credit != nil else {
+          issues.append(
+            WebProjectionIssue(
+              code: "world_presence_unavailable",
+              scope: "agent_presence",
+              subjectID: worldID
+            )
+          )
+          continue
+        }
+        let runtime = try context.worldRuntime(worldID: worldID)
+        var runtimeAgentIDs: Set<String> = []
+        for agent in runtime.harness.agents {
+          runtimeAgentIDs.insert(agent.hash)
+          guard result[agent.hash] == nil else { continue }
+          guard let source = sources.first(where: { $0.id == agent.hash }) else { continue }
+          guard source.worldAssignment?.worldID == worldID else { continue }
+          do {
+            let equipment = try agent.holdings.occupiedRoots.prefix(maximumEquipment).map {
+              NativeAgentEquipment(
+                id: $0.hash,
+                name: $0.name,
+                visual: try StableVisualIdentity.snapshot(for: $0.hash)
+              )
+            }
+            result[agent.hash] = NativeAgentPresence(
+              isActive: agent.isInWorld,
+              worldID: worldID,
+              worldName: worldNames[worldID],
+              containerID: agent.space.owner.hash,
+              coordinate: WorldCoordinateSnapshot(agent.coordinate),
+              equipment: equipment,
+              equipmentCount: agent.holdings.occupiedRoots.count,
+              lifecycle: try lifecycleObjects(for: source, runtime: runtime),
+              holdings: try holdingSlots(for: agent),
+              primaryHoldingID: agent.primaryHeldObject?.hash,
+              notifications: notificationSummary(for: agent)
+            )
+          } catch {
+            issues.append(
+              WebProjectionIssue(
+                code: "agent_presence_unavailable",
+                scope: "agent_presence",
+                subjectID: source.id
+              )
+            )
+          }
+        }
+        // An assignment is user-visible even when the corresponding world
+        // runtime does not contain the agent. Keep the identity row and make
+        // the missing presence explicit rather than silently presenting an
+        // apparently healthy, but incomplete, projection.
+        for source in sources
+        where source.worldAssignment?.worldID == worldID
+          && !runtimeAgentIDs.contains(source.id)
+        {
+          issues.append(
+            WebProjectionIssue(
+              code: "agent_presence_unavailable",
+              scope: "agent_presence",
+              subjectID: source.id
+            )
           )
         }
-        result[agent.hash] = NativeAgentPresence(
-          isActive: agent.isInWorld,
-          worldID: worldID,
-          worldName: worldNames[worldID],
-          containerID: agent.space.owner.hash,
-          coordinate: WorldCoordinateSnapshot(agent.coordinate),
-          equipment: equipment,
-          equipmentCount: agent.holdings.occupiedRoots.count,
-          lifecycle: try lifecycleObjects(for: source, runtime: runtime),
-          holdings: try holdingSlots(for: agent),
-          primaryHoldingID: agent.primaryHeldObject?.hash,
-          notifications: notificationSummary(for: agent)
+      } catch {
+        issues.append(
+          WebProjectionIssue(
+            code: "world_presence_unavailable",
+            scope: "agent_presence",
+            subjectID: worldID
+          )
         )
       }
     }
-    return result
+    return PresenceProjectionResult(presences: result, issues: issues)
   }
 
   /// Produces the bounded, host-safe representation of a declared management
@@ -592,9 +881,15 @@ public final class WebProjectionService: @unchecked Sendable {
     )
   }
 
+  private struct TemplatePlacementResult {
+    let placements: [NativeTemplatePlacementRow]
+    let issues: [WebProjectionIssue]
+  }
+
   private func templatePlacements(
     for definition: WorldTemplateDefinition
-  ) -> [NativeTemplatePlacementRow] {
+  ) -> TemplatePlacementResult {
+    var issues: [WebProjectionIssue] = []
     let allRows = definition.components.prefix(maximumComponents).flatMap { component in
       var rows = [
         NativeTemplatePlacementRow(
@@ -606,7 +901,22 @@ public final class WebProjectionService: @unchecked Sendable {
           requestedCoordinate: WorldCoordinateSnapshot(component.coordinate)
         )
       ]
-      let manifest = try? FirstPartyPackageCatalog.manifest(named: component.packageID)
+      let manifest: ObjectPackageManifest?
+      do {
+        manifest = try templateManifestLoader(component.packageID)
+      } catch {
+        // The component root and its declared object keys remain useful even
+        // when the optional built-in manifest cannot be read. Keep the
+        // fallback rows below, and expose only a bounded public issue.
+        manifest = nil
+        issues.append(
+          WebProjectionIssue(
+            code: "template_package_unavailable",
+            scope: "template_component",
+            subjectID: component.packageID
+          )
+        )
+      }
       let definitions =
         manifest?.ownedObjects.filter { component.ownedObjectKeys.contains($0.id) }
         ?? []
@@ -634,7 +944,10 @@ public final class WebProjectionService: @unchecked Sendable {
       }
       return Array(rows.prefix(maximumComponents))
     }
-    return Array(allRows.prefix(maximumComponents))
+    return TemplatePlacementResult(
+      placements: Array(allRows.prefix(maximumComponents)),
+      issues: issues
+    )
   }
 
   private func uniqueAvailableManifests(
@@ -652,33 +965,15 @@ public final class WebProjectionService: @unchecked Sendable {
     }
   }
 
-  private func withLockedProductState<Value>(
-    _ body: (
-      RuntimeConfiguration,
-      WorldCatalogStore,
-      AgentStore,
-      InventoryStore
-    ) throws -> Value
+  /// Performs one bounded, recovery-aware read transaction. Store instances
+  /// are loaded on demand so an independent projection does not fail merely
+  /// because an unrelated store is unavailable. The lock remains retained by
+  /// the context for the complete duration of the projection.
+  private func withReadContext<Value>(
+    _ body: (ProductReadContext) throws -> Value
   ) throws -> Value {
-    let lock = try ProductStateLock(root: layout.canonicalRoot)
-    defer { withExtendedLifetime(lock) {} }
-    try ProductStateTransaction.recoverPending(root: layout.canonicalRoot)
-    let configuration = try ConfigurationStore.load(from: layout.configurationURL)
-    let catalog = try WorldCatalogStore(
-      url: layout.catalogURL,
-      maximumBytes: configuration.runtime.maximumWorldBytes
-    )
-    let agentStore = try AgentStore(
-      url: layout.agentURL,
-      maximumBytes: configuration.runtime.maximumAgentStoreBytes
-    )
-    let inventory = try InventoryStore(
-      url: layout.inventoryURL,
-      packageDirectory: layout.packagesDirectoryURL,
-      limits: configuration.runtime,
-      runtimeRegistry: .installedCLI()
-    )
-    return try body(configuration, catalog, agentStore, inventory)
+    let context = try ProductReadContext(layout: layout)
+    return try body(context)
   }
 
   private func settingsGroupID(for key: ConfigurationKey) -> String {
@@ -707,6 +1002,32 @@ public final class WebProjectionService: @unchecked Sendable {
 public struct NativeAgentManagerSnapshot: Codable, Equatable, Sendable {
   public let agents: [NativeAgentRow]
   public let count: Int
+  public let availability: WebProjectionAvailability
+
+  private enum CodingKeys: String, CodingKey {
+    case agents, count, availability
+  }
+
+  public init(
+    agents: [NativeAgentRow],
+    count: Int,
+    availability: WebProjectionAvailability = .ready
+  ) {
+    self.agents = agents
+    self.count = count
+    self.availability = availability
+  }
+
+  public init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    agents = try container.decode([NativeAgentRow].self, forKey: .agents)
+    count = try container.decode(Int.self, forKey: .count)
+    availability =
+      try container.decodeIfPresent(
+        WebProjectionAvailability.self,
+        forKey: .availability
+      ) ?? .ready
+  }
 }
 
 public struct NativeAgentRow: Codable, Equatable, Sendable {
@@ -786,6 +1107,35 @@ public struct NativeInventorySnapshot: Codable, Equatable, Sendable {
   public let folders: [NativeInventoryFolderRow]
   public let sources: [NativeInventorySourceRow]
   public let counts: NativeInventoryCounts
+  public let availability: WebProjectionAvailability
+
+  private enum CodingKeys: String, CodingKey {
+    case folders, sources, counts, availability
+  }
+
+  public init(
+    folders: [NativeInventoryFolderRow],
+    sources: [NativeInventorySourceRow],
+    counts: NativeInventoryCounts,
+    availability: WebProjectionAvailability = .ready
+  ) {
+    self.folders = folders
+    self.sources = sources
+    self.counts = counts
+    self.availability = availability
+  }
+
+  public init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    folders = try container.decode([NativeInventoryFolderRow].self, forKey: .folders)
+    sources = try container.decode([NativeInventorySourceRow].self, forKey: .sources)
+    counts = try container.decode(NativeInventoryCounts.self, forKey: .counts)
+    availability =
+      try container.decodeIfPresent(
+        WebProjectionAvailability.self,
+        forKey: .availability
+      ) ?? .ready
+  }
 }
 
 public struct NativeInventoryFolderRow: Codable, Equatable, Sendable {
@@ -907,6 +1257,38 @@ public struct NativePackagesSnapshot: Codable, Equatable, Sendable {
   public let packages: [NativeAvailablePackageRow]
   public let retainedPackages: [NativeRetainedPackageRow]
   public let counts: NativePackageCounts
+  public let availability: WebProjectionAvailability
+
+  private enum CodingKeys: String, CodingKey {
+    case packages, retainedPackages, counts, availability
+  }
+
+  public init(
+    packages: [NativeAvailablePackageRow],
+    retainedPackages: [NativeRetainedPackageRow],
+    counts: NativePackageCounts,
+    availability: WebProjectionAvailability = .ready
+  ) {
+    self.packages = packages
+    self.retainedPackages = retainedPackages
+    self.counts = counts
+    self.availability = availability
+  }
+
+  public init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    packages = try container.decode([NativeAvailablePackageRow].self, forKey: .packages)
+    retainedPackages = try container.decode(
+      [NativeRetainedPackageRow].self,
+      forKey: .retainedPackages
+    )
+    counts = try container.decode(NativePackageCounts.self, forKey: .counts)
+    availability =
+      try container.decodeIfPresent(
+        WebProjectionAvailability.self,
+        forKey: .availability
+      ) ?? .ready
+  }
 }
 
 public struct NativeAvailablePackageRow: Codable, Equatable, Sendable {
@@ -948,6 +1330,32 @@ public struct NativePackageCounts: Codable, Equatable, Sendable {
 public struct NativeTemplatesSnapshot: Codable, Equatable, Sendable {
   public let templates: [NativeTemplateRow]
   public let count: Int
+  public let availability: WebProjectionAvailability
+
+  private enum CodingKeys: String, CodingKey {
+    case templates, count, availability
+  }
+
+  public init(
+    templates: [NativeTemplateRow],
+    count: Int,
+    availability: WebProjectionAvailability = .ready
+  ) {
+    self.templates = templates
+    self.count = count
+    self.availability = availability
+  }
+
+  public init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    templates = try container.decode([NativeTemplateRow].self, forKey: .templates)
+    count = try container.decode(Int.self, forKey: .count)
+    availability =
+      try container.decodeIfPresent(
+        WebProjectionAvailability.self,
+        forKey: .availability
+      ) ?? .ready
+  }
 }
 
 public struct NativeTemplateRow: Codable, Equatable, Sendable {
@@ -985,6 +1393,41 @@ public struct NativeSettingsSnapshot: Codable, Equatable, Sendable {
   public let status: NativeSettingsStatus
   public let counts: NativeProductCounts
   public let adapters: [NativeAdapterRow]
+  public let availability: WebProjectionAvailability
+
+  private enum CodingKeys: String, CodingKey {
+    case groups, currentWorld, status, counts, adapters, availability
+  }
+
+  public init(
+    groups: [NativeSettingsGroup],
+    currentWorld: NativeCurrentWorld?,
+    status: NativeSettingsStatus,
+    counts: NativeProductCounts,
+    adapters: [NativeAdapterRow],
+    availability: WebProjectionAvailability = .ready
+  ) {
+    self.groups = groups
+    self.currentWorld = currentWorld
+    self.status = status
+    self.counts = counts
+    self.adapters = adapters
+    self.availability = availability
+  }
+
+  public init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    groups = try container.decode([NativeSettingsGroup].self, forKey: .groups)
+    currentWorld = try container.decodeIfPresent(NativeCurrentWorld.self, forKey: .currentWorld)
+    status = try container.decode(NativeSettingsStatus.self, forKey: .status)
+    counts = try container.decode(NativeProductCounts.self, forKey: .counts)
+    adapters = try container.decode([NativeAdapterRow].self, forKey: .adapters)
+    availability =
+      try container.decodeIfPresent(
+        WebProjectionAvailability.self,
+        forKey: .availability
+      ) ?? .ready
+  }
 }
 
 /// A bounded host-facing health summary. It exposes neither transport paths
@@ -1024,4 +1467,40 @@ public struct NativeAdapterRow: Codable, Equatable, Sendable {
   public let label: String
   public let declared: Bool
   public let detected: Bool
+  public let status: String?
+  public let executable: String?
+  public let version: String?
+  public let auth: String?
+  public let modelSource: String?
+  public let models: [String]?
+  public let reasoning: [String]?
+  public let serviceTiers: [String]?
+
+  public init(
+    id: String,
+    label: String,
+    declared: Bool,
+    detected: Bool,
+    status: String? = nil,
+    executable: String? = nil,
+    version: String? = nil,
+    auth: String? = nil,
+    modelSource: String? = nil,
+    models: [String]? = nil,
+    reasoning: [String]? = nil,
+    serviceTiers: [String]? = nil
+  ) {
+    self.id = id
+    self.label = label
+    self.declared = declared
+    self.detected = detected
+    self.status = status
+    self.executable = executable
+    self.version = version
+    self.auth = auth
+    self.modelSource = modelSource
+    self.models = models
+    self.reasoning = reasoning
+    self.serviceTiers = serviceTiers
+  }
 }

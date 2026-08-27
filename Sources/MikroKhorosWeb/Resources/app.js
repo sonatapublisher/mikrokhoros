@@ -1,7 +1,29 @@
 const ID_PATTERN = /^[0-9a-f]{32}$/;
 const PREFERENCES_KEY = "mikrokhoros.web.preferences.v1";
+const WEB_RETRY_DELAYS_MS = Object.freeze([100, 400, 1000]);
+const WEB_ERROR_CODES = new Set([
+  "projection_unavailable",
+  "product_busy",
+  "capability_unavailable",
+  "service_stopping",
+  "contract_mismatch",
+]);
+const WEB_LIFECYCLE_STATES = Object.freeze({
+  bootstrapping: "bootstrapping",
+  authenticated: "authenticated",
+  sessionExpired: "sessionExpired",
+  hostOffline: "hostOffline",
+  contractMismatch: "contractMismatch",
+});
 const PRIMARY_WEB_VIEWS = ["world", "agentManager", "inventory", "packages", "templates"];
 const ROUTABLE_WEB_VIEWS = [...PRIMARY_WEB_VIEWS, "settings"];
+const DOMAIN_VIEW_KEYS = Object.freeze([
+  "agentManager",
+  "inventory",
+  "packages",
+  "templates",
+  "settings",
+]);
 const WEB_VIEW_META = {
   world: { label: "World", icon: "globe", description: "Explore the selected world and its active objects." },
   agentManager: { label: "Agent Manager", icon: "user-plus", description: "Create, inspect, and place agent identities." },
@@ -89,6 +111,7 @@ const elements = {
   workspaceDescription: document.querySelector("#workspaceDescription"),
   webCapabilityContextActions: document.querySelector("#webCapabilityContextActions"),
   workspaceRefresh: document.querySelector("#workspaceRefresh"),
+  globalWebState: document.querySelector("#globalWebState"),
   workspaceScrollRegion: document.querySelector("#workspaceScrollRegion"),
   workspaceState: document.querySelector("#workspaceState"),
   workspaceContent: document.querySelector("#workspaceContent"),
@@ -242,9 +265,23 @@ const state = {
   consoleQueue: [],
   consoleRunning: false,
   webView: "world",
+  webLifecycle: WEB_LIFECYCLE_STATES.bootstrapping,
+  webLifecycleGeneration: 0,
+  webLifecycleReason: null,
+  webLifecycleRequestID: null,
+  webLifecycleOperationalError: null,
+  domainSnapshots: new Map(),
+  domainSelections: {},
+  domainStatuses: new Map(),
+  domainRequests: new Map(),
+  domainGenerations: new Map(),
   capabilities: [],
   capabilitiesLoaded: false,
   capabilitiesError: null,
+  capabilitiesErrorCode: null,
+  capabilitiesErrorRequestID: null,
+  capabilitiesGeneration: 0,
+  capabilitiesRequest: null,
   selectedOperationID: null,
   webRequest: null,
   webCombobox: null,
@@ -798,7 +835,7 @@ function scheduleCommandCompletions() {
       const result = await requestWorldCommand("completions", source);
       if (sequence !== state.consoleCompletionSequence || source !== elements.worldCommandInput.value) return;
       const suggestions = validCommandSuggestions(result);
-      if (!suggestions) throw new Error("request");
+      if (!suggestions) throw contractMismatchError();
       renderCommandSuggestions(suggestions.filter((value) => value.value !== source));
     } catch {
       if (sequence === state.consoleCompletionSequence) closeCommandSuggestions();
@@ -880,7 +917,7 @@ async function processConsoleQueue() {
   const parts = consoleEntry();
   try {
     const result = await requestWorldCommand("execute", source);
-    if (!validCommandExecution(result)) throw new Error("request");
+    if (!validCommandExecution(result)) throw contractMismatchError();
     finishConsoleEntry(parts, result);
     if (result.refreshWorld && result.exitStatus === 0) {
       await loadWorld({
@@ -893,9 +930,13 @@ async function processConsoleQueue() {
     const message = error?.code === "busy"
       ? "Another World command is already running. This command was not retried."
       : error?.code === "session"
-        ? "The local browser session has ended. Restart khoros web."
-        : error?.code === "world"
-          ? "Choose an available World before running a command."
+        ? "This local session has ended. Restart khoros web and open its newest complete link."
+      : error?.code === "world"
+        ? "Choose an available World before running a command."
+        : error?.code === "hostOffline"
+          ? "The local mikrokhoros host is not running."
+          : error?.code === "contractMismatch"
+            ? "The installed Web assets do not match this khoros binary. Reinstall mikrokhoros."
           : "The World command service could not complete this request.";
     finishConsoleEntry(parts, {
       displayCommand: "command request",
@@ -912,6 +953,7 @@ async function processConsoleQueue() {
 
 function submitWorldCommand(event) {
   event.preventDefault();
+  if (!guardWebAction()) return;
   const source = elements.worldCommandInput.value.trim();
   if (!source) return;
   if (!isExactID(state.snapshot?.selectedWorldID)) {
@@ -1090,79 +1132,767 @@ function reconcileConsoleContext(previousSnapshot, nextSnapshot) {
 }
 
 function setWorldCommandAvailability(available) {
-  elements.worldCommandInput.disabled = !available;
-  elements.worldCommandSubmit.disabled = !available;
+  setWebActionAvailable(elements.worldCommandInput, available);
+  setWebActionAvailable(elements.worldCommandSubmit, available);
   elements.worldCommandInput.placeholder = available ? "world show" : "Choose an available World";
   if (!available) closeCommandSuggestions();
 }
 
-function setStatus(title, description, symbol = "circle-notch") {
+function setStatus(title, description, symbol = "circle-notch", { requestID = null, retry = null } = {}) {
   const heading = elements.worldStatus.querySelector("h1");
   const paragraph = elements.worldStatus.querySelector("p");
   const image = elements.worldStatus.querySelector("img");
+  elements.worldStatus.querySelector(".world-status-actions")?.remove();
   heading.textContent = title;
   paragraph.textContent = description;
   image.src = `/icons/phosphor/${symbol}.svg`;
   elements.worldStatus.hidden = false;
+  const safeRequestID = boundedRequestID(requestID);
+  if (!retry && !safeRequestID) return;
+  const actions = node("div", "world-status-actions");
+  if (retry) {
+    const button = node("button", "world-status-action", "Retry");
+    button.type = "button";
+    button.addEventListener("click", retry);
+    actions.append(button);
+  }
+  if (safeRequestID) actions.append(node("code", "world-status-reference", `Request ${safeRequestID}`));
+  elements.worldStatus.append(actions);
 }
 
 function clearStatus() {
+  elements.worldStatus.querySelector(".world-status-actions")?.remove();
   elements.worldStatus.hidden = true;
 }
 
+function webLifecycleCopy() {
+  if (state.webLifecycleOperationalError) {
+    return {
+      title: "Local host needs attention",
+      message: state.webLifecycleOperationalError.message,
+      icon: "warning-circle",
+      action: "Retry",
+    };
+  }
+  if (state.webLifecycle === WEB_LIFECYCLE_STATES.sessionExpired) {
+    return state.webLifecycleReason === "launch"
+      ? {
+          title: "Launch link unavailable",
+          message: "This launch link has expired or was already used in another browser. Stop and rerun khoros web, then open the newest complete link.",
+          icon: "shield",
+        }
+      : {
+          title: "Session ended",
+          message: "This local session has ended. Restart khoros web and open its newest complete link.",
+          icon: "shield",
+        };
+  }
+  if (state.webLifecycle === WEB_LIFECYCLE_STATES.hostOffline) {
+    return {
+      title: "Local host unavailable",
+      message: "The local mikrokhoros host is not running.",
+      icon: "circle-notch",
+      action: "Retry",
+    };
+  }
+  if (state.webLifecycle === WEB_LIFECYCLE_STATES.contractMismatch) {
+    return {
+      title: "Web assets need reinstalling",
+      message: "The installed Web assets do not match this khoros binary. Reinstall mikrokhoros.",
+      icon: "warning-circle",
+    };
+  }
+  return null;
+}
+
+function webActionsAllowed() {
+  return state.webLifecycle === WEB_LIFECYCLE_STATES.authenticated;
+}
+
+function webActionError() {
+  if (webActionsAllowed()) return null;
+  const copy = webLifecycleCopy();
+  const code = state.webLifecycle === WEB_LIFECYCLE_STATES.sessionExpired
+    ? "session"
+    : state.webLifecycle === WEB_LIFECYCLE_STATES.hostOffline
+      ? "hostOffline"
+      : state.webLifecycle === WEB_LIFECYCLE_STATES.contractMismatch
+        ? "contractMismatch"
+        : "notReady";
+  return webClientError(
+    code,
+    copy?.message || "The local session is still starting. Try again in a moment.",
+    { requestID: state.webLifecycleRequestID },
+  );
+}
+
+function guardWebAction({ notify = true } = {}) {
+  const error = webActionError();
+  if (!error) return true;
+  if (notify) {
+    showToast(error.message);
+    announce(error.message);
+  }
+  return false;
+}
+
+function requireWebAction() {
+  const error = webActionError();
+  if (error) throw error;
+}
+
+function webGenerationCurrent(generation) {
+  return generation === state.webLifecycleGeneration;
+}
+
+function staleWebResultError(generation = state.webLifecycleGeneration) {
+  return webClientError(
+    "stale",
+    "The local Web result is no longer current.",
+    { generation },
+  );
+}
+
+function requireWebGeneration(generation) {
+  if (!webGenerationCurrent(generation)) throw staleWebResultError(generation);
+}
+
+function purgeWebSensitiveState() {
+  cancelPendingObjectActivation();
+  window.clearTimeout(state.emptyCellDismissalClearTimer);
+  window.clearTimeout(state.suppressClearTimer);
+  window.clearTimeout(state.toastTimer);
+  window.clearTimeout(state.zoomTimer);
+  window.clearTimeout(state.followTimer);
+  window.clearTimeout(state.consoleCompletionTimer);
+  state.emptyCellDismissalClearTimer = null;
+  state.suppressClearTimer = null;
+  state.toastTimer = null;
+  state.zoomTimer = null;
+  state.consoleCompletionTimer = null;
+  state.consoleCompletionSequence += 1;
+  state.pointerGesture = null;
+  state.consumeNextEmptyCellActivation = false;
+  state.suppressNextMapClick = false;
+  state.followGeneration += 1;
+  state.following = false;
+  state.followedAgentID = null;
+  state.followInFlight = false;
+  cancelDomainRequests();
+  cancelWebActivity();
+  closeActiveSurface({ restoreFocus: false });
+  closeActionSheet({ restoreFocus: false });
+  closeHelp({ restoreFocus: false });
+  closeInspector();
+  closeWorldCreateDialog({ restoreFocus: false, force: true });
+  closeAgentAddDialog({ restoreFocus: false, force: true });
+  state.worldCreateInFlight = false;
+  state.agentAddInFlight = false;
+  state.agentAddLoading = false;
+  state.agentAddWorldID = null;
+  state.agentAddOptions = [];
+  state.selectedAgentID = null;
+  state.agentAddAutoAdapt = false;
+
+  state.snapshot = null;
+  state.selectedObject = null;
+  state.loadingSequence += 1;
+  state.knownWorlds = [];
+  state.currentWorldID = null;
+  state.lastWorldRoute = null;
+  state.agentOrderByWorld.clear();
+  state.expandedAgentWorlds.clear();
+  state.domainSnapshots.clear();
+  state.domainSelections = {};
+  state.domainStatuses.clear();
+  state.capabilities = [];
+  state.capabilitiesLoaded = false;
+  state.capabilitiesError = null;
+  state.capabilitiesErrorCode = null;
+  state.capabilitiesErrorRequestID = null;
+  state.capabilitiesRequest?.abort?.();
+  state.capabilitiesGeneration += 1;
+  state.capabilitiesRequest = null;
+  state.consoleQueue = [];
+  state.consoleRunning = false;
+  state.consoleSuggestions = [];
+  state.consoleSuggestionIndex = -1;
+  state.consoleLiveCoordinate = null;
+  state.consoleLastCoordinate = null;
+  state.consoleContextWorldID = null;
+  state.consoleContextContainerID = null;
+  state.consoleContextFrozen = false;
+  state.controllerTranscript = [];
+  state.selectedOperationID = null;
+  state.actionWorldLock = null;
+  state.actionReturnFocus = null;
+  state.activeActionLabel = null;
+  state.privateRevealed = false;
+  state.workspaceScrollPositions.clear();
+  state.domainSidebarScrollPositions.clear();
+  state.activeWorkspaceScrollKey = null;
+
+  try {
+    const sidebar = preferences().sidebar || {};
+    window.localStorage.setItem(PREFERENCES_KEY, JSON.stringify({
+      pins: {},
+      reports: {},
+      views: {},
+      inspector: {},
+      sidebar,
+    }));
+  } catch {
+    // A storage failure must not prevent the in-memory purge.
+  }
+
+  window.history.replaceState({}, "", window.location.pathname || "/");
+  elements.worldLayer.replaceChildren();
+  elements.entityLayer.replaceChildren();
+  elements.primaryAgents.replaceChildren();
+  elements.pinnedObjects.replaceChildren();
+  elements.reportList.replaceChildren();
+  elements.worldMenu.replaceChildren();
+  elements.cellQuickMenu.replaceChildren();
+  elements.commandSuggestions.replaceChildren();
+  elements.consoleOutputLog.replaceChildren();
+  elements.consoleAgentContent.replaceChildren();
+  elements.consoleObjectContent.replaceChildren();
+  elements.consoleOutputEmpty.hidden = false;
+  elements.notificationPreview.textContent = "No reports";
+  elements.notificationCue.hidden = true;
+  elements.reportCount.textContent = "0";
+  elements.structuralPath.textContent = "world";
+  elements.worldTriggerLabel.textContent = "Create a world";
+  elements.worldTrigger.title = "Create a world";
+  elements.workspaceContent.replaceChildren();
+  elements.workspaceState.replaceChildren();
+  elements.workspaceState.hidden = true;
+  elements.domainSidebarContent.replaceChildren();
+  elements.domainSidebarAction.replaceChildren();
+  elements.webCapabilityContextActions.replaceChildren();
+  elements.operationDetail.replaceChildren();
+  elements.operationDetail.hidden = true;
+  elements.inspectorIdentity.replaceChildren();
+  elements.inspectorNav.replaceChildren();
+  elements.inspectorContent.replaceChildren();
+  elements.inspectorBackdrop.hidden = true;
+  elements.worldCreateBackdrop.hidden = true;
+  elements.agentAddBackdrop.hidden = true;
+  elements.worldCommandInput.value = "";
+  elements.commandHighlight.replaceChildren();
+  elements.toast.hidden = true;
+  clearStatus();
+  setWorldCommandAvailability(false);
+  updateWebActionAvailability();
+}
+
+function updateWebActionControl(control) {
+  if (!control) return;
+  const available = control.dataset.webActionAvailable !== "false";
+  const busy = control.dataset.webActionBusy === "true";
+  const disabled = !webActionsAllowed() || !available || busy;
+  control.disabled = disabled;
+  control.setAttribute("aria-disabled", disabled ? "true" : "false");
+}
+
+function markWebAction(control, { available = true, busy = false } = {}) {
+  if (!control) return control;
+  control.dataset.webAction = "true";
+  control.dataset.webActionAvailable = available ? "true" : "false";
+  control.dataset.webActionBusy = busy ? "true" : "false";
+  updateWebActionControl(control);
+  return control;
+}
+
+function setWebActionAvailable(control, available) {
+  if (!control) return;
+  control.dataset.webAction = "true";
+  control.dataset.webActionAvailable = available ? "true" : "false";
+  updateWebActionControl(control);
+}
+
+function setWebActionBusy(control, busy) {
+  if (!control) return;
+  control.dataset.webAction = "true";
+  control.dataset.webActionBusy = busy ? "true" : "false";
+  updateWebActionControl(control);
+}
+
+function updateWebActionAvailability() {
+  for (const control of document.querySelectorAll("[data-web-action]")) {
+    updateWebActionControl(control);
+  }
+}
+
+function retryWebConnection() {
+  if (
+    state.webLifecycle !== WEB_LIFECYCLE_STATES.hostOffline
+    && !state.webLifecycleOperationalError
+  ) return;
+  state.webLifecycleGeneration += 1;
+  state.webLifecycle = WEB_LIFECYCLE_STATES.bootstrapping;
+  state.webLifecycleReason = null;
+  state.webLifecycleRequestID = null;
+  state.webLifecycleOperationalError = null;
+  renderGlobalWebState();
+  // A browser cannot restart the foreground process. Reloading gives a host
+  // that has been restarted a chance to restore its cookie; if it has not,
+  // the normal session-expired state explains how to obtain a new launch link.
+  window.location.reload();
+}
+
+function renderGlobalWebState() {
+  const target = elements.globalWebState;
+  if (!target) return;
+  const copy = webLifecycleCopy();
+  target.replaceChildren();
+  target.hidden = !copy;
+  target.classList.toggle("is-error", Boolean(copy));
+  if (!copy) return;
+  const mark = node("span", "global-web-state-icon");
+  mark.append(icon(copy.icon || "info", "control-icon"));
+  target.append(
+    mark,
+    node("span", "global-web-state-copy", `${copy.title}: ${copy.message}`),
+  );
+  if (copy.action) {
+    const retry = node("button", "global-web-state-action", copy.action);
+    retry.type = "button";
+    retry.addEventListener("click", retryWebConnection);
+    target.append(retry);
+  }
+  if (state.webLifecycleRequestID) {
+    const reference = node("code", "global-web-state-reference", `Request ${state.webLifecycleRequestID}`);
+    target.append(reference);
+  }
+}
+
+function waitForWebRetry(delay, signal) {
+  if (signal?.aborted) {
+    return Promise.reject(new DOMException("The request was cancelled.", "AbortError"));
+  }
+  return new Promise((resolve, reject) => {
+    let timer = null;
+    let cancel = null;
+    const finish = () => {
+      if (timer !== null) window.clearTimeout(timer);
+      if (signal && cancel) signal.removeEventListener("abort", cancel);
+      resolve();
+    };
+    timer = window.setTimeout(finish, delay);
+    if (!signal) return;
+    cancel = () => {
+      window.clearTimeout(timer);
+      signal.removeEventListener("abort", cancel);
+      reject(new DOMException("The request was cancelled.", "AbortError"));
+    };
+    signal.addEventListener("abort", cancel, { once: true });
+  });
+}
+
+function boundedRequestID(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return /^[A-Za-z0-9._:-]{1,128}$/.test(trimmed) ? trimmed : null;
+}
+
+function publicWebErrorCode(value) {
+  return typeof value === "string" && WEB_ERROR_CODES.has(value)
+    ? value
+    : null;
+}
+
+function webClientError(code, message, details = {}) {
+  const error = new Error(message || "The local Web request could not be completed.");
+  error.code = code;
+  Object.assign(error, details);
+  return error;
+}
+
+function markAuthenticated({ force = false } = {}) {
+  if (
+    force
+    || state.webLifecycle === WEB_LIFECYCLE_STATES.bootstrapping
+    || state.webLifecycle === WEB_LIFECYCLE_STATES.hostOffline
+  ) {
+    state.webLifecycle = WEB_LIFECYCLE_STATES.authenticated;
+    state.webLifecycleReason = null;
+    state.webLifecycleRequestID = null;
+    state.webLifecycleOperationalError = null;
+    updateWebActionAvailability();
+    renderGlobalWebState();
+  }
+}
+
+function markHostOffline(requestID = null) {
+  state.webLifecycleGeneration += 1;
+  state.webLifecycle = WEB_LIFECYCLE_STATES.hostOffline;
+  state.webLifecycleReason = null;
+  state.webLifecycleRequestID = boundedRequestID(requestID);
+  state.webLifecycleOperationalError = null;
+  purgeWebSensitiveState();
+  state.capabilities = [];
+  state.capabilitiesLoaded = false;
+  state.capabilitiesError = "hostOffline";
+  state.capabilitiesErrorCode = null;
+  state.capabilitiesErrorRequestID = null;
+  state.controllerTranscript = [];
+  state.consoleQueue = [];
+  cancelDomainRequests();
+  cancelWebActivity();
+  clearSensitiveFields();
+  closeActiveSurface({ restoreFocus: false });
+  closeActionSheet({ restoreFocus: false });
+  closeWorldCreateDialog({ restoreFocus: false, force: true });
+  closeAgentAddDialog({ restoreFocus: false, force: true });
+  setWorldCommandAvailability(false);
+  updateWebActionAvailability();
+  renderHelpResults();
+  renderGlobalWebState();
+}
+
+function markHostOperationalError(error = null) {
+  state.webLifecycleGeneration += 1;
+  state.webLifecycle = WEB_LIFECYCLE_STATES.bootstrapping;
+  state.webLifecycleReason = null;
+  state.webLifecycleRequestID = boundedRequestID(error?.requestID);
+  state.webLifecycleOperationalError = {
+    message: "The local mikrokhoros host is running but could not complete the launch exchange. Retry shortly.",
+    status: Number(error?.status) || 0,
+  };
+  purgeWebSensitiveState();
+  setWorldCommandAvailability(false);
+  updateWebActionAvailability();
+  renderHelpResults();
+  renderGlobalWebState();
+}
+
+function markContractMismatch(requestID = null) {
+  state.webLifecycleGeneration += 1;
+  state.webLifecycle = WEB_LIFECYCLE_STATES.contractMismatch;
+  state.webLifecycleReason = null;
+  state.webLifecycleRequestID = boundedRequestID(requestID);
+  state.webLifecycleOperationalError = null;
+  purgeWebSensitiveState();
+  state.capabilities = [];
+  state.capabilitiesLoaded = false;
+  state.capabilitiesError = "contractMismatch";
+  state.capabilitiesErrorCode = null;
+  state.capabilitiesErrorRequestID = null;
+  state.controllerTranscript = [];
+  state.consoleQueue = [];
+  cancelDomainRequests();
+  cancelWebActivity();
+  clearSensitiveFields();
+  closeActiveSurface({ restoreFocus: false });
+  closeActionSheet({ restoreFocus: false });
+  closeWorldCreateDialog({ restoreFocus: false, force: true });
+  closeAgentAddDialog({ restoreFocus: false, force: true });
+  setWorldCommandAvailability(false);
+  updateWebActionAvailability();
+  renderHelpResults();
+  renderGlobalWebState();
+}
+
+function invalidateWebSession(reason = "session", requestID = null) {
+  state.webLifecycleGeneration += 1;
+  state.webLifecycle = WEB_LIFECYCLE_STATES.sessionExpired;
+  state.webLifecycleReason = reason;
+  state.webLifecycleRequestID = boundedRequestID(requestID);
+  state.webLifecycleOperationalError = null;
+  purgeWebSensitiveState();
+  state.snapshot = null;
+  state.loadingSequence += 1;
+  stopFollowPolling();
+  state.following = false;
+  state.followedAgentID = null;
+  state.capabilities = [];
+  state.capabilitiesLoaded = false;
+  state.capabilitiesError = "session";
+  state.capabilitiesErrorCode = "session";
+  state.capabilitiesErrorRequestID = null;
+  state.controllerTranscript = [];
+  state.consoleQueue = [];
+  cancelDomainRequests();
+  cancelWebActivity();
+  clearSensitiveFields();
+  closeActiveSurface({ restoreFocus: false });
+  closeActionSheet({ restoreFocus: false });
+  closeInspector();
+  closeWorldCreateDialog({ restoreFocus: false, force: true });
+  closeAgentAddDialog({ restoreFocus: false, force: true });
+  state.selectedObject = null;
+  state.domainSnapshots?.clear?.();
+  for (const view of DOMAIN_VIEW_KEYS) {
+    const previous = state.domainStatuses?.get?.(view) || {};
+    state.domainStatuses?.set?.(view, {
+      ...previous,
+      loading: false,
+      stale: false,
+      snapshot: null,
+      availability: { state: "ready", issues: [] },
+      error: webClientError(
+        "session",
+        reason === "launch"
+          ? "This launch link has expired or was already used in another browser. Stop and rerun khoros web, then open the newest complete link."
+          : "This local session has ended. Restart khoros web and open its newest complete link.",
+      ),
+      requestID: state.webLifecycleRequestID,
+    });
+  }
+  state.domainSelections = {};
+  setWorldCommandAvailability(false);
+  updateWebActionAvailability();
+  renderHelpResults();
+  renderGlobalWebState();
+  if (state.webView === "world") {
+    renderUnavailable(
+      reason === "launch"
+        ? "This launch link has expired or was already used in another browser. Stop and rerun khoros web, then open the newest complete link."
+        : "This local session has ended. Restart khoros web and open its newest complete link.",
+    );
+  } else {
+    renderDomainView();
+  }
+}
+
+async function webResponseError(
+  response,
+  { bootstrap = false, generation = state.webLifecycleGeneration } = {},
+) {
+  let payload = null;
+  try {
+    const source = typeof response.clone === "function" ? response.clone() : response;
+    payload = await source.json();
+  } catch {
+    payload = null;
+  }
+  requireWebGeneration(generation);
+  const requestID = boundedRequestID(
+    response.headers?.get?.("X-mikrokhoros-Request-ID")
+      || payload?.request_id
+      || payload?.requestID,
+  );
+  const status = Number(response.status) || 0;
+  if (status === 401 || status === 403) {
+    const code = bootstrap ? "launch" : "session";
+    const error = webClientError(code, webErrorMessage(status, code), {
+      status,
+      requestID,
+      publicCode: null,
+    });
+    if (!bootstrap) invalidateWebSession("session", requestID);
+    return error;
+  }
+  const publicCode = publicWebErrorCode(payload?.error)
+    || (status === 503 ? "projection_unavailable" : null);
+  const clientCode = publicCode === "contract_mismatch" ? "contractMismatch" : publicCode;
+  const error = webClientError(
+    clientCode || "request",
+    webErrorMessage(status, publicCode),
+    { status, requestID, publicCode },
+  );
+  if (publicCode === "contract_mismatch") markContractMismatch(requestID);
+  return error;
+}
+
+async function webJSONResponse(response, { generation = state.webLifecycleGeneration } = {}) {
+  try {
+    const payload = await response.json();
+    requireWebGeneration(generation);
+    return payload;
+  } catch {
+    if (!webGenerationCurrent(generation)) throw staleWebResultError(generation);
+    throw contractMismatchError(
+      response.headers?.get?.("X-mikrokhoros-Request-ID"),
+    );
+  }
+}
+
+function contractMismatchError(requestID = null) {
+  const error = webClientError(
+    "contractMismatch",
+    "The installed Web assets do not match this khoros binary. Reinstall mikrokhoros.",
+    { requestID: boundedRequestID(requestID), publicCode: "contract_mismatch" },
+  );
+  markContractMismatch(error.requestID);
+  return error;
+}
+
+function isNetworkWebError(error) {
+  return Boolean(
+    error
+    && error.name !== "AbortError"
+    && (
+      error.code === "network"
+      || error.code === "hostOffline"
+      || error instanceof TypeError
+      || (typeof error.message === "string" && /failed to fetch|networkerror|load failed/i.test(error.message))
+    )
+  );
+}
+
+async function fetchWebMutation(path, options, { generation = state.webLifecycleGeneration } = {}) {
+  requireWebAction();
+  try {
+    const response = await window.fetch(path, options);
+    requireWebGeneration(generation);
+    return response;
+  } catch (error) {
+    if (error?.name === "AbortError") throw error;
+    if (!webGenerationCurrent(generation)) throw staleWebResultError(generation);
+    if (isNetworkWebError(error)) {
+      const offline = webClientError("hostOffline", "The local mikrokhoros host is not running.");
+      markHostOffline();
+      throw offline;
+    }
+    throw error;
+  }
+}
+
+async function requestJSON(
+  path,
+  { signal = null, retry = true, generation = state.webLifecycleGeneration } = {},
+) {
+  requireWebGeneration(generation);
+  let attempt = 0;
+  while (true) {
+    try {
+      const response = await window.fetch(path, {
+        method: "GET",
+        credentials: "same-origin",
+        headers: { Accept: "application/json" },
+        ...(signal ? { signal } : {}),
+      });
+      requireWebGeneration(generation);
+      if (retry && response.status >= 500 && response.status <= 599 && attempt < WEB_RETRY_DELAYS_MS.length) {
+        await waitForWebRetry(WEB_RETRY_DELAYS_MS[attempt], signal);
+        requireWebGeneration(generation);
+        attempt += 1;
+        continue;
+      }
+      if (!response.ok) throw await webResponseError(response, { generation });
+      const payload = await webJSONResponse(response, { generation });
+      requireWebGeneration(generation);
+      markAuthenticated();
+      return payload;
+    } catch (error) {
+      if (error?.name === "AbortError") throw error;
+      if (!webGenerationCurrent(generation)) throw staleWebResultError(generation);
+      if (error?.code === "session" || error?.code === "launch" || WEB_ERROR_CODES.has(error?.code)) throw error;
+      if (retry && isNetworkWebError(error) && attempt < WEB_RETRY_DELAYS_MS.length) {
+        await waitForWebRetry(WEB_RETRY_DELAYS_MS[attempt], signal);
+        requireWebGeneration(generation);
+        attempt += 1;
+        continue;
+      }
+      if (isNetworkWebError(error)) {
+        const offline = webClientError(
+          "hostOffline",
+          "The local mikrokhoros host is not running.",
+          { status: 0, requestID: error?.requestID || null },
+        );
+        markHostOffline(offline.requestID);
+        throw offline;
+      }
+      throw error;
+    }
+  }
+}
+
 async function establishSession() {
+  const generation = state.webLifecycleGeneration;
   const rawFragment = window.location.hash.startsWith("#")
     ? window.location.hash.slice(1)
     : "";
   const token = rawFragment.startsWith("token=")
     ? rawFragment.slice("token=".length)
     : rawFragment;
-  if (!token) return;
-
-  window.history.replaceState(
-    {},
-    "",
-    `${window.location.pathname}${window.location.search}`,
-  );
-
-  const response = await window.fetch("/api/v1/session", {
-    method: "POST",
-    credentials: "same-origin",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ token }),
-  });
-  if (!response.ok) {
-    throw new Error("session");
+  const hadFragment = Boolean(window.location.hash);
+  if (hadFragment) {
+    window.history.replaceState(
+      {},
+      "",
+      `${window.location.pathname}${window.location.search}`,
+    );
   }
-}
+  if (!token) return false;
 
-async function requestJSON(path) {
-  const response = await window.fetch(path, {
-    method: "GET",
-    credentials: "same-origin",
-    headers: { Accept: "application/json" },
-  });
-  if (response.status === 401 || response.status === 403) {
-    const error = new Error("session");
-    error.code = "session";
-    throw error;
+  let attempt = 0;
+  try {
+    while (true) {
+      let response;
+      try {
+        response = await window.fetch("/api/v1/session", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json", Accept: "application/json" },
+          body: JSON.stringify({ token }),
+        });
+      } catch (error) {
+        if (error?.name === "AbortError") throw error;
+        if (attempt < WEB_RETRY_DELAYS_MS.length && isNetworkWebError(error)) {
+          await waitForWebRetry(WEB_RETRY_DELAYS_MS[attempt]);
+          requireWebGeneration(generation);
+          attempt += 1;
+          continue;
+        }
+        const offline = webClientError("hostOffline", "The local mikrokhoros host is not running.");
+        markHostOffline();
+        throw offline;
+      }
+      if (response.status >= 500 && response.status <= 599 && attempt < WEB_RETRY_DELAYS_MS.length) {
+        await waitForWebRetry(WEB_RETRY_DELAYS_MS[attempt]);
+        requireWebGeneration(generation);
+        attempt += 1;
+        continue;
+      }
+      if (response.status >= 500 && response.status <= 599) {
+        const requestID = boundedRequestID(response.headers?.get?.("X-mikrokhoros-Request-ID"));
+        throw webClientError(
+          "serviceUnavailable",
+          "The local mikrokhoros host is running but could not complete the launch exchange. Retry shortly.",
+          { status: response.status, requestID },
+        );
+      }
+      if (!response.ok) throw await webResponseError(response, { bootstrap: true, generation });
+      const payload = await webJSONResponse(response, { generation });
+      requireWebGeneration(generation);
+      if (
+        !payload
+        || typeof payload !== "object"
+        || Array.isArray(payload)
+        || Object.keys(payload).sort().join(",") !== "ok"
+        || payload.ok !== true
+      ) throw contractMismatchError(
+        response.headers?.get?.("X-mikrokhoros-Request-ID"),
+      );
+      markAuthenticated({ force: true });
+      return true;
+    }
+  } finally {
+    // Keep the launch token only for the duration of the exchange. It is
+    // intentionally never persisted, logged, or included in an error.
+    if (hadFragment) {
+      window.history.replaceState(
+        {},
+        "",
+        `${window.location.pathname}${window.location.search}`,
+      );
+    }
   }
-  if (!response.ok) {
-    const error = new Error("request");
-    error.code = "request";
-    throw error;
-  }
-  return response.json();
 }
 
 async function requestWorldCommand(endpoint, source) {
+  requireWebAction();
+  const generation = state.webLifecycleGeneration;
   const worldID = state.snapshot?.selectedWorldID;
   if (!isExactID(worldID)) {
     const error = new Error("world");
     error.code = "world";
     throw error;
   }
-  const response = await window.fetch(`/api/v1/world-command/${endpoint}`, {
+  const response = await fetchWebMutation(`/api/v1/world-command/${endpoint}`, {
     method: "POST",
     credentials: "same-origin",
     headers: {
@@ -1170,27 +1900,20 @@ async function requestWorldCommand(endpoint, source) {
       "Content-Type": "application/json",
     },
     body: JSON.stringify({ worldID, source }),
-  });
-  if (response.status === 401 || response.status === 403) {
-    const error = new Error("session");
-    error.code = "session";
-    throw error;
-  }
+  }, { generation });
   if (response.status === 409) {
     const error = new Error("busy");
     error.code = "busy";
     throw error;
   }
-  if (!response.ok) {
-    const error = new Error("request");
-    error.code = "request";
-    throw error;
-  }
-  return response.json();
+  if (!response.ok) throw await webResponseError(response, { generation });
+  return webJSONResponse(response, { generation });
 }
 
 async function requestWorldCreation(name) {
-  const response = await window.fetch("/api/v1/worlds", {
+  requireWebAction();
+  const generation = state.webLifecycleGeneration;
+  const response = await fetchWebMutation("/api/v1/worlds", {
     method: "POST",
     credentials: "same-origin",
     headers: {
@@ -1198,23 +1921,14 @@ async function requestWorldCreation(name) {
       "Content-Type": "application/json",
     },
     body: JSON.stringify({ name }),
-  });
-  if (response.status === 401 || response.status === 403) {
-    const error = new Error("session");
-    error.code = "session";
-    throw error;
-  }
+  }, { generation });
   if (response.status === 400 || response.status === 422) {
     const error = new Error("validation");
     error.code = "validation";
     throw error;
   }
-  if (response.status !== 201) {
-    const error = new Error("request");
-    error.code = "request";
-    throw error;
-  }
-  const result = await response.json().catch(() => null);
+  if (response.status !== 201) throw await webResponseError(response, { generation });
+  const result = await webJSONResponse(response, { generation });
   const keys = result && typeof result === "object" && !Array.isArray(result)
     ? Object.keys(result).sort()
     : [];
@@ -1228,9 +1942,7 @@ async function requestWorldCreation(name) {
     || result.name.includes("\n")
     || result.name.includes("\r")
   ) {
-    const error = new Error("request");
-    error.code = "request";
-    throw error;
+    throw contractMismatchError();
   }
   return result;
 }
@@ -1261,7 +1973,9 @@ function isAgentDisplayName(value) {
 }
 
 async function requestWorldAgentOptions(worldID) {
-  const result = await requestJSON(`/api/v1/world-agents?world=${encodeURIComponent(worldID)}`);
+  const generation = state.webLifecycleGeneration;
+  const result = await requestJSON(`/api/v1/world-agents?world=${encodeURIComponent(worldID)}`, { generation });
+  requireWebGeneration(generation);
   const keys = result && typeof result === "object" && !Array.isArray(result)
     ? Object.keys(result).sort()
     : [];
@@ -1273,7 +1987,7 @@ async function requestWorldAgentOptions(worldID) {
     || result.worldID !== worldID
     || !Array.isArray(result.agents)
   ) {
-    throw new Error("request");
+    throw contractMismatchError();
   }
   const seen = new Set();
   for (const agent of result.agents) {
@@ -1288,7 +2002,7 @@ async function requestWorldAgentOptions(worldID) {
       || !validStates.has(agent.state)
       || !isVisualIdentity(agent.visual)
     ) {
-      throw new Error("request");
+      throw contractMismatchError();
     }
     seen.add(agent.id);
   }
@@ -1296,7 +2010,9 @@ async function requestWorldAgentOptions(worldID) {
 }
 
 async function requestWorldAgentAddition(payload) {
-  const response = await window.fetch("/api/v1/world-agents", {
+  requireWebAction();
+  const generation = state.webLifecycleGeneration;
+  const response = await fetchWebMutation("/api/v1/world-agents", {
     method: "POST",
     credentials: "same-origin",
     headers: {
@@ -1304,12 +2020,7 @@ async function requestWorldAgentAddition(payload) {
       "Content-Type": "application/json",
     },
     body: JSON.stringify(payload),
-  });
-  if (response.status === 401 || response.status === 403) {
-    const error = new Error("session");
-    error.code = "session";
-    throw error;
-  }
+  }, { generation });
   if (response.status === 400 || response.status === 422) {
     const error = new Error("validation");
     error.code = "validation";
@@ -1320,12 +2031,8 @@ async function requestWorldAgentAddition(payload) {
     error.code = "conflict";
     throw error;
   }
-  if (response.status !== 201) {
-    const error = new Error("request");
-    error.code = "request";
-    throw error;
-  }
-  const result = await response.json().catch(() => null);
+  if (response.status !== 201) throw await webResponseError(response, { generation });
+  const result = await webJSONResponse(response, { generation });
   const keys = result && typeof result === "object" && !Array.isArray(result)
     ? Object.keys(result).sort()
     : [];
@@ -1346,9 +2053,7 @@ async function requestWorldAgentAddition(payload) {
     || !validCoordinate(result.requested)
     || !validCoordinate(result.actual)
   ) {
-    const error = new Error("request");
-    error.code = "request";
-    throw error;
+    throw contractMismatchError();
   }
   return result;
 }
@@ -1421,6 +2126,324 @@ function worldAPIPath(route = currentRoute()) {
   return query ? `/api/v1/world?${query}` : "/api/v1/world";
 }
 
+function normalizedWorldSnapshot(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw contractMismatchError();
+  }
+  const allowedKeys = new Set([
+    "state",
+    "message",
+    "worlds",
+    "currentWorldID",
+    "selectedWorldID",
+    "worldName",
+    "container",
+    "focusedAgentID",
+    "primaryAgents",
+    "otherAgents",
+    "objects",
+    "reports",
+    "inventoryObjectCount",
+    "availability",
+  ]);
+  if (Object.keys(value).some((key) => !allowedKeys.has(key))) throw contractMismatchError();
+  const text = (candidate, maximum = 1024) => (
+    typeof candidate === "string" && candidate.length <= maximum
+  );
+  const string = (candidate, maximum = 1024) => text(candidate, maximum) && candidate.length > 0;
+  const count = (candidate, maximum = 1_000_000) => (
+    Number.isSafeInteger(candidate) && candidate >= 0 && candidate <= maximum
+  );
+  const optionalID = (candidate) => candidate === undefined || candidate === null || isExactID(candidate);
+  const coordinate = (candidate) => (
+    candidate
+    && typeof candidate === "object"
+    && !Array.isArray(candidate)
+    && Number.isSafeInteger(candidate.x)
+    && Number.isSafeInteger(candidate.y)
+  );
+  const boundedJSON = (candidate, depth = 0) => {
+    if (depth > 4) return false;
+    if (candidate === null || typeof candidate === "boolean") return true;
+    if (typeof candidate === "string") return text(candidate, 256 * 1024);
+    if (typeof candidate === "number") return Number.isFinite(candidate);
+    if (Array.isArray(candidate)) return candidate.length <= 64 && candidate.every((entry) => boundedJSON(entry, depth + 1));
+    if (typeof candidate === "object") {
+      const keys = Object.keys(candidate);
+      return keys.length <= 64 && keys.every((key) => string(key, 128))
+        && keys.every((key) => boundedJSON(candidate[key], depth + 1));
+    }
+    return false;
+  };
+  const stateValues = new Set(["available", "empty", "unavailable"]);
+  if (!stateValues.has(value.state) || !Array.isArray(value.worlds)
+    || !Array.isArray(value.primaryAgents) || !Array.isArray(value.otherAgents)
+    || !Array.isArray(value.objects) || !Array.isArray(value.reports)
+    || !optionalID(value.currentWorldID) || !optionalID(value.selectedWorldID)
+    || !optionalID(value.focusedAgentID)
+    || !((value.message === undefined || value.message === null) ? true : text(value.message, 2048))
+    || !((value.worldName === undefined || value.worldName === null) ? true : string(value.worldName, 128))
+    || !count(value.inventoryObjectCount)
+    || value.worlds.length > 128 || value.primaryAgents.length > 128
+    || value.otherAgents.length > 128 || value.objects.length > 256 || value.reports.length > 32
+  ) throw contractMismatchError();
+
+  const worldIDs = new Set();
+  if (!value.worlds.every((world) => (
+    world && typeof world === "object" && !Array.isArray(world)
+    && isExactID(world.id) && string(world.name, 128) && typeof world.isCurrent === "boolean"
+    && !worldIDs.has(world.id) && (worldIDs.add(world.id) || true)
+  ))) throw contractMismatchError();
+  if (value.currentWorldID && !worldIDs.has(value.currentWorldID)) throw contractMismatchError();
+  if (value.selectedWorldID && !worldIDs.has(value.selectedWorldID)) throw contractMismatchError();
+
+  const validContainer = value.container !== undefined && value.container !== null
+    && typeof value.container === "object" && !Array.isArray(value.container)
+    && isExactID(value.container.id) && string(value.container.name, 128)
+    && string(value.container.path, 1024) && optionalID(value.container.parentContainerID);
+  if (value.container !== undefined && value.container !== null && !validContainer) {
+    throw contractMismatchError();
+  }
+
+  const availability = value.availability === undefined
+    ? { state: "ready", issues: [] }
+    : value.availability;
+  if (
+    !strictWebObject(availability)
+    || Object.keys(availability).some((key) => !["state", "issues"].includes(key))
+    || !["ready", "degraded"].includes(availability.state)
+    || !Array.isArray(availability.issues)
+    || availability.issues.length > 32
+    || !availability.issues.every((issue) => (
+      strictWebObject(issue)
+      && Object.keys(issue).every((key) => ["code", "scope", "subjectID"].includes(key))
+      && strictWebString(issue.code, 64)
+      && strictWebString(issue.scope, 64)
+      && (issue.subjectID === undefined || issue.subjectID === null || strictWebString(issue.subjectID, 128))
+    ))
+    || (availability.state === "ready" && availability.issues.length > 0)
+  ) throw contractMismatchError();
+
+  // An available response is actionable only when it names both the selected
+  // world and the exact container that was projected. Treating a partial
+  // success as an empty World would silently discard the server's degraded
+  // metadata and can send commands to the wrong context.
+  if (value.state === "available" && (!isExactID(value.selectedWorldID) || !validContainer)) {
+    throw contractMismatchError();
+  }
+
+  const agentIDs = new Set();
+  const validAgent = (agent) => (
+    agent && typeof agent === "object" && !Array.isArray(agent)
+    && isExactID(agent.id) && string(agent.name, 128) && isExactID(agent.containerID)
+    && coordinate(agent.coordinate) && string(agent.path, 1024)
+    && isVisualIdentity(agent.visual) && typeof agent.isFocused === "boolean"
+    && (agent.primaryHeldObject === undefined || agent.primaryHeldObject === null
+      || (agent.primaryHeldObject && typeof agent.primaryHeldObject === "object"
+        && !Array.isArray(agent.primaryHeldObject) && isVisualIdentity(agent.primaryHeldObject.visual)))
+    && !agentIDs.has(agent.id) && (agentIDs.add(agent.id) || true)
+  );
+  if (!value.primaryAgents.every(validAgent) || !value.otherAgents.every(validAgent)) {
+    throw contractMismatchError();
+  }
+  const validObject = (object) => (
+    object && typeof object === "object" && !Array.isArray(object)
+    && isExactID(object.id) && string(object.name, 256) && string(object.type, 256)
+    && text(object.summary, 2048)
+    && (object.coordinate === undefined || object.coordinate === null || coordinate(object.coordinate))
+    && typeof object.hasContainer === "boolean" && typeof object.canMove === "boolean"
+    && string(object.path, 1024) && isVisualIdentity(object.visual)
+  );
+  const objectIDs = new Set();
+  if (!value.objects.every((object) => validObject(object) && !objectIDs.has(object.id) && (objectIDs.add(object.id) || true))) {
+    throw contractMismatchError();
+  }
+  if (!value.reports.every((report) => (
+    report && typeof report === "object" && !Array.isArray(report)
+    && isExactID(report.id) && string(report.timestamp, 128) && isExactID(report.worldID)
+    && isExactID(report.objectID) && isExactID(report.inventoryObjectID)
+    && Number.isSafeInteger(report.inventoryRevision) && report.inventoryRevision >= 0
+    && string(report.packageID, 512) && string(report.packageVersion, 128)
+    && string(report.type, 128) && text(report.title, 8_192) && text(report.body, 1_048_576)
+    && boundedJSON(report.payload)
+  ))) throw contractMismatchError();
+  return { ...value, availability };
+}
+
+const WEB_MANAGEMENT_KINDS = new Set(["text", "integer", "decimal", "boolean", "choice", "url", "path", "secret"]);
+const WEB_MANAGEMENT_SCOPES = new Set(["inventory", "world", "both"]);
+const WEB_MANAGEMENT_SOURCES = new Set(["summary", "configuration", "state"]);
+
+function strictWebString(value, maximum = 1024, { empty = false } = {}) {
+  return typeof value === "string"
+    && (empty || value.length > 0)
+    && Array.from(value).length <= maximum
+    && !value.includes("\0");
+}
+
+function strictWebObject(value) {
+  return value && typeof value === "object" && !Array.isArray(value);
+}
+
+function strictWebMap(value, item, maximum = 64) {
+  return strictWebObject(value)
+    && Object.keys(value).length <= maximum
+    && Object.keys(value).every((key) => strictWebString(key, 128))
+    && Object.entries(value).every(([key, entry]) => item(entry, key));
+}
+
+function strictWebJSON(value, depth = 0) {
+  if (depth > 4) return false;
+  if (value === null || typeof value === "boolean") return true;
+  if (typeof value === "string") return Array.from(value).length <= 256 * 1024;
+  if (typeof value === "number") return Number.isFinite(value);
+  if (Array.isArray(value)) return value.length <= 128 && value.every((entry) => strictWebJSON(entry, depth + 1));
+  if (strictWebObject(value)) {
+    const keys = Object.keys(value);
+    return keys.length <= 128
+      && keys.every((key) => strictWebString(key, 128))
+      && keys.every((key) => strictWebJSON(value[key], depth + 1));
+  }
+  return false;
+}
+
+function strictWebKindMap(value, allowedKeys = null) {
+  return strictWebMap(
+    value,
+    (entry, key) => (!allowedKeys || allowedKeys.has(key)) && WEB_MANAGEMENT_KINDS.has(entry),
+  );
+}
+
+function strictWebManagementContract(value) {
+  if (!strictWebObject(value)) return false;
+  const keys = Object.keys(value).sort().join(",");
+  if (keys !== "actions,fields,reports,views") return false;
+  if (!["fields", "actions", "views", "reports"].every((key) => Array.isArray(value[key]) && value[key].length <= 512)) return false;
+
+  const fieldIDs = new Set();
+  for (const field of value.fields) {
+    if (!strictWebObject(field) || !strictWebString(field.id, 128) || fieldIDs.has(field.id)) return false;
+    fieldIDs.add(field.id);
+    const allowed = new Set([
+      "id", "label", "summary", "kind", "required", "deployable", "defaultValue", "choices",
+      "minimum", "maximum", "minimumCharacters", "maximumCharacters",
+    ]);
+    if (Object.keys(field).some((key) => !allowed.has(key))) return false;
+    if (!strictWebString(field.label, 256) || !strictWebString(field.summary, 1024, { empty: true })) return false;
+    if (!WEB_MANAGEMENT_KINDS.has(field.kind) || typeof field.required !== "boolean" || typeof field.deployable !== "boolean") return false;
+    if (!Array.isArray(field.choices) || field.choices.length > 64 || !field.choices.every((choice) => strictWebString(choice, 256)) || new Set(field.choices).size !== field.choices.length) return false;
+    if (field.kind === "choice" ? field.choices.length === 0 : field.choices.length !== 0) return false;
+    if (field.defaultValue !== undefined && field.defaultValue !== null && (!strictWebJSON(field.defaultValue) || ["secret", "path"].includes(field.kind))) return false;
+    if (field.minimum !== undefined && field.minimum !== null && !Number.isFinite(field.minimum)) return false;
+    if (field.maximum !== undefined && field.maximum !== null && !Number.isFinite(field.maximum)) return false;
+    if (field.minimum !== undefined && field.maximum !== undefined && field.minimum !== null && field.maximum !== null && field.minimum > field.maximum) return false;
+    for (const key of ["minimumCharacters", "maximumCharacters"]) {
+      if (field[key] !== undefined && field[key] !== null && (!Number.isSafeInteger(field[key]) || field[key] < 0 || field[key] > 1_048_576)) return false;
+    }
+    if (field.minimumCharacters !== undefined && field.maximumCharacters !== undefined && field.minimumCharacters !== null && field.maximumCharacters !== null && field.minimumCharacters > field.maximumCharacters) return false;
+  }
+
+  const actionIDs = new Set();
+  for (const action of value.actions) {
+    if (!strictWebObject(action) || !strictWebString(action.id, 128) || actionIDs.has(action.id)) return false;
+    actionIDs.add(action.id);
+    const allowed = new Set(["id", "summary", "parameters", "inputTypes", "inputDefaults", "inputChoices", "mutating", "requiredCapabilityIDs", "scope", "result"]);
+    if (Object.keys(action).some((key) => !allowed.has(key))) return false;
+    if (!strictWebString(action.summary, 1024, { empty: true }) || !Array.isArray(action.parameters) || action.parameters.length > 32 || !action.parameters.every((parameter) => strictWebString(parameter, 128)) || new Set(action.parameters).size !== action.parameters.length) return false;
+    const parameters = new Set(action.parameters);
+    if (!strictWebKindMap(action.inputTypes, parameters)) return false;
+    if (!strictWebMap(action.inputDefaults, (entry, key) => parameters.has(key) && strictWebJSON(entry), 32)) return false;
+    if (!strictWebMap(action.inputChoices, (entry, key) => parameters.has(key) && Array.isArray(entry) && entry.length <= 64 && entry.every((choice) => strictWebString(choice, 256)) && new Set(entry).size === entry.length, 32)) return false;
+    if (typeof action.mutating !== "boolean" || !WEB_MANAGEMENT_SCOPES.has(action.scope)) return false;
+    if (!Array.isArray(action.requiredCapabilityIDs) || action.requiredCapabilityIDs.length > 32 || !action.requiredCapabilityIDs.every((id) => strictWebString(id, 128)) || new Set(action.requiredCapabilityIDs).size !== action.requiredCapabilityIDs.length) return false;
+    if (!strictWebKindMap(action.result)) return false;
+  }
+
+  const viewIDs = new Set();
+  for (const view of value.views) {
+    if (!strictWebObject(view) || !strictWebString(view.id, 128) || viewIDs.has(view.id)) return false;
+    viewIDs.add(view.id);
+    const allowed = new Set(["id", "summary", "source", "scope", "result"]);
+    if (Object.keys(view).some((key) => !allowed.has(key))) return false;
+    if (!strictWebString(view.summary, 1024, { empty: true }) || !WEB_MANAGEMENT_SOURCES.has(view.source) || !WEB_MANAGEMENT_SCOPES.has(view.scope) || !strictWebKindMap(view.result)) return false;
+  }
+
+  const reportTypes = new Set();
+  for (const report of value.reports) {
+    if (!strictWebObject(report) || !strictWebString(report.type, 128) || reportTypes.has(report.type)) return false;
+    reportTypes.add(report.type);
+    const allowed = new Set(["type", "summary", "maximumTitleCharacters", "maximumBodyCharacters", "maximumPayloadBytes", "payload"]);
+    if (Object.keys(report).some((key) => !allowed.has(key))) return false;
+    if (!strictWebString(report.summary, 1024, { empty: true }) || !Number.isSafeInteger(report.maximumTitleCharacters) || report.maximumTitleCharacters < 1 || report.maximumTitleCharacters > 8192 || !Number.isSafeInteger(report.maximumBodyCharacters) || report.maximumBodyCharacters < 1 || report.maximumBodyCharacters > 1_048_576) return false;
+    if (report.maximumPayloadBytes !== undefined && report.maximumPayloadBytes !== null && (!Number.isSafeInteger(report.maximumPayloadBytes) || report.maximumPayloadBytes < 1 || report.maximumPayloadBytes > 1_048_576)) return false;
+    if (!strictWebKindMap(report.payload)) return false;
+  }
+  return true;
+}
+
+function normalizedObjectSnapshot(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw contractMismatchError();
+  const topLevelKeys = Object.keys(value).sort();
+  const allowedKeys = new Set(["state", "message", "worldID", "object", "interface", "availability"]);
+  if (topLevelKeys.some((key) => !allowedKeys.has(key))) throw contractMismatchError();
+  if (!["available", "unavailable"].includes(value.state)) throw contractMismatchError();
+  if (value.state === "available" && !isExactID(value.worldID)) throw contractMismatchError();
+  if (value.worldID !== undefined && value.worldID !== null && !isExactID(value.worldID)) throw contractMismatchError();
+  if (value.message !== undefined && value.message !== null
+    && (typeof value.message !== "string" || value.message.length > 2048)) throw contractMismatchError();
+  const availability = value.availability === undefined
+    ? { state: "ready", issues: [] }
+    : value.availability;
+  if (
+    !strictWebObject(availability)
+    || Object.keys(availability).some((key) => !["state", "issues"].includes(key))
+    || !["ready", "degraded"].includes(availability.state)
+    || !Array.isArray(availability.issues)
+    || availability.issues.length > 32
+    || !availability.issues.every((issue) => (
+      strictWebObject(issue)
+      && ["code", "scope", "subjectID"].every((key) => key in issue || key === "subjectID")
+      && Object.keys(issue).every((key) => ["code", "scope", "subjectID"].includes(key))
+      && strictWebString(issue.code, 64)
+      && strictWebString(issue.scope, 64)
+      && (issue.subjectID === undefined || issue.subjectID === null || strictWebString(issue.subjectID, 128))
+    ))
+    || (availability.state === "ready" && availability.issues.length > 0)
+  ) throw contractMismatchError();
+  if (value.interface !== undefined && value.interface !== null) {
+    if (
+      !strictWebObject(value.interface)
+      || Object.keys(value.interface).sort().join(",") !== "base,object"
+      || !strictWebJSON(value.interface.base)
+      || !strictWebManagementContract(value.interface.object)
+    ) throw contractMismatchError();
+  } else if (value.state === "available") {
+    throw contractMismatchError();
+  }
+  const object = value.object;
+  if (object === undefined || object === null) {
+    if (value.state === "available") throw contractMismatchError();
+    return value;
+  }
+  if (
+    typeof object !== "object"
+    || Array.isArray(object)
+    || Object.keys(object).some((key) => !new Set(["id", "name", "type", "summary", "coordinate", "hasContainer", "canMove", "path", "visual"]).has(key))
+    || !isExactID(object.id)
+    || typeof object.name !== "string" || object.name.length === 0 || object.name.length > 256
+    || typeof object.type !== "string" || object.type.length === 0 || object.type.length > 256
+    || typeof object.summary !== "string" || object.summary.length > 2048
+    || (object.coordinate !== undefined && object.coordinate !== null
+      && (!object.coordinate || typeof object.coordinate !== "object" || Array.isArray(object.coordinate)
+        || !Number.isSafeInteger(object.coordinate.x) || !Number.isSafeInteger(object.coordinate.y)))
+    || typeof object.hasContainer !== "boolean"
+    || typeof object.canMove !== "boolean"
+    || typeof object.path !== "string" || object.path.length === 0 || object.path.length > 1024
+    || !isVisualIdentity(object.visual)
+  ) throw contractMismatchError();
+  return value;
+}
+
 async function loadWorld({
   route = currentRoute(),
   mode = "preserve-camera",
@@ -1429,16 +2452,19 @@ async function loadWorld({
   suppressUnavailable = false,
   synchronizeRoute = true,
 } = {}) {
+  const lifecycleGeneration = state.webLifecycleGeneration;
   const sequence = ++state.loadingSequence;
+  const previousSnapshot = state.snapshot;
   if (!quiet) {
     setStatus("Opening World…", "Reading the selected mikrokhoros world.");
     closeActiveSurface({ restoreFocus: false });
   }
 
   try {
-    const snapshot = await requestJSON(worldAPIPath(route));
+    const payload = await requestJSON(worldAPIPath(route), { generation: lifecycleGeneration });
+    requireWebGeneration(lifecycleGeneration);
+    const snapshot = normalizedWorldSnapshot(payload);
     if (sequence !== state.loadingSequence) return false;
-    const previousSnapshot = state.snapshot;
     state.snapshot = snapshot;
     reconcileConsoleContext(previousSnapshot, snapshot);
     if (mode !== "follow-refresh") state.selectedObject = null;
@@ -1463,20 +2489,41 @@ async function loadWorld({
     }
     return true;
   } catch (error) {
-    if (sequence !== state.loadingSequence) return false;
-    if (suppressUnavailable) return false;
-    state.snapshot = null;
-    renderUnavailable(
-      error?.code === "session"
-        ? "Restart khoros web and open its new launch link."
-        : "The local World projection could not be read.",
+    if (sequence !== state.loadingSequence || !webGenerationCurrent(lifecycleGeneration)) return false;
+    if (state.webLifecycle !== WEB_LIFECYCLE_STATES.authenticated) return false;
+    const shouldKeepSnapshot = Boolean(
+      previousSnapshot
+      && !["session", "launch", "contractMismatch"].includes(error?.code),
     );
+    if (shouldKeepSnapshot) {
+      state.snapshot = previousSnapshot;
+      renderSnapshot("preserve-camera");
+      setStatus(
+        "Showing previous World data",
+        webViewErrorDescription("world", error),
+        "warning-circle",
+        {
+          requestID: error?.requestID,
+          retry: () => {
+            void loadWorld({
+              route: currentRoute(),
+              mode: "preserve-camera",
+              quiet: true,
+            });
+          },
+        },
+      );
+    } else {
+      state.snapshot = null;
+      renderUnavailable(webViewErrorDescription("world", error), error);
+    }
     return false;
   }
 }
 
 function renderSnapshot(mode, camera = null) {
   const snapshot = state.snapshot;
+  const availabilityDescription = worldAvailabilityDescription(snapshot?.availability);
   renderWorldPicker(snapshot);
   renderAgents(snapshot);
   renderReports(snapshot);
@@ -1490,9 +2537,9 @@ function renderSnapshot(mode, camera = null) {
     const empty = snapshot?.state === "empty";
     setStatus(
       empty ? "Create your first world" : "This world could not be opened",
-      empty
+      availabilityDescription || (empty
         ? "Open the World menu and choose Create new world."
-        : "Choose another world or create a new one from the World menu.",
+        : "Choose another world or create a new one from the World menu."),
       empty ? "globe" : "shield",
     );
     elements.structuralPath.textContent = "world";
@@ -1502,7 +2549,11 @@ function renderSnapshot(mode, camera = null) {
   }
 
   setWorldCommandAvailability(true);
-  clearStatus();
+  if (availabilityDescription) {
+    setStatus("World partially available", availabilityDescription, "warning-circle");
+  } else {
+    clearStatus();
+  }
   updateStructuralPath(snapshot);
   elements.containerBack.hidden = !snapshot.container?.parentContainerID;
   elements.worldTrigger.disabled = false;
@@ -1538,6 +2589,24 @@ function renderSnapshot(mode, camera = null) {
   renderHumanView();
 }
 
+function worldAvailabilityDescription(availability) {
+  if (availability?.state !== "degraded") return null;
+  const issues = Array.isArray(availability.issues) ? availability.issues : [];
+  const labels = issues.slice(0, 4).map((issue) => {
+    const code = formatKey(String(issue?.code || "unavailable detail")
+      .replace(/[^a-z0-9 _-]/gi, " ")
+      .trim()) || "Unavailable detail";
+    const scope = formatKey(String(issue?.scope || "World")
+      .replace(/[^a-z0-9 _-]/gi, " ")
+      .trim()) || "World";
+    return `${code} (${scope})`;
+  });
+  const suffix = labels.length
+    ? ` Issues: ${labels.join(", ")}${issues.length > labels.length ? ", and more" : ""}.`
+    : " Some details may be unavailable.";
+  return `Some World details could not be loaded.${suffix}`;
+}
+
 function activeFollowedAgent(snapshot = state.snapshot) {
   if (
     !state.following
@@ -1561,7 +2630,7 @@ function updateStructuralPath(snapshot = state.snapshot) {
   elements.structuralPath.textContent = structuralPathForSnapshot(snapshot);
 }
 
-function renderUnavailable(description) {
+function renderUnavailable(description, error = null) {
   setWorldCommandAvailability(false);
   clearConsoleContext();
   renderWorldPicker(null);
@@ -1574,7 +2643,27 @@ function renderUnavailable(description) {
   elements.structuralPath.textContent = "world";
   elements.notificationPreview.textContent = "No reports";
   elements.notificationCue.hidden = true;
-  setStatus("This world could not be opened", description, "shield");
+  if ([
+    WEB_LIFECYCLE_STATES.sessionExpired,
+    WEB_LIFECYCLE_STATES.hostOffline,
+    WEB_LIFECYCLE_STATES.contractMismatch,
+  ].includes(state.webLifecycle)) {
+    clearStatus();
+    return;
+  }
+  const retryable = error && !["session", "launch", "contractMismatch"].includes(error?.code);
+  setStatus("This world could not be opened", description, "shield", {
+    requestID: error?.requestID,
+    retry: retryable
+      ? () => {
+          void loadWorld({
+            route: currentRoute(),
+            mode: "preserve-camera",
+            quiet: true,
+          });
+        }
+      : null,
+  });
 }
 
 function renderWorldPicker(snapshot) {
@@ -1601,6 +2690,7 @@ function renderWorldPicker(snapshot) {
   for (const world of worlds) {
     const row = node("button", "menu-row");
     row.type = "button";
+    markWebAction(row);
     row.setAttribute("role", "menuitemradio");
     row.setAttribute("aria-checked", world.id === snapshot?.selectedWorldID ? "true" : "false");
     if (world.id === snapshot?.selectedWorldID) row.classList.add("is-selected");
@@ -1630,6 +2720,7 @@ function renderWorldPicker(snapshot) {
   const createRow = node("button", "menu-row create-world-row");
   createRow.type = "button";
   createRow.setAttribute("role", "menuitem");
+  markWebAction(createRow);
   createRow.append(icon("plus"));
   createRow.append(node("span", "row-title", "Create new world"));
   createRow.append(node("span", "menu-meta", ""));
@@ -1638,6 +2729,7 @@ function renderWorldPicker(snapshot) {
 }
 
 function openWorldCreateDialog() {
+  if (!guardWebAction()) return;
   closeActiveSurface({ restoreFocus: false });
   state.worldCreateReturnFocus = elements.worldTrigger;
   elements.worldCreateError.hidden = true;
@@ -1663,7 +2755,7 @@ function setWorldCreateBusy(busy) {
   elements.worldCreateDialog.setAttribute("aria-busy", busy ? "true" : "false");
   elements.worldNameInput.disabled = busy;
   elements.worldCreateCancel.disabled = busy;
-  elements.worldCreateSubmit.disabled = busy;
+  setWebActionBusy(elements.worldCreateSubmit, busy);
   elements.worldCreateSubmitLabel.textContent = busy ? "Creating…" : "Create";
 }
 
@@ -1684,6 +2776,10 @@ function validWorldName(name) {
 
 async function submitWorldCreation(event) {
   event.preventDefault();
+  if (!guardWebAction()) {
+    closeWorldCreateDialog({ restoreFocus: false, force: true });
+    return;
+  }
   if (state.worldCreateInFlight) return;
   const name = elements.worldNameInput.value;
   elements.worldCreateError.hidden = true;
@@ -1717,7 +2813,7 @@ async function submitWorldCreation(event) {
     if (!opened) showToast("The world was created but could not be opened yet.");
   } catch (error) {
     if (error?.code === "session") {
-      showWorldCreateError("The local session ended. Restart khoros web.");
+      showWorldCreateError("This local session has ended. Restart khoros web and open its newest complete link.");
     } else if (error?.code === "validation") {
       showWorldCreateError("Enter a single-line world name of 1–128 characters.");
     } else {
@@ -1804,11 +2900,17 @@ function renderAgentChoice() {
   }
 
   const formDisabled = state.agentAddLoading || state.agentAddInFlight;
-  elements.agentChoiceTrigger.disabled = formDisabled || options.length === 0;
-  elements.agentCoordinateX.disabled = formDisabled;
-  elements.agentCoordinateY.disabled = formDisabled;
-  elements.agentAutoAdapt.disabled = formDisabled;
-  elements.agentAddSubmit.disabled = formDisabled || !selected;
+  markWebAction(elements.agentChoiceTrigger, {
+    available: options.length > 0,
+    busy: formDisabled,
+  });
+  elements.agentCoordinateX.disabled = formDisabled || !webActionsAllowed();
+  elements.agentCoordinateY.disabled = formDisabled || !webActionsAllowed();
+  markWebAction(elements.agentAutoAdapt, { busy: formDisabled });
+  markWebAction(elements.agentAddSubmit, {
+    available: Boolean(selected),
+    busy: formDisabled,
+  });
 }
 
 function setAgentAddLoading(loading) {
@@ -1832,6 +2934,7 @@ function setAgentAddBusy(busy) {
 }
 
 async function openAgentAddDialog() {
+  if (!guardWebAction()) return;
   const worldID = state.snapshot?.selectedWorldID;
   if (!isExactID(worldID)) return;
   closeActiveSurface({ restoreFocus: false });
@@ -1866,7 +2969,7 @@ async function openAgentAddDialog() {
     setAgentAddLoading(false);
     showAgentAddError(
       error?.code === "session"
-        ? "The local session ended. Restart khoros web."
+        ? "This local session has ended. Restart khoros web and open its newest complete link."
         : "The agent catalog could not be opened.",
     );
     elements.agentAddCancel.focus({ preventScroll: true });
@@ -1897,6 +3000,10 @@ function parseCoordinateInput(value) {
 
 async function submitAgentAddition(event) {
   event.preventDefault();
+  if (!guardWebAction()) {
+    closeAgentAddDialog({ restoreFocus: false, force: true });
+    return;
+  }
   if (state.agentAddInFlight || state.agentAddLoading) return;
   const worldID = state.agentAddWorldID;
   const agent = selectedAgentOption();
@@ -1941,7 +3048,7 @@ async function submitAgentAddition(event) {
     );
   } catch (error) {
     if (error?.code === "session") {
-      showAgentAddError("The local session ended. Restart khoros web.");
+      showAgentAddError("This local session has ended. Restart khoros web and open its newest complete link.");
     } else if (error?.code === "validation") {
       showAgentAddError("Choose a valid agent and complete integer coordinates.");
     } else if (error?.code === "conflict") {
@@ -1957,6 +3064,7 @@ async function submitAgentAddition(event) {
 function agentRow(agent) {
   const row = node("button", "sidebar-row agent-row");
   row.type = "button";
+  markWebAction(row);
   row.dataset.agentId = agent.id;
   const selected = state.following && agent.id === state.followedAgentID;
   row.classList.toggle("is-selected", selected);
@@ -2012,7 +3120,7 @@ function renderAgents(snapshot) {
     "aria-label",
     expanded ? "Collapse to three active agents" : `Show all ${all.length} active agents`,
   );
-  elements.addAgentButton.disabled = !isExactID(snapshot?.selectedWorldID);
+  setWebActionAvailable(elements.addAgentButton, isExactID(snapshot?.selectedWorldID));
 }
 
 function renderHumanView() {
@@ -2063,6 +3171,8 @@ async function restoreHumanViewForWorld(
   worldID = state.snapshot?.selectedWorldID,
   { returnFocus = null, historyMode = "push" } = {},
 ) {
+  if (!guardWebAction({ notify: false })) return false;
+  const webGeneration = state.webLifecycleGeneration;
   if (!isExactID(worldID)) return false;
   stopFollowPolling();
   state.following = false;
@@ -2087,6 +3197,7 @@ async function restoreHumanViewForWorld(
     camera: saved,
     suppressUnavailable: hasContainerHint,
   });
+  if (!webGenerationCurrent(webGeneration)) return false;
   if (!opened && hasContainerHint) {
     const safe = {
       containerID: worldID,
@@ -2098,6 +3209,7 @@ async function restoreHumanViewForWorld(
     saveStoredHumanView(worldID, safe);
     updateRoute({ world: worldID }, "replace");
     opened = await loadWorld({ route: { world: worldID }, mode: "reset-human", camera: safe });
+    if (!webGenerationCurrent(webGeneration)) return false;
     if (opened) showToast("My view returned to this world's root.");
   }
   if (opened && returnFocus?.isConnected) returnFocus.focus({ preventScroll: true });
@@ -2105,6 +3217,8 @@ async function restoreHumanViewForWorld(
 }
 
 async function focusAgent(agentID) {
+  if (!guardWebAction({ notify: false })) return;
+  const webGeneration = state.webLifecycleGeneration;
   const world = state.snapshot?.selectedWorldID;
   if (!isExactID(world) || !isExactID(agentID)) return;
   if (!state.following) saveHumanView();
@@ -2114,6 +3228,7 @@ async function focusAgent(agentID) {
   const generation = state.followGeneration;
   updateRoute({ world, focus: agentID });
   const opened = await loadWorld({ route: { world, focus: agentID }, mode: "follow" });
+  if (!webGenerationCurrent(webGeneration)) return;
   if (!opened || generation !== state.followGeneration || !state.following) {
     await restoreHumanViewForWorld(world, { historyMode: "replace" });
     return;
@@ -2139,19 +3254,24 @@ async function pollFollow(generation) {
   const world = state.snapshot?.selectedWorldID;
   const agentID = state.followedAgentID;
   if (!isExactID(world) || !isExactID(agentID)) return;
+  const webGeneration = state.webLifecycleGeneration;
   state.followInFlight = true;
   try {
-    const snapshot = await requestJSON(worldAPIPath({ world, focus: agentID }));
+    const payload = await requestJSON(worldAPIPath({ world, focus: agentID }), { generation: webGeneration });
+    requireWebGeneration(webGeneration);
+    const snapshot = normalizedWorldSnapshot(payload);
     if (
-      generation !== state.followGeneration
+      !webGenerationCurrent(webGeneration)
+      || generation !== state.followGeneration
       || !state.following
       || state.followedAgentID !== agentID
       || snapshot?.focusedAgentID !== agentID
     ) return;
     state.snapshot = snapshot;
     renderSnapshot("follow-refresh");
-  } catch {
-    if (generation === state.followGeneration && state.following) {
+  } catch (error) {
+    if (webGenerationCurrent(webGeneration) && generation === state.followGeneration && state.following) {
+      if (["session", "launch", "hostOffline", "contractMismatch"].includes(error?.code)) return;
       announce("The followed agent is no longer available. Returning to My view.");
       await restoreHumanViewForWorld(world, { historyMode: "replace" });
     }
@@ -2180,6 +3300,7 @@ function renderInventory(snapshot) {
 }
 
 async function renderPins() {
+  const generation = state.webLifecycleGeneration;
   const snapshotAtStart = state.snapshot;
   const worldID = snapshotAtStart?.selectedWorldID;
   const ids = pinnedIDs(worldID);
@@ -2187,24 +3308,39 @@ async function renderPins() {
   if (!ids.length || !isExactID(worldID)) return;
 
   const direct = new Map((snapshotAtStart.objects || []).map((object) => [object.id, object]));
-  const results = await Promise.all(
-    ids.map(async (objectID) => {
-      if (direct.has(objectID)) return { objectID, object: direct.get(objectID) };
-      try {
-        const response = await requestJSON(
-          `/api/v1/object?world=${encodeURIComponent(worldID)}&object=${encodeURIComponent(objectID)}`,
-        );
-        return { objectID, object: response.object || null };
-      } catch {
-        return { objectID, object: null };
-      }
-    }),
-  );
-  if (state.snapshot !== snapshotAtStart) return;
+  let results;
+  try {
+    results = await Promise.all(
+      ids.map(async (objectID) => {
+        if (direct.has(objectID)) return { objectID, object: direct.get(objectID) };
+        try {
+          const response = normalizedObjectSnapshot(await requestJSON(
+            `/api/v1/object?world=${encodeURIComponent(worldID)}&object=${encodeURIComponent(objectID)}`,
+            { generation },
+          ));
+          requireWebGeneration(generation);
+          if (response.worldID !== worldID || response.state !== "available" || response.object?.id !== objectID) {
+            throw contractMismatchError();
+          }
+          return { objectID, object: response.object };
+        } catch (error) {
+          if (error?.code === "contractMismatch" || error?.code === "stale") throw error;
+          return { objectID, object: null };
+        }
+      }),
+    );
+    requireWebGeneration(generation);
+  } catch (error) {
+    if (error?.code === "stale" || error?.name === "AbortError") return;
+    if (error?.code !== "contractMismatch") showToast("Pinned objects could not be read.");
+    return;
+  }
+  if (state.snapshot !== snapshotAtStart || !webGenerationCurrent(generation)) return;
 
   for (const result of results) {
     const row = node("button", "sidebar-row pinned-row");
     row.type = "button";
+    markWebAction(row);
     const symbol = node("span", "row-icon identity-symbol");
     applySymbol(symbol, result.object?.visual);
     row.append(symbol);
@@ -2218,6 +3354,7 @@ async function renderPins() {
     } else {
       row.setAttribute("aria-label", "Unavailable pinned object. Activate to unpin.");
       row.addEventListener("click", () => {
+        if (!guardWebAction()) return;
         setPinned(worldID, result.objectID, false);
         renderPins();
         showToast("Unavailable object unpinned.");
@@ -2250,6 +3387,7 @@ function renderReports(snapshot) {
   for (const report of reports) {
     const row = node("button", "report-row");
     row.type = "button";
+    markWebAction(row);
     row.append(icon("bell", "", ""));
     const copy = node("span", "report-copy");
     copy.append(node("strong", "", report.title || report.type || "Object report"));
@@ -2266,6 +3404,7 @@ function renderReports(snapshot) {
 }
 
 function openReportDetail(report, trigger) {
+  if (!guardWebAction({ notify: false })) return;
   if (!report || typeof report !== "object") return;
   openManagementDialog({
     title: report.title || report.type || "Object report",
@@ -2298,13 +3437,17 @@ function openReportDetail(report, trigger) {
     const actions = node("div", "operation-actions");
     const object = node("button", "native-button");
     object.type = "button";
+    markWebAction(object);
     object.append(icon("cube", "control-icon"), node("span", "", "Open object"));
     object.addEventListener("click", async () => {
+      if (!guardWebAction()) return;
+      const generation = state.webLifecycleGeneration;
       closeActionSheet({ restoreFocus: false });
       if (state.snapshot?.selectedWorldID !== report.worldID) {
         switchWebView("world", { historyMode: null });
         updateRoute({ world: report.worldID }, "push");
         const opened = await loadWorld({ route: { world: report.worldID }, mode: "preserve-camera" });
+        if (!webGenerationCurrent(generation)) return;
         if (!opened) return;
       }
       openObject(report.objectID, trigger);
@@ -2399,6 +3542,7 @@ function renderWorld() {
 function worldCell(coordinate, occupants) {
   const control = node("button", "world-cell");
   control.type = "button";
+  markWebAction(control);
   control.tabIndex = -1;
   control.dataset.x = String(coordinate.x);
   control.dataset.y = String(coordinate.y);
@@ -2485,6 +3629,7 @@ function shouldConsumeEmptyCellDismissal(activeSurface, target) {
 }
 
 function handleCellClick(coordinate, occupants, trigger) {
+  if (!guardWebAction({ notify: false })) return;
   if (state.suppressNextMapClick) return;
   cancelPendingObjectActivation();
   const object = occupants.objects.length === 1 ? occupants.objects[0] : null;
@@ -2505,6 +3650,7 @@ function handleCellClick(coordinate, occupants, trigger) {
 function quickMenuRow(iconName, label, action, meta = null) {
   const row = node("button", "menu-row");
   row.type = "button";
+  markWebAction(row);
   row.setAttribute("role", "menuitem");
   row.append(icon(iconName));
   row.append(node("span", "row-title", label));
@@ -2532,6 +3678,7 @@ function cellMenuHeading(coordinate, title, visual = null) {
 }
 
 function openCellQuickMenu(coordinate, occupants, trigger) {
+  if (!guardWebAction({ notify: false })) return;
   elements.cellQuickMenu.replaceChildren();
   const worldID = state.snapshot?.selectedWorldID;
   const object = occupants.objects.length === 1 ? occupants.objects[0] : null;
@@ -2634,6 +3781,7 @@ function recenterOnFollow(announceChange = true) {
 }
 
 function setZoom(next, { manual = true } = {}) {
+  if (!guardWebAction({ notify: false })) return;
   if (manual) leaveFollowForManualNavigation();
   state.zoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, next));
   elements.zoomIndicator.textContent = `${Math.round(state.zoom * 100)}%`;
@@ -2645,6 +3793,7 @@ function setZoom(next, { manual = true } = {}) {
 }
 
 function applyViewAction(action) {
+  if (!guardWebAction({ notify: false })) return;
   if (action === "world-actions") {
     openWorldActions();
     return;
@@ -2667,14 +3816,20 @@ function applyViewAction(action) {
 }
 
 async function openObject(objectID, returnFocus) {
+  if (!guardWebAction({ notify: false })) return;
+  const generation = state.webLifecycleGeneration;
   const worldID = state.snapshot?.selectedWorldID;
   if (!isExactID(worldID) || !isExactID(objectID)) return;
   closeActiveSurface({ restoreFocus: false });
   state.inspectorReturnFocus = returnFocus || document.activeElement;
   try {
-    const response = await requestJSON(
+    const payload = await requestJSON(
       `/api/v1/object?world=${encodeURIComponent(worldID)}&object=${encodeURIComponent(objectID)}`,
+      { generation },
     );
+    requireWebGeneration(generation);
+    const response = normalizedObjectSnapshot(payload);
+    if (response.worldID !== worldID || (response.state === "available" && response.object?.id !== objectID)) throw contractMismatchError();
     if (response?.state !== "available" || !response.object) {
       showToast("That exact object is no longer available.");
       return;
@@ -2684,7 +3839,13 @@ async function openObject(objectID, returnFocus) {
     elements.inspectorBackdrop.hidden = false;
     elements.objectInspector.focus();
   } catch (error) {
-    showToast(error?.code === "session" ? "The local web session ended." : "The object interface could not be read.");
+    if (error?.code === "stale" || error?.name === "AbortError") return;
+    if (["session", "launch", "hostOffline", "contractMismatch"].includes(error?.code)) return;
+    showToast(error?.code === "session"
+      ? "This local session has ended. Restart khoros web and open its newest complete link."
+      : error?.code === "contractMismatch"
+        ? "The installed Web assets do not match this khoros binary. Reinstall mikrokhoros."
+      : "The object interface could not be read.");
   }
 }
 
@@ -2705,6 +3866,8 @@ function renderInspector(response) {
   elements.pinObjectButton.setAttribute("aria-label", pinLabel);
   elements.pinObjectButton.dataset.pinned = isPinned ? "true" : "false";
   elements.openContainerButton.hidden = !object.hasContainer;
+  markWebAction(elements.pinObjectButton);
+  markWebAction(elements.openContainerButton, { available: object.hasContainer });
 
   const interfaceValue = response.interface && typeof response.interface === "object"
     ? response.interface
@@ -2733,6 +3896,7 @@ function renderInspector(response) {
   for (const [index, section] of sections.entries()) {
     const button = node("button", "inspector-nav-button");
     button.type = "button";
+    markWebAction(button);
     button.id = `inspectorTab${index}`;
     button.dataset.sectionId = section.id;
     button.setAttribute("role", "tab");
@@ -2802,6 +3966,7 @@ function renderInterfaceSection(section, tab = null) {
   if (section.id === "details" && isExactID(exactObject?.id) && exactObject.canMove === true) {
     const move = node("button", "native-button");
     move.type = "button";
+    markWebAction(move);
     move.append(icon("arrow-square-out", "control-icon"), node("span", "", "Move"));
     move.addEventListener("click", () => openContextAction(
       NATIVE_ACTION_CANDIDATES.worldObjectMove,
@@ -2919,6 +4084,7 @@ function closeInspector() {
 }
 
 function toggleSelectedPin() {
+  if (!guardWebAction()) return;
   const response = state.selectedObject;
   const object = response?.object;
   const worldID = response?.worldID || state.snapshot?.selectedWorldID;
@@ -2934,6 +4100,7 @@ function toggleSelectedPin() {
 }
 
 async function openSelectedContainer() {
+  if (!guardWebAction()) return;
   const object = state.selectedObject?.object;
   if (!object) return;
   closeInspector();
@@ -2941,6 +4108,8 @@ async function openSelectedContainer() {
 }
 
 async function openContainerObject(object) {
+  if (!guardWebAction({ notify: false })) return false;
+  const generation = state.webLifecycleGeneration;
   const world = state.snapshot?.selectedWorldID;
   if (!isExactID(world) || !isExactID(object?.id) || !object.hasContainer) return false;
   cancelPendingObjectActivation();
@@ -2950,6 +4119,7 @@ async function openContainerObject(object) {
     route: { world, container: object.id },
     mode: "reset-human",
   });
+  if (!webGenerationCurrent(generation)) return false;
   if (opened) {
     saveHumanView();
     announce(`Opened ${object.name}.`);
@@ -2977,43 +4147,88 @@ function trapModalFocus(event, container) {
 }
 
 function normalizedCapability(raw) {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-  const views = [...ROUTABLE_WEB_VIEWS, "help"];
-  if (typeof raw.id !== "string" || raw.id.length < 1 || raw.id.length > 256) return null;
-  if (!views.includes(raw.view)) return null;
-  const fields = Array.isArray(raw.fields) ? raw.fields.map((field) => {
-    if (!field || typeof field !== "object" || Array.isArray(field)) return null;
-    if (typeof field.id !== "string" || !field.id || field.id.length > 128) return null;
-    const choices = Array.isArray(field.choices)
-      ? field.choices.filter((choice) => typeof choice === "string" && choice.length <= 1024).slice(0, 256)
-      : [];
-    return {
+  if (!strictWebObject(raw)) return null;
+  const descriptorKeys = new Set([
+    "id", "command", "summary", "view", "section", "scope", "mode", "enabled", "fields",
+    "refreshTargets", "successTestID", "failureTestID",
+  ]);
+  if (Object.keys(raw).some((key) => !descriptorKeys.has(key))) return null;
+  const views = new Set([...ROUTABLE_WEB_VIEWS, "help"]);
+  const scopes = new Set(["global", "selectedWorld", "explicitWorld", "assignmentDerived"]);
+  const modes = new Set(["projection", "form", "confirmation", "secret", "agentController", "reportStream", "download", "privateViewer", "hostStatus", "help"]);
+  const completions = new Set([
+    "none", "choices", "file-or-url", "configurationKey", "adapterID", "agentID", "inventoryID",
+    "inventoryFolderID", "packageID", "worldObjectID", "merchantID", "reportID", "restockRuleID",
+    "worldID", "worldTemplateID",
+  ]);
+  const cardinalities = new Set(["required", "optional", "repeated", "requiredRepeated"]);
+  const historyPolicies = new Set(["store", "omit"]);
+  if (
+    !strictWebString(raw.id, 256)
+    || !strictWebString(raw.command, 4_096)
+    || !strictWebString(raw.summary, 8_192, { empty: true })
+    || !views.has(raw.view)
+    || !strictWebString(raw.section, 256)
+    || !scopes.has(raw.scope)
+    || !modes.has(raw.mode)
+    || typeof raw.enabled !== "boolean"
+    || !Array.isArray(raw.fields) || raw.fields.length > 128
+    || !Array.isArray(raw.refreshTargets) || raw.refreshTargets.length > 16
+    || !raw.refreshTargets.every((target) => ["world", "agents", "inventory", "packages", "templates", "settings", "none"].includes(target))
+    || new Set(raw.refreshTargets).size !== raw.refreshTargets.length
+    || (raw.refreshTargets.includes("none") && raw.refreshTargets.length > 1)
+    || !strictWebString(raw.successTestID, 256)
+    || !strictWebString(raw.failureTestID, 256)
+  ) return null;
+  const fieldIDs = new Set();
+  const fields = [];
+  for (const field of raw.fields) {
+    if (!strictWebObject(field) || Object.keys(field).some((key) => ![
+      "id", "label", "help", "syntax", "cardinality", "completion", "historyPolicy", "defaultValue", "choices",
+    ].includes(key))) return null;
+    if (
+      !strictWebString(field.id, 128)
+      || fieldIDs.has(field.id)
+      || !strictWebString(field.label, 256)
+      || !strictWebString(field.help, 2_048, { empty: true })
+      || !strictWebString(field.syntax, 256)
+      || !(field.syntax === "positional" || /^(option|flag) [^\s]{1,128}$/.test(field.syntax))
+      || !cardinalities.has(field.cardinality)
+      || !completions.has(field.completion)
+      || !historyPolicies.has(field.historyPolicy)
+      || (field.defaultValue !== undefined && field.defaultValue !== null && !strictWebString(field.defaultValue, 8_192, { empty: true }))
+      || !Array.isArray(field.choices)
+      || field.choices.length > 256
+      || !field.choices.every((choice) => strictWebString(choice, 1_024))
+      || new Set(field.choices).size !== field.choices.length
+      || (field.completion === "choices" ? field.choices.length === 0 : field.choices.length !== 0)
+  ) return null;
+    fieldIDs.add(field.id);
+    fields.push({
       id: field.id,
-      label: typeof field.label === "string" && field.label ? field.label : formatKey(field.id),
-      help: typeof field.help === "string" ? field.help : "",
-      syntax: typeof field.syntax === "string" ? field.syntax : "text",
-      cardinality: typeof field.cardinality === "string" ? field.cardinality : "optional",
-      completion: typeof field.completion === "string" ? field.completion : "",
-      historyPolicy: typeof field.historyPolicy === "string" ? field.historyPolicy : "omit",
+      label: field.label,
+      help: field.help,
+      syntax: field.syntax,
+      cardinality: field.cardinality,
+      completion: field.completion,
+      historyPolicy: field.historyPolicy,
       defaultValue: typeof field.defaultValue === "string" ? field.defaultValue : "",
-      choices,
-    };
-  }).filter(Boolean) : [];
+      choices: field.choices.slice(),
+    });
+  }
   return {
     id: raw.id,
-    command: typeof raw.command === "string" && raw.command ? raw.command : raw.id,
-    summary: typeof raw.summary === "string" ? raw.summary : "",
+    command: raw.command,
+    summary: raw.summary,
     view: raw.view,
-    section: typeof raw.section === "string" && raw.section ? raw.section : "Actions",
-    scope: typeof raw.scope === "string" && raw.scope ? raw.scope : "global",
-    mode: typeof raw.mode === "string" && raw.mode ? raw.mode : "form",
-    enabled: raw.enabled !== false,
+    section: raw.section,
+    scope: raw.scope,
+    mode: raw.mode,
+    enabled: raw.enabled,
     fields,
-    refreshTargets: Array.isArray(raw.refreshTargets)
-      ? raw.refreshTargets.filter((value) => typeof value === "string").slice(0, 64)
-      : [],
-    successTestID: typeof raw.successTestID === "string" ? raw.successTestID : "",
-    failureTestID: typeof raw.failureTestID === "string" ? raw.failureTestID : "",
+    refreshTargets: raw.refreshTargets.slice(),
+    successTestID: raw.successTestID,
+    failureTestID: raw.failureTestID,
   };
 }
 
@@ -3032,6 +4247,26 @@ function cancelWebActivity() {
   state.webRequest = null;
   if (state.streamController) state.streamController.abort();
   state.streamController = null;
+}
+
+function cancelDomainRequests() {
+  const runtime = state;
+  for (const view of DOMAIN_VIEW_KEYS) {
+    const controller = runtime.domainRequests?.get?.(view);
+    controller?.abort?.();
+    const generation = (runtime.domainGenerations?.get?.(view) || 0) + 1;
+    runtime.domainGenerations?.set?.(view, generation);
+    const previous = runtime.domainStatuses?.get?.(view);
+    if (previous?.loading) {
+      runtime.domainStatuses?.set?.(view, {
+        ...previous,
+        generation,
+        loading: false,
+        stale: Boolean(previous.snapshot || runtime.domainSnapshots?.get?.(view)),
+      });
+    }
+  }
+  runtime.domainRequests?.clear?.();
 }
 
 function clearSensitiveFields() {
@@ -3139,7 +4374,7 @@ function webAutocompleteControl(form, descriptor, field) {
       active.controller = controller;
       const worldValue = form.elements.namedItem("__worldID")?.value;
       try {
-        const response = await window.fetch("/api/v1/web/completions", {
+        const response = await fetchWebMutation("/api/v1/web/completions", {
           method: "POST",
           credentials: "same-origin",
           headers: { Accept: "application/json", "Content-Type": "application/json" },
@@ -3152,11 +4387,18 @@ function webAutocompleteControl(form, descriptor, field) {
           }),
           signal: controller.signal,
         });
-        if (!response.ok || state.webAutocomplete !== active) return;
-        const payload = await response.json();
+        if (!response.ok) {
+          if (state.webAutocomplete === active) await webResponseError(response);
+          return;
+        }
+        if (state.webAutocomplete !== active) return;
+        const payload = await webJSONResponse(response);
         render(Array.isArray(payload?.values) ? payload.values : []);
       } catch (error) {
-        if (error?.name !== "AbortError" && state.webAutocomplete === active) render([]);
+        if (error?.name !== "AbortError" && state.webAutocomplete === active) {
+          if (error?.code === "contractMismatch") markContractMismatch(error.requestID);
+          render([]);
+        }
       }
     }, 120);
   };
@@ -3504,35 +4746,41 @@ function collectWebPayload(form, descriptor) {
   return { operationID: descriptor.id, ...(worldID ? { worldID } : {}), fields, secret };
 }
 
-function webErrorMessage(status) {
-  if (status === 401 || status === 403) return "Session expired. Restart khoros web and reopen the exact launch link it prints.";
+function webErrorMessage(status, code = null) {
+  if (code === "launch") return "This launch link has expired or was already used in another browser. Stop and rerun khoros web, then open the newest complete link.";
+  if (code === "session" || status === 401 || status === 403) return "This local session has ended. Restart khoros web and open its newest complete link.";
   if (status === 409) return "The requested resource is busy or changed. Refresh the action context and try again.";
   if (status === 410) return "The prepared action expired, was already used, or its product state changed. Prepare it again.";
   if (status === 400 || status === 422) return "The form or action context is invalid. Review the fields and try again.";
   if (status === 413) return "The request is too large for the mikrokhoros Web boundary.";
   if (status === 415) return "This request body is not supported by mikrokhoros Web.";
-  if (status === 503) return "mikrokhoros Web is temporarily unavailable.";
+  if (code === "product_busy") return "The local product is busy. Try again in a moment.";
+  if (code === "projection_unavailable") return "This local view could not load. Try again.";
+  if (code === "capability_unavailable") return "This action is temporarily unavailable. Refresh its context and try again.";
+  if (code === "service_stopping") return "The local host is shutting down. Restart khoros web and open its newest complete link.";
+  if (code === "contract_mismatch") return "The installed Web assets do not match this khoros binary. Reinstall mikrokhoros.";
+  if (status === 503) return "This local view could not load. Try again.";
   return "The action could not be completed. Refresh its context and try again.";
 }
 
-async function fetchWebCapability(path, body, signal) {
-  const response = await window.fetch(path, {
+async function fetchWebCapability(path, body, signal, generation = state.webLifecycleGeneration) {
+  requireWebAction();
+  const response = await fetchWebMutation(path, {
     method: "POST",
     credentials: "same-origin",
     headers: { Accept: "application/json, application/octet-stream", "Content-Type": "application/json" },
     body: JSON.stringify(body),
     signal,
-  });
-  if (!response.ok) {
-    const error = new Error(webErrorMessage(response.status));
-    error.status = response.status;
-    throw error;
-  }
+  }, { generation });
+  requireWebGeneration(generation);
+  if (!response.ok) throw await webResponseError(response, { generation });
   const disposition = response.headers.get("Content-Disposition") || "";
   if (/attachment/i.test(disposition)) {
-    return { download: await response.blob(), disposition };
+    const download = await response.blob();
+    requireWebGeneration(generation);
+    return { download, disposition };
   }
-  return response.json();
+  return webJSONResponse(response, { generation });
 }
 
 function safeDownloadName(disposition) {
@@ -3559,9 +4807,12 @@ function beginDownload(result) {
 
 async function submitWebOperation(event, descriptor) {
   event.preventDefault();
+  if (!guardWebAction()) return;
+  const generation = state.webLifecycleGeneration;
   const form = event.currentTarget;
   const status = form.querySelector(".inline-status");
   const primary = form.querySelector(".action-button");
+  let controller = null;
   delete status.dataset.testid;
   status.classList.remove("is-error");
   try {
@@ -3574,10 +4825,10 @@ async function submitWebOperation(event, descriptor) {
       await startReportStream(form, descriptor, payload, status);
       return;
     }
-    primary.disabled = true;
+    setWebActionBusy(primary, true);
     status.textContent = descriptor.mode === "confirmation" ? "Preparing consequences…" : "Running action…";
     state.webRequest?.abort();
-    const controller = new AbortController();
+    controller = new AbortController();
     state.webRequest = controller;
     let path = "/api/v1/web/execute";
     let body = { operationID: payload.operationID, ...(payload.worldID ? { worldID: payload.worldID } : {}), fields: payload.fields };
@@ -3587,8 +4838,9 @@ async function submitWebOperation(event, descriptor) {
       body = { ...body, secret: payload.secret || "" };
     }
     if (descriptor.mode === "agentController") path = "/api/v1/web/agent-controller";
-    const result = await fetchWebCapability(path, body, controller.signal);
-    state.webRequest = null;
+    const result = await fetchWebCapability(path, body, controller.signal, generation);
+    requireWebGeneration(generation);
+    if (state.webRequest === controller) state.webRequest = null;
     if (descriptor.mode === "confirmation") renderPreparedConfirmation(form, descriptor, result, status);
     else if (result.download) {
       beginDownload(result);
@@ -3606,8 +4858,8 @@ async function submitWebOperation(event, descriptor) {
     status.classList.add("is-error");
     if (descriptor.failureTestID) status.dataset.testid = descriptor.failureTestID;
   } finally {
-    state.webRequest = null;
-    primary.disabled = false;
+    if (controller && state.webRequest === controller) state.webRequest = null;
+    setWebActionBusy(primary, false);
     if (descriptor.mode === "secret") clearSensitiveFields();
   }
 }
@@ -3621,13 +4873,15 @@ function appendControllerTranscript(result) {
 }
 
 async function startReportStream(form, descriptor, payload, status) {
+  requireWebAction();
   if (state.streamController) return;
   const start = form.querySelector(".action-button");
   const stop = form.querySelector("[data-stop-stream]");
   const controller = new AbortController();
   state.streamController = controller;
-  start.disabled = true;
-  stop.disabled = false;
+  setWebActionBusy(start, true);
+  markWebAction(stop, { available: true, busy: false });
+  setWebActionAvailable(stop, true);
   status.textContent = "Following reports…";
   elements.operationDetail.querySelector(".result-viewer")?.remove();
   const viewer = node("section", "result-viewer");
@@ -3636,14 +4890,14 @@ async function startReportStream(form, descriptor, payload, status) {
   viewer.append(output);
   elements.operationDetail.append(viewer);
   try {
-    const response = await window.fetch("/api/v1/web/report-follow", {
+    const response = await fetchWebMutation("/api/v1/web/report-follow", {
       method: "POST",
       credentials: "same-origin",
       headers: { Accept: "text/plain", "Content-Type": "application/json" },
       body: JSON.stringify({ operationID: payload.operationID, ...(payload.worldID ? { worldID: payload.worldID } : {}), fields: payload.fields }),
       signal: controller.signal,
     });
-    if (!response.ok) throw new Error(webErrorMessage(response.status));
+    if (!response.ok) throw await webResponseError(response);
     const reader = response.body?.getReader();
     if (!reader) throw new Error("Streaming is not supported by this response.");
     const decoder = new TextDecoder();
@@ -3663,8 +4917,8 @@ async function startReportStream(form, descriptor, payload, status) {
     }
   } finally {
     state.streamController = null;
-    start.disabled = false;
-    stop.disabled = true;
+    setWebActionBusy(start, false);
+    setWebActionAvailable(stop, false);
   }
 }
 
@@ -4286,6 +5540,7 @@ async function start() {
   renderCommandHighlight();
   renderConsoleContext();
   setWorldCommandAvailability(false);
+  renderGlobalWebState();
   setupInteractions();
   try {
     await establishSession();
@@ -4310,8 +5565,26 @@ async function start() {
       updateRoute(initial, "replace");
       switchWebView(initial.view, { historyMode: null });
     }
-  } catch {
-    renderUnavailable("Restart khoros web and open the complete launch link printed by the command.");
+  } catch (error) {
+    if (error?.code === "launch") {
+      invalidateWebSession("launch", error.requestID);
+    } else if (error?.code === "session") {
+      invalidateWebSession("session", error.requestID);
+    } else if (error?.code === "hostOffline") {
+      markHostOffline(error.requestID);
+      if (state.webView === "world") renderUnavailable("The local mikrokhoros host is not running.");
+      else renderDomainView();
+    } else if (error?.code === "contractMismatch" || error?.publicCode === "contract_mismatch") {
+      markContractMismatch(error.requestID);
+      if (state.webView === "world") renderUnavailable("The installed Web assets do not match this khoros binary. Reinstall mikrokhoros.");
+      else renderDomainView();
+    } else if (error?.code === "serviceUnavailable") {
+      markHostOperationalError(error);
+    } else {
+      markHostOffline(error?.requestID);
+      if (state.webView === "world") renderUnavailable("The local mikrokhoros host could not be reached. Retry after restarting khoros web.");
+      else renderDomainView();
+    }
   }
 }
 
@@ -4472,11 +5745,26 @@ function icon(path, className = "menu-icon", alt = "") {
 function nativeState() {
   if (!state.domainSnapshots) state.domainSnapshots = new Map();
   if (!state.domainSelections) state.domainSelections = {};
-  if (!state.domainStatus) state.domainStatus = { loading: false, error: null };
-  if (!Object.prototype.hasOwnProperty.call(state, "domainRequest")) state.domainRequest = null;
+  if (!state.domainStatuses) state.domainStatuses = new Map();
+  if (!state.domainRequests) state.domainRequests = new Map();
+  if (!state.domainGenerations) state.domainGenerations = new Map();
   if (!Object.prototype.hasOwnProperty.call(state, "actionReturnFocus")) state.actionReturnFocus = null;
   if (!Object.prototype.hasOwnProperty.call(state, "activeActionLabel")) state.activeActionLabel = null;
   return state;
+}
+
+function domainStatusFor(view) {
+  const runtime = nativeState();
+  return runtime.domainStatuses.get(view) || {
+    generation: 0,
+    loading: false,
+    stale: false,
+    snapshot: null,
+    availability: { state: "ready", issues: [] },
+    error: null,
+    requestID: null,
+    lastSuccessfulAt: null,
+  };
 }
 
 function boundedRouteValue(value) {
@@ -4621,32 +5909,437 @@ function normalizedDomainSnapshot(view, value) {
   for (const key of arrays[view] || []) {
     if (!Array.isArray(value[key])) throw new Error("mikrokhoros Web returned an incomplete view.");
   }
-  return value;
+  const boundedText = (candidate, maximum = 1024) => (
+    typeof candidate === "string" && candidate.length <= maximum
+  );
+  const boundedString = (candidate, maximum = 1024) => (
+    boundedText(candidate, maximum) && candidate.length > 0
+  );
+  const boundedArray = (candidate, item = boundedString, maximum = 512) => (
+    Array.isArray(candidate) && candidate.length <= maximum && candidate.every(item)
+  );
+  const count = (candidate, maximum = 1_000_000) => (
+    Number.isSafeInteger(candidate) && candidate >= 0 && candidate <= maximum
+  );
+  const identifier = (candidate) => isExactID(candidate);
+  const optionalText = (candidate, maximum = 1024) => (
+    candidate === undefined || candidate === null || boundedText(candidate, maximum)
+  );
+  const optionalIdentifier = (candidate) => (
+    candidate === undefined || candidate === null || identifier(candidate)
+  );
+  const dateValue = (candidate) => boundedString(candidate, 128);
+  const coordinate = (candidate) => (
+    candidate
+    && typeof candidate === "object"
+    && !Array.isArray(candidate)
+    && Number.isSafeInteger(candidate.x)
+    && Number.isSafeInteger(candidate.y)
+  );
+  const visual = (candidate) => isVisualIdentity(candidate);
+  const optionalVisual = (candidate) => candidate === undefined || candidate === null || visual(candidate);
+  const validMap = (candidate, valueCheck, maximum = 512) => (
+    candidate
+    && typeof candidate === "object"
+    && !Array.isArray(candidate)
+    && Object.keys(candidate).length <= maximum
+    && Object.entries(candidate).every(([key, entry]) => boundedString(key, 256) && valueCheck(entry, key))
+  );
+  const boundedJSON = (candidate, depth = 0) => {
+    if (depth > 4) return false;
+    if (candidate === null || typeof candidate === "boolean") return true;
+    if (typeof candidate === "string") return boundedText(candidate, 512);
+    if (typeof candidate === "number") return Number.isFinite(candidate);
+    if (Array.isArray(candidate)) return candidate.length <= 64 && candidate.every((entry) => boundedJSON(entry, depth + 1));
+    if (typeof candidate === "object") {
+      const keys = Object.keys(candidate);
+      return keys.length <= 64 && keys.every((key) => boundedString(key, 128))
+        && keys.every((key) => boundedJSON(candidate[key], depth + 1));
+    }
+    return false;
+  };
+
+  const managementKinds = new Set(["text", "integer", "decimal", "boolean", "choice", "url", "path", "secret"]);
+  const managementScopes = new Set(["inventory", "world", "both"]);
+  const managementSources = new Set(["summary", "configuration", "state"]);
+  const validKindMap = (candidate, allowedKeys = null) => validMap(
+    candidate,
+    (entry, key) => (!allowedKeys || allowedKeys.has(key)) && managementKinds.has(entry),
+    64,
+  );
+  const validManagementField = (field) => {
+    if (!field || typeof field !== "object" || Array.isArray(field)) return false;
+    if (!boundedString(field.id, 128) || !boundedString(field.label, 256) || !boundedText(field.summary, 1024)) return false;
+    if (!managementKinds.has(field.kind) || typeof field.required !== "boolean" || typeof field.deployable !== "boolean") return false;
+    if (!boundedArray(field.choices, (entry) => boundedString(entry, 256), 64)) return false;
+    if (field.kind === "choice" ? field.choices.length === 0 : field.choices.length !== 0) return false;
+    if (field.defaultValue !== undefined && field.defaultValue !== null) {
+      if (!boundedJSON(field.defaultValue) || ["secret", "path"].includes(field.kind)) return false;
+    }
+    if (field.minimum !== undefined && field.minimum !== null && !Number.isFinite(field.minimum)) return false;
+    if (field.maximum !== undefined && field.maximum !== null && !Number.isFinite(field.maximum)) return false;
+    if (field.minimum !== undefined && field.minimum !== null && field.maximum !== undefined && field.maximum !== null
+      && field.minimum > field.maximum) return false;
+    if (field.minimumCharacters !== undefined && field.minimumCharacters !== null
+      && (!Number.isSafeInteger(field.minimumCharacters) || field.minimumCharacters < 0)) return false;
+    if (field.maximumCharacters !== undefined && field.maximumCharacters !== null
+      && (!Number.isSafeInteger(field.maximumCharacters) || field.maximumCharacters < 0)) return false;
+    if (field.minimumCharacters !== undefined && field.minimumCharacters !== null
+      && field.maximumCharacters !== undefined && field.maximumCharacters !== null
+      && field.minimumCharacters > field.maximumCharacters) return false;
+    return true;
+  };
+  const validManagementAction = (action) => {
+    if (!action || typeof action !== "object" || Array.isArray(action)) return false;
+    if (!boundedString(action.id, 128) || !boundedText(action.summary, 1024)) return false;
+    if (!boundedArray(action.parameters, (entry) => boundedString(entry, 128), 32)
+      || new Set(action.parameters).size !== action.parameters.length) return false;
+    const parameters = new Set(action.parameters);
+    if (!validKindMap(action.inputTypes, parameters)) return false;
+    if (!validMap(action.inputDefaults, (entry, key) => parameters.has(key) && boundedJSON(entry), 32)) return false;
+    if (!validMap(
+      action.inputChoices,
+      (entry, key) => parameters.has(key) && boundedArray(entry, (choice) => boundedString(choice, 256), 64),
+      32,
+    )) return false;
+    if (typeof action.mutating !== "boolean" || !managementScopes.has(action.scope)) return false;
+    if (!boundedArray(action.requiredCapabilityIDs, (entry) => boundedString(entry, 128), 32)) return false;
+    if (!validKindMap(action.result)) return false;
+    return true;
+  };
+  const validManagementView = (viewValue) => (
+    viewValue
+    && typeof viewValue === "object"
+    && !Array.isArray(viewValue)
+    && boundedString(viewValue.id, 128)
+    && boundedText(viewValue.summary, 1024)
+    && boundedString(viewValue.source, 64)
+    && managementSources.has(viewValue.source)
+    && managementScopes.has(viewValue.scope)
+    && validKindMap(viewValue.result)
+  );
+  const validManagementReport = (report) => (
+    report
+    && typeof report === "object"
+    && !Array.isArray(report)
+    && boundedString(report.type, 128)
+    && boundedText(report.summary, 1024)
+    && Number.isSafeInteger(report.maximumTitleCharacters)
+    && report.maximumTitleCharacters > 0
+    && report.maximumTitleCharacters <= 8_192
+    && Number.isSafeInteger(report.maximumBodyCharacters)
+    && report.maximumBodyCharacters > 0
+    && report.maximumBodyCharacters <= 1_048_576
+    && (report.maximumPayloadBytes === undefined || report.maximumPayloadBytes === null
+      || (Number.isSafeInteger(report.maximumPayloadBytes) && report.maximumPayloadBytes > 0 && report.maximumPayloadBytes <= 1_048_576))
+    && validKindMap(report.payload)
+  );
+  const validManagementContract = (management) => (
+    management
+    && typeof management === "object"
+    && !Array.isArray(management)
+    && boundedArray(management.fields, validManagementField)
+    && boundedArray(management.actions, validManagementAction)
+    && boundedArray(management.views, validManagementView)
+    && boundedArray(management.reports, validManagementReport)
+  );
+  const validManagementSummary = (management) => (
+    management
+    && typeof management === "object"
+    && !Array.isArray(management)
+    && count(management.fieldCount, 512)
+    && count(management.actionCount, 512)
+    && count(management.viewCount, 512)
+  );
+  const validNotificationSummary = (notifications) => (
+    notifications
+    && typeof notifications === "object"
+    && !Array.isArray(notifications)
+    && count(notifications.unreadCount, 64)
+    && typeof notifications.canRetry === "boolean"
+  );
+  const validPresence = (presence) => {
+    if (presence === undefined || presence === null) return true;
+    if (
+      !presence
+      || typeof presence !== "object"
+      || Array.isArray(presence)
+      || typeof presence.isActive !== "boolean"
+      || !identifier(presence.worldID)
+      || !optionalText(presence.worldName, 128)
+      || !identifier(presence.containerID)
+      || !coordinate(presence.coordinate)
+      || !boundedArray(
+        presence.equipment,
+        (item) => item && typeof item === "object" && !Array.isArray(item)
+          && identifier(item.id) && boundedString(item.name, 128) && visual(item.visual),
+        4,
+      )
+      || !count(presence.equipmentCount, 4)
+      || presence.equipmentCount < presence.equipment.length
+      || !boundedArray(
+        presence.lifecycle,
+        (item) => item && typeof item === "object" && !Array.isArray(item)
+          && boundedString(item.role, 64) && boundedString(item.label, 128)
+          && identifier(item.id) && boundedString(item.name, 128) && visual(item.visual),
+        16,
+      )
+      || !Array.isArray(presence.holdings)
+      || presence.holdings.length !== 4
+      || !presence.holdings.every((item) => (
+        item && typeof item === "object" && !Array.isArray(item)
+        && Number.isSafeInteger(item.slot) && item.slot >= 1 && item.slot <= 4
+        && optionalIdentifier(item.objectID) && optionalText(item.name, 128) && optionalVisual(item.visual)
+      ))
+      || new Set(presence.holdings.map((item) => item.slot)).size !== 4
+      || !optionalIdentifier(presence.primaryHoldingID)
+      || !validNotificationSummary(presence.notifications)
+    ) return false;
+    return true;
+  };
+
+  if (view === "agentManager") {
+    if (!value.agents.every((agent) => (
+      agent
+      && typeof agent === "object"
+      && !Array.isArray(agent)
+      && identifier(agent.id)
+      && boundedString(agent.name, 128)
+      && Number.isSafeInteger(agent.maximumActionsPerResponse)
+      && agent.maximumActionsPerResponse >= 0
+      && agent.maximumActionsPerResponse <= 1_000_000
+      && typeof agent.hasProfile === "boolean"
+      && visual(agent.visual)
+      && validNotificationSummary(agent.notifications)
+      && validPresence(agent.activePresence)
+      && (agent.worldAssignment === undefined || agent.worldAssignment === null || (
+        typeof agent.worldAssignment === "object"
+        && !Array.isArray(agent.worldAssignment)
+        && identifier(agent.worldAssignment.worldID)
+        && dateValue(agent.worldAssignment.assignedAt)
+        && optionalText(agent.worldAssignment.worldName, 128)
+      ))
+      && dateValue(agent.createdAt)
+      && dateValue(agent.updatedAt)
+    ))) throw new Error("mikrokhoros Web returned an invalid Agent Manager view.");
+    if (!count(value.count) || value.count < value.agents.length) throw new Error("mikrokhoros Web returned an invalid Agent Manager count.");
+  }
+  if (view === "inventory") {
+    if (!value.folders.every((folder) => (
+      folder && typeof folder === "object" && !Array.isArray(folder)
+      && identifier(folder.id) && boundedString(folder.name, 128)
+      && optionalIdentifier(folder.parentID) && count(folder.sourceCount)
+    ))) throw new Error("mikrokhoros Web returned an invalid Inventory folder.");
+    if (!value.sources.every((source) => (
+      source
+      && typeof source === "object"
+      && !Array.isArray(source)
+      && identifier(source.id)
+      && boundedString(source.name, 128)
+      && identifier(source.folderID)
+      && boundedString(source.packageID, 512)
+      && boundedString(source.packageVersion, 128)
+      && boundedString(source.packageHash, 512)
+      && Number.isSafeInteger(source.revision)
+      && source.revision >= 0
+      && boundedArray(source.configurationFieldIDs, (item) => boundedString(item, 128))
+      && boundedArray(source.credentialFieldIDs, (item) => boundedString(item, 128))
+      && boundedArray(source.requestedCapabilityIDs, (item) => boundedString(item, 256))
+      && boundedArray(source.grantedCapabilityIDs, (item) => boundedString(item, 256))
+      && source.readiness && typeof source.readiness === "object" && !Array.isArray(source.readiness)
+      && typeof source.readiness.isReady === "boolean"
+      && boundedArray(source.readiness.missingConfigurationFieldIDs, (item) => boundedString(item, 128))
+      && boundedArray(source.readiness.missingCredentialFieldIDs, (item) => boundedString(item, 128))
+      && boundedArray(source.readiness.missingCapabilityIDs, (item) => boundedString(item, 256))
+      && validManagementContract(source.management)
+      && optionalIdentifier(source.worldBindingID)
+      && (source.forkProvenance === undefined || source.forkProvenance === null || (
+        typeof source.forkProvenance === "object" && !Array.isArray(source.forkProvenance)
+        && identifier(source.forkProvenance.parentSourceID)
+        && Number.isSafeInteger(source.forkProvenance.parentRevision)
+        && source.forkProvenance.parentRevision >= 0
+        && dateValue(source.forkProvenance.forkedAt)
+      ))
+      && (source.templateSource === undefined || source.templateSource === null || (
+        typeof source.templateSource === "object" && !Array.isArray(source.templateSource)
+        && boundedString(source.templateSource.templateID, 512)
+        && boundedString(source.templateSource.templateVersion, 128)
+        && boundedString(source.templateSource.componentKey, 512)
+      ))
+      && visual(source.visual)
+      && dateValue(source.updatedAt)
+    ))) throw new Error("mikrokhoros Web returned an invalid Inventory source.");
+    if (!value.counts || typeof value.counts !== "object" || Array.isArray(value.counts)
+      || !count(value.counts.folders) || !count(value.counts.sources) || !count(value.counts.readySources)
+      || value.counts.sources < value.sources.length) {
+      throw new Error("mikrokhoros Web returned invalid Inventory counts.");
+    }
+  }
+  if (view === "packages") {
+    const availablePackage = (item) => (
+      item && typeof item === "object" && !Array.isArray(item)
+      && boundedString(item.id, 512) && boundedString(item.version, 128)
+      && boundedString(item.displayName, 512) && boundedText(item.summary, 2048)
+      && boundedString(item.runtime, 128)
+      && boundedArray(item.requestedCapabilityIDs, (entry) => boundedString(entry, 256))
+      && typeof item.isInstalled === "boolean"
+      && validManagementSummary(item.management)
+    );
+    const retainedPackage = (item) => (
+      item && typeof item === "object" && !Array.isArray(item)
+      && boundedString(item.id, 512) && boundedString(item.version, 128)
+      && boundedString(item.contentHash, 512)
+      && boundedString(item.displayName, 512) && boundedText(item.summary, 2048)
+      && boundedString(item.runtime, 128)
+      && typeof item.visible === "boolean"
+      && dateValue(item.installedAt)
+      && count(item.sourceCount) && count(item.retainedSourceCount)
+      && validManagementSummary(item.management)
+    );
+    if (!value.packages.every(availablePackage) || !value.retainedPackages.every(retainedPackage)) {
+      throw new Error("mikrokhoros Web returned an invalid Packages view.");
+    }
+    if (!value.counts || typeof value.counts !== "object" || Array.isArray(value.counts)
+      || !count(value.counts.available) || !count(value.counts.retained)) {
+      throw new Error("mikrokhoros Web returned invalid Packages counts.");
+    }
+  }
+  if (view === "templates") {
+    if (!value.templates.every((template) => (
+      template && typeof template === "object" && !Array.isArray(template)
+      && boundedString(template.id, 512)
+      && boundedString(template.version, 128)
+      && boundedString(template.displayName, 512)
+      && boundedText(template.summary, 2048)
+      && boundedString(template.contentHash, 512)
+      && typeof template.trusted === "boolean"
+      && boundedArray(template.components, (item) => (
+        item && typeof item === "object" && !Array.isArray(item)
+        && boundedString(item.key, 512)
+        && boundedString(item.packageID, 512)
+        && boundedString(item.packageVersion, 128)
+        && boundedString(item.inventoryName, 256)
+        && coordinate(item.requestedCoordinate)
+        && boundedArray(item.ownedObjectKeys, (entry) => boundedString(entry, 512))
+      ))
+      && boundedArray(template.placements, (item) => (
+        item && typeof item === "object" && !Array.isArray(item)
+        && boundedString(item.componentKey, 512)
+        && boundedString(item.kind, 128)
+        && boundedString(item.id, 512)
+        && boundedString(item.displayName, 512)
+        && optionalText(item.parentID, 512)
+        && (item.requestedCoordinate === undefined || item.requestedCoordinate === null || coordinate(item.requestedCoordinate))
+      ))
+    ))) throw new Error("mikrokhoros Web returned an invalid Templates view.");
+    if (!count(value.count)) throw new Error("mikrokhoros Web returned an invalid Templates count.");
+  }
+  if (view === "settings") {
+    if (!value.groups.every((group) => (
+      group && typeof group === "object" && !Array.isArray(group)
+      && boundedString(group.id, 128) && boundedString(group.label, 256)
+      && boundedArray(group.settings, (setting) => (
+        setting && typeof setting === "object" && !Array.isArray(setting)
+        && boundedString(setting.key, 256) && boundedString(setting.label, 256)
+        && boundedText(setting.value, 2048)
+      ))
+    ))) throw new Error("mikrokhoros Web returned an invalid Settings group.");
+    if (!value.adapters.every((adapter) => (
+      adapter && typeof adapter === "object" && !Array.isArray(adapter)
+      && boundedString(adapter.id, 256)
+      && boundedString(adapter.label, 256)
+      && typeof adapter.declared === "boolean"
+      && typeof adapter.detected === "boolean"
+      && (adapter.status == null || boundedString(adapter.status, 64))
+      && (adapter.executable == null || boundedString(adapter.executable, 256))
+      && (adapter.version == null || boundedText(adapter.version, 512))
+      && (adapter.auth == null || boundedString(adapter.auth, 64))
+      && (adapter.modelSource == null || boundedString(adapter.modelSource, 64))
+      && (adapter.models == null || boundedArray(adapter.models, (model) => boundedString(model, 256)))
+      && (adapter.reasoning == null || boundedArray(adapter.reasoning, (effort) => boundedString(effort, 64)))
+      && (adapter.serviceTiers == null || boundedArray(adapter.serviceTiers, (tier) => boundedString(tier, 128)))
+    ))) throw new Error("mikrokhoros Web returned an invalid Settings adapter.");
+    if (!value.status || typeof value.status !== "object" || Array.isArray(value.status)
+      || !["ready", "degraded", "unavailable"].includes(value.status.state)
+      || typeof value.status.hasCurrentWorld !== "boolean") {
+      throw new Error("mikrokhoros Web returned an invalid Settings status.");
+    }
+    if (!value.counts || typeof value.counts !== "object" || Array.isArray(value.counts)
+      || !count(value.counts.worlds) || !count(value.counts.agents)
+      || !count(value.counts.inventorySources) || !count(value.counts.packages)
+      || !count(value.counts.templates)) {
+      throw new Error("mikrokhoros Web returned invalid Settings counts.");
+    }
+    if (value.currentWorld !== undefined && value.currentWorld !== null && (
+      typeof value.currentWorld !== "object" || Array.isArray(value.currentWorld)
+      || !identifier(value.currentWorld.id) || !boundedString(value.currentWorld.name, 128)
+    )) throw new Error("mikrokhoros Web returned an invalid current World.");
+  }
+
+  const rawAvailability = value.availability;
+  const availability = rawAvailability === undefined
+    ? { state: "ready", issues: [] }
+    : rawAvailability;
+  if (
+    !availability
+    || typeof availability !== "object"
+    || !["ready", "degraded"].includes(availability.state)
+    || !Array.isArray(availability.issues)
+    || availability.issues.length > 32
+    || !availability.issues.every((issue) => (
+      issue
+      && typeof issue === "object"
+      && boundedString(issue.code, 64)
+      && boundedString(issue.scope, 64)
+      && (issue.subjectID === null || issue.subjectID === undefined || boundedString(issue.subjectID, 128))
+    ))
+    || (availability.state === "ready" && availability.issues.length > 0)
+  ) throw new Error("mikrokhoros Web returned invalid availability metadata.");
+  return { ...value, availability };
 }
 
 async function loadDomainSnapshot(view = state.webView, { quiet = false } = {}) {
   if (!DOMAIN_ENDPOINTS[view]) return null;
   const runtime = nativeState();
-  runtime.domainRequest?.abort();
+  runtime.domainRequests.get(view)?.abort();
   const controller = new AbortController();
-  runtime.domainRequest = controller;
-  runtime.domainStatus = { loading: true, error: null };
+  const generation = (runtime.domainGenerations.get(view) || 0) + 1;
+  runtime.domainGenerations.set(view, generation);
+  const previous = domainStatusFor(view);
+  runtime.domainRequests.set(view, controller);
+  runtime.domainStatuses.set(view, {
+    ...previous,
+    generation,
+    loading: true,
+    stale: Boolean(runtime.domainSnapshots.get(view)),
+    snapshot: runtime.domainSnapshots.get(view) || null,
+    availability: runtime.domainSnapshots.get(view)?.availability || previous.availability,
+    error: null,
+    requestID: null,
+  });
   if (state.webView === view) renderDomainView();
   try {
-    const response = await window.fetch(DOMAIN_ENDPOINTS[view], {
-      method: "GET",
-      credentials: "same-origin",
-      headers: { Accept: "application/json" },
-      signal: controller.signal,
-    });
-    if (!response.ok) throw new Error(response.status === 401 || response.status === 403
-      ? "Reopen the local app from its launch link."
-      : "This local view is temporarily unavailable.");
-    const snapshot = normalizedDomainSnapshot(view, await response.json());
-    if (runtime.domainRequest !== controller) return null;
+    const snapshot = normalizedDomainSnapshot(
+      view,
+      await requestJSON(DOMAIN_ENDPOINTS[view], { signal: controller.signal }),
+    );
+    if (
+      runtime.domainRequests.get(view) !== controller
+      || runtime.domainGenerations.get(view) !== generation
+    ) return null;
     runtime.domainSnapshots.set(view, snapshot);
     runtime.domainSelections[view] = domainSelectionFromRoute(view, snapshot);
-    runtime.domainStatus = { loading: false, error: null };
+    runtime.domainStatuses.set(view, {
+      ...domainStatusFor(view),
+      generation,
+      loading: false,
+      stale: false,
+      snapshot,
+      availability: snapshot.availability,
+      error: null,
+      requestID: null,
+      lastSuccessfulAt: Date.now(),
+    });
     if (state.webView === view) {
       renderDomainView();
       if (!quiet) announce(`${WEB_VIEW_META[view].label} refreshed.`);
@@ -4654,13 +6347,32 @@ async function loadDomainSnapshot(view = state.webView, { quiet = false } = {}) 
     return snapshot;
   } catch (error) {
     if (error?.name === "AbortError") return null;
-    if (runtime.domainRequest === controller) {
-      runtime.domainStatus = { loading: false, error: error?.message || "This local view is temporarily unavailable." };
+    if (
+      !error?.code
+      && typeof error?.message === "string"
+      && error.message.startsWith("mikrokhoros Web returned")
+    ) {
+      error = contractMismatchError(error.requestID);
+    }
+    if (
+      runtime.domainRequests.get(view) === controller
+      && runtime.domainGenerations.get(view) === generation
+    ) {
+      runtime.domainStatuses.set(view, {
+        ...domainStatusFor(view),
+        generation,
+        loading: false,
+        stale: Boolean(runtime.domainSnapshots.get(view)),
+        snapshot: runtime.domainSnapshots.get(view) || null,
+        availability: runtime.domainSnapshots.get(view)?.availability || domainStatusFor(view).availability,
+        error,
+        requestID: error?.requestID || null,
+      });
       if (state.webView === view) renderDomainView();
     }
     return null;
   } finally {
-    if (runtime.domainRequest === controller) runtime.domainRequest = null;
+    if (runtime.domainRequests.get(view) === controller) runtime.domainRequests.delete(view);
   }
 }
 
@@ -4686,6 +6398,7 @@ function compactDate(value) {
 function domainButton(label, iconName, onClick, { selected = false, muted = false, title = "" } = {}) {
   const button = node("button", "domain-entity-row");
   button.type = "button";
+  markWebAction(button);
   button.classList.toggle("is-selected", selected);
   if (selected) button.setAttribute("aria-current", "page");
   button.classList.toggle("is-muted", muted);
@@ -4769,6 +6482,7 @@ function sourceWorldActionPrefill(source) {
 function nativeActionButton(label, iconName, candidates, prefill = {}, { primary = false, worldLock = null } = {}) {
   const button = node("button", primary ? "native-button native-button-primary glass-control" : "native-button");
   button.type = "button";
+  markWebAction(button);
   if (iconName) button.append(icon(iconName, "control-icon"));
   button.append(node("span", "", label));
   button.addEventListener("click", () => openContextAction(candidates, {
@@ -4817,6 +6531,7 @@ function compactProjectionFilterControl({ label, value, options, onChange }) {
   const anchor = node("div", "agent-filter-anchor");
   const trigger = node("button", "native-button");
   trigger.type = "button";
+  markWebAction(trigger);
   trigger.setAttribute("aria-haspopup", "menu");
   trigger.setAttribute("aria-expanded", "false");
   trigger.setAttribute("aria-label", `${label}: ${value}`);
@@ -4828,6 +6543,7 @@ function compactProjectionFilterControl({ label, value, options, onChange }) {
   for (const option of options) {
     const row = node("button", "menu-row menu-row-text-only");
     row.type = "button";
+    markWebAction(row);
     row.setAttribute("role", "menuitemradio");
     const selected = option.value === value;
     row.setAttribute("aria-checked", selected ? "true" : "false");
@@ -5082,6 +6798,104 @@ function settingsIcon(id) {
   return "gear-six";
 }
 
+function webViewErrorDescription(view, error) {
+  const label = WEB_VIEW_META[view]?.label || "This view";
+  if (error?.code === "session" || error?.code === "launch") {
+    return error.message || "This local session has ended. Restart khoros web and open its newest complete link.";
+  }
+  if (error?.code === "hostOffline") return "The local mikrokhoros host is not running.";
+  if (error?.code === "contractMismatch" || error?.publicCode === "contract_mismatch") {
+    return "The installed Web assets do not match this khoros binary. Reinstall mikrokhoros.";
+  }
+  if (error?.publicCode === "product_busy") return `${label} is temporarily busy. Try again in a moment.`;
+  if (error?.publicCode === "service_stopping") return "The local host is shutting down. Restart khoros web and open its newest complete link.";
+  if (error?.publicCode === "capability_unavailable") return `${label} is temporarily unavailable. Try again.`;
+  if (error?.publicCode === "projection_unavailable" || error?.status === 503) {
+    return `${label} could not load. Try again.`;
+  }
+  if (error?.code === "contract") return "The local Web response did not match the installed contract. Reinstall mikrokhoros.";
+  return `${label} could not load. Try again.`;
+}
+
+function webViewErrorTitle(view, error) {
+  const label = WEB_VIEW_META[view]?.label || "This view";
+  if (error?.code === "hostOffline") return "Local host unavailable";
+  if (error?.publicCode === "product_busy") return "Product is busy";
+  if (error?.code === "session" || error?.code === "launch") return "Session ended";
+  if (error?.code === "contractMismatch" || error?.publicCode === "contract_mismatch") return "Web assets need reinstalling";
+  return `${label} could not load`;
+}
+
+function retryDomainView(view) {
+  if (!DOMAIN_ENDPOINTS[view]) return;
+  if (!guardWebAction()) return;
+  void loadDomainSnapshot(view, { quiet: true });
+}
+
+function lastSuccessfulLabel(timestamp) {
+  if (!Number.isFinite(timestamp) || timestamp <= 0) return "";
+  try {
+    return new Intl.DateTimeFormat(undefined, {
+      dateStyle: "medium",
+      timeStyle: "short",
+    }).format(new Date(timestamp));
+  } catch {
+    return new Date(timestamp).toLocaleString();
+  }
+}
+
+function domainUnavailableContent(view, status) {
+  const card = noContent(
+    webViewErrorTitle(view, status.error),
+    webViewErrorDescription(view, status.error),
+    status.error?.code === "hostOffline" ? "circle-notch" : "warning-circle",
+  );
+  const actions = node("div", "native-empty-actions");
+  if (!["session", "launch", "contractMismatch"].includes(status.error?.code)) {
+    const retry = node("button", "native-button", "Retry");
+    retry.type = "button";
+    retry.addEventListener("click", () => retryDomainView(view));
+    actions.append(retry);
+  }
+  if (status.requestID) {
+    actions.append(node("code", "native-error-reference", `Request ${status.requestID}`));
+  }
+  if (actions.childElementCount) card.append(actions);
+  return card;
+}
+
+function renderDomainStatus(view, snapshot, status) {
+  const target = elements.workspaceState;
+  target.replaceChildren();
+  target.classList.remove("is-error", "is-stale");
+  const availability = snapshot?.availability || status.availability;
+  const degraded = availability?.state === "degraded";
+  const issueCount = Array.isArray(availability?.issues) ? availability.issues.length : 0;
+  const showRefresh = Boolean(status.loading && snapshot);
+  const showError = Boolean(status.error && snapshot);
+  const showDegraded = Boolean(degraded && !status.error);
+  target.hidden = !(showRefresh || showError || showDegraded);
+  if (showError) {
+    target.classList.add("is-stale");
+    const lastSuccessful = lastSuccessfulLabel(status.lastSuccessfulAt);
+    target.append(node("span", "workspace-state-copy", `Showing the last successful ${WEB_VIEW_META[view].label} data. ${webViewErrorDescription(view, status.error)}${lastSuccessful ? ` Last successful: ${lastSuccessful}.` : ""}`));
+    const retry = node("button", "workspace-state-action", "Retry");
+    retry.type = "button";
+    retry.addEventListener("click", () => retryDomainView(view));
+    target.append(retry);
+    if (status.requestID) target.append(node("code", "workspace-state-reference", `Request ${status.requestID}`));
+    return;
+  }
+  if (showRefresh) {
+    target.append(node("span", "workspace-state-copy", `Refreshing ${WEB_VIEW_META[view].label}…`));
+    return;
+  }
+  if (showDegraded) {
+    target.classList.add("is-stale");
+    target.append(node("span", "workspace-state-copy", `${WEB_VIEW_META[view].label} is partially available${issueCount ? ` · ${issueCount} issue${issueCount === 1 ? "" : "s"}` : ""}.`));
+  }
+}
+
 function renderDomainView() {
   const view = state.webView;
   if (view === "world") return;
@@ -5090,14 +6904,12 @@ function renderDomainView() {
   }
   const scrollKey = workspaceScrollKey(view);
   const snapshot = domainSnapshotFor(view);
-  const status = nativeState().domainStatus;
+  const status = domainStatusFor(view);
   const meta = WEB_VIEW_META[view] || WEB_VIEW_META.agentManager;
   elements.workspaceEyebrow.textContent = "mikrokhoros Web";
   elements.workspaceTitle.textContent = meta.label;
   elements.workspaceDescription.textContent = meta.description;
-  elements.workspaceState.hidden = !status.loading && !status.error;
-  elements.workspaceState.classList.toggle("is-error", Boolean(status.error));
-  elements.workspaceState.textContent = status.error || (status.loading ? `Loading ${meta.label}…` : "");
+  renderDomainStatus(view, snapshot, status);
   renderDomainSidebar(view, snapshot);
   clearNode(elements.webCapabilityContextActions);
   clearNode(elements.workspaceContent);
@@ -5108,7 +6920,12 @@ function renderDomainView() {
     return;
   }
   if (status.error && !snapshot) {
-    elements.workspaceContent.append(noContent("Unavailable", status.error, "warning-circle"));
+    if (["session", "launch", "hostOffline", "contractMismatch"].includes(status.error?.code)) {
+      state.activeWorkspaceScrollKey = scrollKey;
+      restoreWorkspaceScroll(view, scrollKey);
+      return;
+    }
+    elements.workspaceContent.append(domainUnavailableContent(view, status));
     state.activeWorkspaceScrollKey = scrollKey;
     restoreWorkspaceScroll(view, scrollKey);
     return;
@@ -5246,10 +7063,13 @@ function renderAgentManager(snapshot) {
 }
 
 async function openNativeWorldEntity(worldID, objectID = null) {
+  if (!guardWebAction({ notify: false })) return;
+  const webGeneration = state.webLifecycleGeneration;
   if (!isExactID(worldID)) return;
   switchWebView("world", { historyMode: null });
   updateRoute({ world: worldID }, "push");
   const opened = await loadWorld({ route: { world: worldID }, mode: "reset-human" });
+  if (!webGenerationCurrent(webGeneration)) return;
   if (opened && isExactID(objectID)) await openObject(objectID, elements.appViewTrigger);
 }
 
@@ -5588,6 +7408,7 @@ function renderManagementFields({ scope, source, entries }) {
       } else {
         const button = node("button", "native-button native-button-quiet");
         button.type = "button";
+        markWebAction(button);
         button.append(
           icon(field.kind === "secret" ? "key" : "pencil-simple", "control-icon"),
           node("span", "", field.kind === "secret" ? "Set credential" : "Set value"),
@@ -5598,6 +7419,7 @@ function renderManagementFields({ scope, source, entries }) {
       if (field.kind === "secret" && (source.credentialFieldIDs || []).includes(field.id)) {
         const clear = node("button", "native-button native-button-quiet");
         clear.type = "button";
+        markWebAction(clear);
         clear.append(icon("x", "control-icon"), node("span", "", "Clear"));
         clear.addEventListener("click", () => openContextAction(
           NATIVE_ACTION_CANDIDATES.clearCredentialSource,
@@ -5656,6 +7478,7 @@ function renderManagementActions({ scope, source, worldID = null, entries, hostP
     } else {
       const button = node("button", "native-button");
       button.type = "button";
+      markWebAction(button);
       button.append(icon("arrow-right", "control-icon"), node("span", "", action.mutating ? "Run action" : "Open action"));
       button.addEventListener("click", () => openManagementActionForm({
         scope,
@@ -5691,6 +7514,7 @@ function renderManagementViews({ scope, source, worldID = null, entries, hostPat
     } else {
       const button = node("button", "native-button");
       button.type = "button";
+      markWebAction(button);
       button.append(icon("arrow-square-out", "control-icon"), node("span", "", "Open view"));
       button.addEventListener("click", () => openManagementView({
         scope,
@@ -5787,6 +7611,7 @@ function appendManagementFieldControl(form, field, { required = false } = {}) {
 }
 
 function openManagementDialog({ title, summary, trigger }) {
+  if (!guardWebAction()) return false;
   cancelWebActivity();
   state.actionReturnFocus = trigger || (document.activeElement instanceof HTMLElement ? document.activeElement : null);
   state.activeActionLabel = title;
@@ -5800,6 +7625,7 @@ function openManagementDialog({ title, summary, trigger }) {
   heading.append(copy);
   elements.operationDetail.append(heading);
   elements.actionDialog.focus({ preventScroll: true });
+  return true;
 }
 
 function managedCapabilityFields(descriptor, { scope, sourceID, operationID, inputs = [] }) {
@@ -5816,6 +7642,8 @@ function managedCapabilityFields(descriptor, { scope, sourceID, operationID, inp
 }
 
 async function runManagedCapability(descriptor, { fields, worldID = null, secret = null }) {
+  requireWebAction();
+  const generation = state.webLifecycleGeneration;
   const controller = new AbortController();
   state.webRequest?.abort();
   state.webRequest = controller;
@@ -5826,13 +7654,14 @@ async function runManagedCapability(descriptor, { fields, worldID = null, secret
     body = { ...body, secret: secret || "" };
   }
   try {
-    return await fetchWebCapability(path, body, controller.signal);
+    return await fetchWebCapability(path, body, controller.signal, generation);
   } finally {
-    state.webRequest = null;
+    if (state.webRequest === controller) state.webRequest = null;
   }
 }
 
 function openManagementFieldForm(source, field, trigger) {
+  if (!guardWebAction()) return;
   if (String(field.kind || "").toLocaleLowerCase() === "path") {
     showToast("Host filesystem paths are available only in the local CLI.");
     return;
@@ -5863,13 +7692,15 @@ function openManagementFieldForm(source, field, trigger) {
   const actions = node("div", "operation-actions");
   const save = node("button", "action-button", "Save");
   save.type = "submit";
+  markWebAction(save);
   actions.append(save);
   if (!field.required) {
     const unset = node("button", "secondary-button", "Unset");
     unset.type = "button";
+    markWebAction(unset);
     unset.addEventListener("click", async () => {
-      unset.disabled = true;
-      save.disabled = true;
+      setWebActionBusy(unset, true);
+      setWebActionBusy(save, true);
       status.textContent = "Removing value…";
       try {
         const result = await runManagedCapability(descriptor, {
@@ -5882,8 +7713,8 @@ function openManagementFieldForm(source, field, trigger) {
         status.textContent = error?.message || webErrorMessage(0);
         status.classList.add("is-error");
       } finally {
-        unset.disabled = false;
-        save.disabled = false;
+        setWebActionBusy(unset, false);
+        setWebActionBusy(save, false);
       }
     });
     actions.append(unset);
@@ -5896,7 +7727,7 @@ function openManagementFieldForm(source, field, trigger) {
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     if (!form.reportValidity()) return;
-    save.disabled = true;
+    setWebActionBusy(save, true);
     status.classList.remove("is-error");
     status.textContent = "Saving value…";
     const value = control.type === "checkbox" ? String(control.checked) : String(control.value);
@@ -5911,7 +7742,7 @@ function openManagementFieldForm(source, field, trigger) {
       status.textContent = error?.message || webErrorMessage(0);
       status.classList.add("is-error");
     } finally {
-      save.disabled = false;
+      setWebActionBusy(save, false);
     }
   });
   elements.operationDetail.append(form);
@@ -5926,6 +7757,7 @@ function openManagementActionForm({
   hostPathRestricted = false,
   trigger,
 }) {
+  if (!guardWebAction()) return;
   const inputTypes = managementValue(action, "inputTypes", "input_types") || {};
   if (
     hostPathRestricted
@@ -5970,6 +7802,7 @@ function openManagementActionForm({
   const actions = node("div", "operation-actions");
   const run = node("button", "action-button", action.mutating ? "Run action" : "Open action");
   run.type = "submit";
+  markWebAction(run);
   const cancel = node("button", "secondary-button", "Cancel");
   cancel.type = "button";
   cancel.addEventListener("click", () => closeActionSheet());
@@ -5980,7 +7813,7 @@ function openManagementActionForm({
     if (!form.reportValidity()) return;
     status.classList.remove("is-error");
     status.textContent = action.mutating ? "Running action…" : "Opening action…";
-    run.disabled = true;
+    setWebActionBusy(run, true);
     const inputs = [];
     for (const parameter of action.parameters || []) {
       const control = controls.get(parameter);
@@ -6002,7 +7835,7 @@ function openManagementActionForm({
       status.textContent = error?.message || webErrorMessage(0);
       status.classList.add("is-error");
     } finally {
-      run.disabled = false;
+      setWebActionBusy(run, false);
     }
   });
   elements.operationDetail.append(form);
@@ -6017,6 +7850,7 @@ async function openManagementView({
   hostPathRestricted = false,
   trigger,
 }) {
+  if (!guardWebAction()) return;
   if (managementViewIsCLIOnly(view, hostPathRestricted)) {
     showToast("Configuration and host-path views are available only in the local CLI.");
     return;
@@ -6305,11 +8139,16 @@ function renderSettings(snapshot) {
     const adapters = node("div", "native-adapter-list");
     for (const adapter of snapshot.adapters || []) {
       const row = node("div", "native-adapter-row");
-      row.append(node("span", "", adapter.label));
+      const details = [adapter.executable, adapter.version]
+        .filter((value) => typeof value === "string" && value.length)
+        .join(" · ");
+      const identity = node("span", "", adapter.label);
+      if (details) identity.title = details;
+      row.append(identity);
       row.append(node(
         "span",
         adapter.detected ? "native-status is-ready" : "native-status",
-        adapter.detected ? "Available" : adapter.declared ? "Not detected" : "Not configured",
+        adapter.status || (adapter.detected ? "Available" : adapter.declared ? "Not detected" : "Not configured"),
       ));
       adapters.append(row);
     }
@@ -6348,6 +8187,7 @@ function renderSettingsValues(settings) {
 }
 
 function selectDomainEntity(view, selection) {
+  if (!guardWebAction({ notify: false })) return;
   if (state.webView === view && state.activeWorkspaceScrollKey) {
     rememberWorkspaceScroll(view, state.activeWorkspaceScrollKey);
   }
@@ -6404,6 +8244,7 @@ function prefillActionFields(form, values) {
 }
 
 function openContextAction(candidates, { label = "", prefill = {}, trigger = null, worldLock = null } = {}) {
+  if (!guardWebAction()) return;
   if (Array.isArray(candidates) && candidates.includes("__object_interface__")) {
     const section = elements.workspaceContent.querySelector(".native-object-interface");
     section?.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -6469,6 +8310,7 @@ function renderOperation(descriptor) {
   const actions = node("div", "operation-actions");
   const primary = node("button", "action-button", descriptor.mode === "confirmation" ? "Review" : "Continue");
   primary.type = "submit";
+  markWebAction(primary);
   actions.append(primary);
   const cancel = node("button", "secondary-button", "Cancel");
   cancel.type = "button";
@@ -6488,30 +8330,42 @@ function renderPreparedConfirmation(form, descriptor, plan, status) {
   const actions = node("div", "operation-actions");
   const confirm = node("button", "action-button", "Confirm");
   confirm.type = "button";
+  markWebAction(confirm);
   const cancel = node("button", "secondary-button", "Cancel");
   cancel.type = "button";
   cancel.addEventListener("click", () => { panel.remove(); status.textContent = "Review cancelled."; });
   confirm.addEventListener("click", async () => {
-    confirm.disabled = true;
+    if (!guardWebAction()) return;
+    const generation = state.webLifecycleGeneration;
+    setWebActionBusy(confirm, true);
     cancel.disabled = true;
     status.textContent = "Applying…";
+    const controller = new AbortController();
     try {
-      const controller = new AbortController();
       state.webRequest = controller;
-      const result = await fetchWebCapability("/api/v1/web/commit", { planID: plan.planID, confirmed: true }, controller.signal);
-      state.webRequest = null;
+      const result = await fetchWebCapability(
+        "/api/v1/web/commit",
+        { planID: plan.planID, confirmed: true },
+        controller.signal,
+        generation,
+      );
+      requireWebGeneration(generation);
+      if (state.webRequest === controller) state.webRequest = null;
       panel.remove();
       if (result.download) beginDownload(result);
       else renderWebResult(descriptor, result);
-      await refreshWebTargets(descriptor, result);
+      await refreshWebTargets(descriptor, result, { generation });
+      requireWebGeneration(generation);
       status.textContent = "Changes applied.";
     } catch (error) {
       if (error?.name !== "AbortError") {
         status.textContent = error?.message || webErrorMessage(0);
         status.classList.add("is-error");
       }
-      confirm.disabled = false;
+      setWebActionBusy(confirm, false);
       cancel.disabled = false;
+    } finally {
+      if (state.webRequest === controller) state.webRequest = null;
     }
   });
   actions.append(confirm, cancel);
@@ -6550,34 +8404,62 @@ async function refreshWebTargets(descriptor, result) {
 }
 
 async function loadCapabilities({ preserveSelection = true } = {}) {
+  state.capabilitiesRequest?.abort?.();
+  const controller = new AbortController();
+  const lifecycleGeneration = state.webLifecycleGeneration;
+  const generation = state.capabilitiesGeneration + 1;
+  state.capabilitiesGeneration = generation;
+  state.capabilitiesRequest = controller;
   state.capabilitiesError = null;
+  state.capabilitiesErrorCode = null;
+  state.capabilitiesErrorRequestID = null;
   try {
-    const response = await window.fetch("/api/v1/web/capabilities", { method: "GET", credentials: "same-origin", headers: { Accept: "application/json" } });
-    if (response.status === 401 || response.status === 403) {
-      const error = new Error("session");
-      error.code = "session";
-      throw error;
-    }
-    if (!response.ok) throw new Error("request");
-    const payload = await response.json();
-    if (!payload || !Array.isArray(payload.capabilities)) throw new Error("contract");
+    const payload = await requestJSON("/api/v1/web/capabilities", {
+      signal: controller.signal,
+      generation: lifecycleGeneration,
+    });
+    requireWebGeneration(lifecycleGeneration);
+    if (
+      !strictWebObject(payload)
+      || Object.keys(payload).sort().join(",") !== "capabilities"
+      || !Array.isArray(payload.capabilities)
+      || payload.capabilities.length > 512
+    ) throw contractMismatchError();
     const unique = new Map();
     for (const raw of payload.capabilities) {
       const capability = normalizedCapability(raw);
-      if (capability && !unique.has(capability.id)) unique.set(capability.id, capability);
+      if (!capability) throw contractMismatchError();
+      if (unique.has(capability.id)) throw contractMismatchError();
+      unique.set(capability.id, capability);
     }
+    if (state.capabilitiesGeneration !== generation || state.capabilitiesRequest !== controller) return;
     state.capabilities = Array.from(unique.values());
     state.capabilitiesLoaded = true;
     if (!preserveSelection && state.webView === "world") state.selectedOperationID = null;
   } catch (error) {
+    if (error?.name === "AbortError" || error?.code === "stale") return;
+    if (!webGenerationCurrent(lifecycleGeneration) || state.capabilitiesGeneration !== generation || state.capabilitiesRequest !== controller) return;
     state.capabilitiesLoaded = true;
-    state.capabilitiesError = error?.code === "session" ? "session" : "unavailable";
+    state.capabilitiesError = error?.code === "session"
+      ? "session"
+      : error?.code === "hostOffline"
+        ? "hostOffline"
+        : error?.code === "contractMismatch"
+          ? "contractMismatch"
+          : "unavailable";
+    state.capabilitiesErrorCode = publicWebErrorCode(error?.publicCode)
+      || publicWebErrorCode(error?.code)
+      || (state.capabilitiesError === "unavailable" ? "projection_unavailable" : state.capabilitiesError);
+    state.capabilitiesErrorRequestID = boundedRequestID(error?.requestID);
     state.capabilities = [];
+  } finally {
+    if (state.capabilitiesRequest === controller) state.capabilitiesRequest = null;
   }
-  renderHelpResults();
+  if (webGenerationCurrent(lifecycleGeneration) && state.capabilitiesGeneration === generation) renderHelpResults();
 }
 
 function switchWebView(view, { historyMode = "push", focusMain = false } = {}) {
+  if (!guardWebAction({ notify: false })) return;
   if (!ROUTABLE_WEB_VIEWS.includes(view)) view = "world";
   nativeState();
   const previousView = state.webView;
@@ -6637,6 +8519,7 @@ function switchWebView(view, { historyMode = "push", focusMain = false } = {}) {
 }
 
 function openWorldActions(operationID = null) {
+  if (!guardWebAction()) return;
   const descriptor = operationID ? capabilityFor([operationID]) : null;
   if (descriptor) {
     openContextAction([descriptor.id], { label: NATIVE_ACTION_LABELS[descriptor.id] || "Continue" });
@@ -6663,6 +8546,7 @@ function openWorldActions(operationID = null) {
   for (const [label, iconName, capabilityID] of actions) {
     const button = node("button", "management-contract-card world-detail-action");
     button.type = "button";
+    markWebAction(button);
     button.append(icon(iconName, "control-icon"), node("span", "", label));
     button.addEventListener("click", () => openContextAction(
       [capabilityID],
@@ -6673,13 +8557,26 @@ function openWorldActions(operationID = null) {
   elements.operationDetail.append(list);
 }
 
+function capabilitiesUnavailableTopic() {
+  if (state.capabilitiesError !== "unavailable") return null;
+  return {
+    title: "Actions unavailable",
+    summary: "The local action catalog could not load. Retry to try again.",
+    capabilityError: true,
+    publicCode: publicWebErrorCode(state.capabilitiesErrorCode) || "projection_unavailable",
+    requestID: boundedRequestID(state.capabilitiesErrorRequestID),
+  };
+}
+
 function renderHelpResults() {
   if (!elements.helpResults) return;
   const query = elements.helpSearch.value.trim().toLocaleLowerCase();
+  const capabilityFailure = capabilitiesUnavailableTopic();
   const topics = [
     { title: "Open help", summary: "Open this searchable reference from anywhere outside an editing field.", command: "/" },
     { title: "Close an overlay", summary: "Close Help, menus, dialogs, inspectors, and contextual actions.", command: "Escape" },
     { title: "World view", summary: "Pan with drag or arrow keys; zoom with + and −; press 0 to recenter.", command: "Arrow keys · + · − · 0" },
+    ...(capabilityFailure ? [capabilityFailure] : []),
     ...state.capabilities.map((descriptor) => ({
       title: NATIVE_ACTION_LABELS[descriptor.id] || descriptor.command || formatKey(descriptor.id),
       summary: descriptor.summary || descriptor.fields.map((field) => field.help).filter(Boolean).join(" "),
@@ -6694,8 +8591,10 @@ function renderHelpResults() {
   for (const topic of topics) {
     const actionable = Boolean(topic.descriptor?.enabled);
     const item = node(actionable ? "button" : "article", "help-topic");
+    if (topic.capabilityError) item.classList.add("help-topic-status");
     if (actionable) {
       item.type = "button";
+      markWebAction(item);
       item.addEventListener("click", () => {
         closeHelp({ restoreFocus: false });
         if (topic.descriptor.view !== "world" && topic.descriptor.view !== "help") switchWebView(topic.descriptor.view);
@@ -6704,6 +8603,25 @@ function renderHelpResults() {
     }
     item.append(node("h2", "", topic.title));
     if (topic.summary) item.append(node("p", "", topic.summary));
+    if (topic.capabilityError) {
+      const actions = node("div", "help-topic-actions");
+      const retry = node("button", "native-button", "Retry");
+      retry.type = "button";
+      markWebAction(retry);
+      retry.addEventListener("click", async (event) => {
+        event.stopPropagation();
+        retry.disabled = true;
+        try {
+          await loadCapabilities();
+        } finally {
+          if (retry.isConnected) retry.disabled = false;
+        }
+      });
+      actions.append(retry);
+      if (topic.publicCode) actions.append(node("span", "help-topic-code", topic.publicCode));
+      if (topic.requestID) actions.append(node("code", "help-topic-reference", `Request ${topic.requestID}`));
+      item.append(actions);
+    }
     if (topic.descriptor && !topic.descriptor.enabled) {
       item.append(node("span", "native-chip", "CLI only"));
     }
@@ -6715,16 +8633,30 @@ function renderHelpResults() {
 
 function setupInteractions() {
   setupBaseInteractions();
+  for (const control of [
+    elements.addAgentButton,
+    elements.worldCreateSubmit,
+    elements.agentChoiceTrigger,
+    elements.agentAutoAdapt,
+    elements.agentAddSubmit,
+    elements.workspaceRefresh,
+  ]) markWebAction(control);
   elements.domainSearch.addEventListener("input", renderDomainView);
   elements.actionDialogClose.addEventListener("click", () => closeActionSheet());
   elements.actionBackdrop.addEventListener("pointerdown", (event) => {
     if (event.target === elements.actionBackdrop) closeActionSheet();
   });
   elements.workspaceRefresh.addEventListener("click", async () => {
+    if (!guardWebAction()) return;
     if (!DOMAIN_ENDPOINTS[state.webView]) return;
+    const generation = state.webLifecycleGeneration;
     elements.workspaceRefresh.disabled = true;
-    await Promise.all([loadCapabilities(), loadDomainSnapshot(state.webView)]);
-    elements.workspaceRefresh.disabled = false;
+    try {
+      await Promise.all([loadCapabilities(), loadDomainSnapshot(state.webView)]);
+      if (!webGenerationCurrent(generation)) return;
+    } finally {
+      if (webGenerationCurrent(generation)) elements.workspaceRefresh.disabled = false;
+    }
   });
   document.addEventListener("keydown", (event) => {
     if (elements.actionBackdrop.hidden) return;

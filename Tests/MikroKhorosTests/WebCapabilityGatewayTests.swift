@@ -257,6 +257,60 @@ final class WebCapabilityGatewayTests: XCTestCase {
     XCTAssertTrue(files.isEmpty)
   }
 
+  func testCompletionsMapAContendedProductToProductBusyWithoutTheCommandWait() async throws {
+    let root = temporaryRoot("completion-lock-deadline")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let layout = ProductLayout(canonicalRoot: root)
+    _ = try WorldCreationService(layout: layout).createBareWorld(name: "Locked World")
+    let retainedLock = try ProductStateLock(root: root)
+    _ = retainedLock
+    let gateway = CLIWebCapabilityGateway(readLockTimeout: 0.05)
+    let context = capabilityContext(root: root, session: String(repeating: "1", count: 64))
+    let startedAt = ProcessInfo.processInfo.systemUptime
+
+    await assertThrowsErrorAsync(
+      try await gateway.completions(
+        for: WebCapabilityCompletionRequest(
+          capabilityID: CommandKind.worldDelete.rawValue,
+          fieldID: "world"
+        ),
+        in: context
+      )
+    ) { error in
+      XCTAssertEqual(error as? WebCapabilityError, .productBusy)
+    }
+
+    XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - startedAt, 0.5)
+  }
+
+  func testPreparedReadUsesTheBoundedProductLockDeadline() async throws {
+    let root = temporaryRoot("prepare-lock-deadline")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let layout = ProductLayout(canonicalRoot: root)
+    let world = try WorldCreationService(layout: layout).createBareWorld(name: "Locked World")
+    let retainedLock = try ProductStateLock(root: root)
+    _ = retainedLock
+    let gateway = CLIWebCapabilityGateway(readLockTimeout: 0.05)
+    let context = capabilityContext(root: root, session: String(repeating: "2", count: 64))
+    let startedAt = ProcessInfo.processInfo.systemUptime
+
+    await assertThrowsErrorAsync(
+      try await gateway.prepare(
+        WebCapabilityRequest(
+          capabilityID: CommandKind.worldDelete.rawValue,
+          fields: ["world": [world.id]],
+          sessionID: context.sessionID,
+          interaction: .confirmation
+        ),
+        in: context
+      )
+    ) { error in
+      XCTAssertEqual(error as? WebCapabilityError, .productBusy)
+    }
+
+    XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - startedAt, 0.5)
+  }
+
   func testPreparedMutationIsSessionBoundSingleUseAndActuallyCommits() async throws {
     let root = temporaryRoot("confirmation")
     let layout = ProductLayout(canonicalRoot: root)

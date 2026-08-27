@@ -2553,14 +2553,56 @@ public enum InventoryIdentity {
   }
 }
 
+/// A bounded failure to acquire the product-wide persistence lock.
+///
+/// Most human commands continue to surface the historical persistence error.
+/// Latency-sensitive callers, such as the local Web projections, can use the
+/// deadline-aware initializer and distinguish a busy product from corrupt
+/// persistent state without inspecting error text.
+public enum ProductStateLockError: Error, Equatable, Sendable {
+  /// Another live process retained the lock through the requested deadline.
+  case timedOut
+}
+
 public final class ProductStateLock {
   private let url: URL
   private var acquired = false
 
-  public init(root: URL = MikroKhorosPaths.root) throws {
+  public convenience init(root: URL = MikroKhorosPaths.root) throws {
+    do {
+      try self.init(root: root, acquisitionTimeout: 30, retryInterval: 0.05)
+    } catch ProductStateLockError.timedOut {
+      throw MikroKhorosError.persistence(
+        "another khoros process is still using persistent product state"
+      )
+    }
+  }
+
+  /// Acquires the product lock within a caller-selected monotonic deadline.
+  ///
+  /// This initializer never waits longer than 30 seconds and rejects invalid
+  /// timing values by clamping them to conservative bounds. It throws
+  /// ``ProductStateLockError/timedOut`` when another live process retains the
+  /// lock for the full deadline.
+  public init(
+    root: URL,
+    acquisitionTimeout: TimeInterval,
+    retryInterval: TimeInterval = 0.05
+  ) throws {
     url = root.appendingPathComponent("command.lock", isDirectory: true)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-    for _ in 0..<600 {
+
+    let boundedTimeout =
+      acquisitionTimeout.isFinite
+      ? min(max(acquisitionTimeout, 0), 30)
+      : 30
+    let boundedRetry =
+      retryInterval.isFinite
+      ? min(max(retryInterval, 0.005), 0.25)
+      : 0.05
+    let deadline = ProcessInfo.processInfo.systemUptime + boundedTimeout
+
+    while true {
       do {
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
         try Data(String(ProcessInfo.processInfo.processIdentifier).utf8).write(
@@ -2571,12 +2613,11 @@ public final class ProductStateLock {
         return
       } catch {
         if Self.removeAbandonedLock(at: url) { continue }
-        Thread.sleep(forTimeInterval: 0.05)
+        let remaining = deadline - ProcessInfo.processInfo.systemUptime
+        guard remaining > 0 else { throw ProductStateLockError.timedOut }
+        Thread.sleep(forTimeInterval: min(boundedRetry, remaining))
       }
     }
-    throw MikroKhorosError.persistence(
-      "another khoros process is still using persistent product state"
-    )
   }
 
   deinit {

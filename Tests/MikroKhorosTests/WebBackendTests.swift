@@ -290,6 +290,191 @@ final class WebBackendTests: XCTestCase {
       )
     )
     XCTAssertEqual(wrongOrigin.statusCode, 400)
+    XCTAssertEqual(wrongOrigin.body, Data(#"{"error":"request_rejected"}"#.utf8))
+
+    let wrongHost = router.route(
+      KhorosWebRequest(
+        method: "GET",
+        uri: "/api/v1/world",
+        headers: [
+          "host": ["localhost:43127"],
+          "origin": ["http://127.0.0.1:43127"],
+          "cookie": [sessionCookieHeader(port: 43127, value: String(cookieValue))],
+        ]
+      )
+    )
+    XCTAssertEqual(wrongHost.statusCode, 400)
+    XCTAssertEqual(wrongHost.body, Data(#"{"error":"request_rejected"}"#.utf8))
+  }
+
+  func testSessionReplayWithAnExistingPortBoundCookieIsIdempotent() throws {
+    let root = temporaryProductRoot("session-replay")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let port = 43_129
+    let fixture = try authenticatedFixture(root: root, port: port)
+    let token = fixture.router.installBootstrapToken()
+    let request = KhorosWebRequest(
+      method: "POST",
+      uri: "/api/v1/session",
+      headers: [
+        "host": ["127.0.0.1:\(port)"],
+        "origin": ["http://127.0.0.1:\(port)"],
+        "cookie": [sessionCookieHeader(port: port, value: fixture.cookie)],
+        "content-type": ["application/json"],
+      ],
+      body: Data(#"{"token":"\#(token)"}"#.utf8)
+    )
+
+    let replay = fixture.router.route(request)
+    XCTAssertEqual(replay.statusCode, 200)
+    XCTAssertEqual(replay.body, Data(#"{"ok":true}"#.utf8))
+    XCTAssertTrue(
+      replay.headers["set-cookie"]?.hasPrefix("khoros_session_\(port)=\(fixture.cookie);") == true
+    )
+
+    // The token remains available to an unauthenticated browser because the
+    // idempotent path above acknowledged the already-valid session without
+    // consuming the new bootstrap token.
+    let freshExchange = fixture.router.route(
+      KhorosWebRequest(
+        method: "POST",
+        uri: "/api/v1/session",
+        headers: [
+          "host": ["127.0.0.1:\(port)"],
+          "origin": ["http://127.0.0.1:\(port)"],
+          "content-type": ["application/json"],
+        ],
+        body: Data(#"{"token":"\#(token)"}"#.utf8)
+      )
+    )
+    XCTAssertEqual(freshExchange.statusCode, 200)
+  }
+
+  func testSessionStoreEnforcesBootstrapAndSessionExpiryBoundaries() throws {
+    let reference = Date(timeIntervalSince1970: 1_800_000_000)
+
+    let expiredBootstrapStore = WebSessionStore()
+    let expiredBootstrap = expiredBootstrapStore.installBootstrapToken(now: reference)
+    XCTAssertNotNil(
+      expiredBootstrapStore.consumeBootstrapToken(
+        expiredBootstrap,
+        now: reference.addingTimeInterval(90 - 0.001)
+      )
+    )
+
+    let boundaryBootstrapStore = WebSessionStore()
+    let boundaryBootstrap = boundaryBootstrapStore.installBootstrapToken(now: reference)
+    XCTAssertNil(
+      boundaryBootstrapStore.consumeBootstrapToken(
+        boundaryBootstrap,
+        now: reference.addingTimeInterval(90)
+      )
+    )
+
+    let sessionStore = WebSessionStore()
+    let bootstrap = sessionStore.installBootstrapToken(now: reference)
+    let session = try XCTUnwrap(sessionStore.consumeBootstrapToken(bootstrap, now: reference))
+    XCTAssertTrue(
+      sessionStore.contains(
+        session,
+        now: reference.addingTimeInterval((8 * 60 * 60) - 0.001)
+      )
+    )
+    XCTAssertFalse(
+      sessionStore.contains(
+        session,
+        now: reference.addingTimeInterval(8 * 60 * 60)
+      )
+    )
+    XCTAssertNil(
+      sessionStore.expiration(
+        for: session,
+        now: reference.addingTimeInterval(8 * 60 * 60)
+      )
+    )
+  }
+
+  func testAuthenticatedOperationalFailureHasStableRequestEnvelope() throws {
+    let root = temporaryProductRoot("request-error")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let port = 43_130
+    let fixture = try authenticatedFixture(root: root, port: port)
+    let response = fixture.router.route(
+      KhorosWebRequest(
+        method: "GET",
+        uri: "/api/v1/web/capabilities",
+        headers: [
+          "host": ["127.0.0.1:\(port)"],
+          "cookie": [sessionCookieHeader(port: port, value: fixture.cookie)],
+        ]
+      )
+    )
+
+    XCTAssertEqual(response.statusCode, 503)
+    let requestID = try XCTUnwrap(response.headers["x-mikrokhoros-request-id"])
+    XCTAssertEqual(requestID.count, 24)
+    XCTAssertTrue(requestID.allSatisfy(\.isHexDigit))
+    let json = try XCTUnwrap(
+      JSONSerialization.jsonObject(with: response.body) as? [String: String]
+    )
+    XCTAssertEqual(json["error"], "capability_unavailable")
+    XCTAssertEqual(json["request_id"], requestID)
+  }
+
+  func testAuthenticatedProjectionLockTimeoutUsesProductBusyEnvelope() throws {
+    let root = temporaryProductRoot("request-busy")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let port = 43_131
+    let fixture = try authenticatedFixture(root: root, port: port)
+    let retainedLock = try ProductStateLock(root: root)
+    defer { withExtendedLifetime(retainedLock) {} }
+
+    let response = fixture.router.route(
+      KhorosWebRequest(
+        method: "GET",
+        uri: "/api/v1/agents",
+        headers: [
+          "host": ["127.0.0.1:\(port)"],
+          "cookie": [sessionCookieHeader(port: port, value: fixture.cookie)],
+        ]
+      )
+    )
+
+    XCTAssertEqual(response.statusCode, 503)
+    let requestID = try XCTUnwrap(response.headers["x-mikrokhoros-request-id"])
+    let json = try XCTUnwrap(
+      JSONSerialization.jsonObject(with: response.body) as? [String: String]
+    )
+    XCTAssertEqual(json["error"], "product_busy")
+    XCTAssertEqual(json["request_id"], requestID)
+  }
+
+  func testAuthenticatedSettingsLockTimeoutUsesProductBusyEnvelope() throws {
+    let root = temporaryProductRoot("settings-request-busy")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let port = 43_132
+    let fixture = try authenticatedFixture(root: root, port: port)
+    let retainedLock = try ProductStateLock(root: root)
+    defer { withExtendedLifetime(retainedLock) {} }
+
+    let response = fixture.router.route(
+      KhorosWebRequest(
+        method: "GET",
+        uri: "/api/v1/settings",
+        headers: [
+          "host": ["127.0.0.1:\(port)"],
+          "cookie": [sessionCookieHeader(port: port, value: fixture.cookie)],
+        ]
+      )
+    )
+
+    XCTAssertEqual(response.statusCode, 503)
+    let requestID = try XCTUnwrap(response.headers["x-mikrokhoros-request-id"])
+    let json = try XCTUnwrap(
+      JSONSerialization.jsonObject(with: response.body) as? [String: String]
+    )
+    XCTAssertEqual(json["error"], "product_busy")
+    XCTAssertEqual(json["request_id"], requestID)
   }
 
   func testSessionCookiesAreIsolatedAcrossConcurrentLoopbackPorts() throws {
@@ -2309,7 +2494,7 @@ final class WebBackendTests: XCTestCase {
     XCTAssertTrue(
       script.contains("const createRow = node(\"button\", \"menu-row create-world-row\")"))
     XCTAssertTrue(script.contains("createRow.addEventListener(\"click\", openWorldCreateDialog)"))
-    XCTAssertTrue(script.contains("window.fetch(\"/api/v1/worlds\""))
+    XCTAssertTrue(script.contains("fetchWebMutation(\"/api/v1/worlds\""))
     XCTAssertTrue(script.contains("if (state.worldCreateInFlight) return;"))
     XCTAssertTrue(script.contains("setWorldCreateBusy(true);"))
     XCTAssertTrue(script.contains("if (response.status !== 201)"))
@@ -2372,7 +2557,8 @@ final class WebBackendTests: XCTestCase {
     XCTAssertFalse(script.contains("World unavailable"))
     XCTAssertFalse(script.contains("khoros world create"))
     XCTAssertFalse(script.contains("khoros init"))
-    XCTAssertTrue(script.contains("enabled: raw.enabled !== false"))
+    XCTAssertTrue(script.contains("typeof raw.enabled !== \"boolean\""))
+    XCTAssertTrue(script.contains("enabled: raw.enabled"))
     XCTAssertTrue(script.contains("capability.id === id && capability.enabled"))
     XCTAssertTrue(script.contains("Host filesystem paths are available only in the local CLI."))
     XCTAssertTrue(script.contains("function managementContractUsesHostPaths"))
@@ -2903,11 +3089,414 @@ final class WebBackendTests: XCTestCase {
     try? await group.shutdownGracefully()
   }
 
-  func testUnreachableBindProbeMapsToGenericBindFailure() {
+  func testLoopbackCollisionProbeUsesHEADWithoutReadingAStaticBody() async throws {
+    let method = LockedProbeMethod()
+    let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
+    let listener = try await ServerBootstrap(group: group)
+      .serverChannelOption(.backlog, value: 8)
+      .childChannelInitializer { channel in
+        channel.pipeline.addHandler(
+          PlainHTTPPortListener { line in
+            method.record(line)
+          })
+      }
+      .bind(host: "127.0.0.1", port: 0)
+      .get()
+    let port = try XCTUnwrap(listener.localAddress?.port)
+    defer {
+      Task {
+        try? await listener.close()
+        try? await group.shutdownGracefully()
+      }
+    }
+
+    let result = await WebListenerProbe.classify(port: port, group: group)
+    XCTAssertEqual(result, .other)
+    XCTAssertEqual(method.value, "HEAD")
+  }
+
+  func testUnreachableBindProbeMapsToPortReleasing() {
     XCTAssertEqual(
       WebListenerProbe.servingError(for: 47_568, result: .unreachable),
-      .bindFailed
+      .portReleasing(port: 47_568)
     )
+  }
+
+  func testBindDiagnosticRetainsOnlyItsStageAndTypedOSCode() {
+    let initial = WebBindDiagnostic(stage: .initialBind, osCode: 48)
+    XCTAssertEqual(initial.stage, .initialBind)
+    XCTAssertEqual(initial.osCode, 48)
+    let line = WebBindDiagnostics.redactedLine(initial)
+    XCTAssertEqual(line, "web bind failed stage=initial-bind os_code=48\n")
+    XCTAssertFalse(line.contains("127.0.0.1"))
+    XCTAssertFalse(line.contains("47567"))
+    XCTAssertFalse(line.contains("/"))
+
+    let retry = WebBindDiagnostic(stage: .retryBind, osCode: nil)
+    XCTAssertEqual(
+      WebBindDiagnostics.redactedLine(retry),
+      "web bind failed stage=retry-bind os_code=unknown\n"
+    )
+  }
+
+  func testRealSocketRejectsPipeliningWithA400AndRequestID() async throws {
+    try await withRunningWebServer { _, port in
+      let request = Data(
+        ("GET / HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nConnection: keep-alive\r\n\r\n"
+          + "GET / HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nConnection: close\r\n\r\n").utf8
+      )
+      let response = try await rawHTTPExchange(port: port, request: request)
+      let text = String(decoding: response, as: UTF8.self).lowercased()
+      XCTAssertTrue(text.contains("http/1.1 400 bad request"))
+      XCTAssertTrue(text.contains("x-mikrokhoros-request-id:"))
+      XCTAssertTrue(text.contains("connection: close"))
+      XCTAssertTrue(text.contains("{\"error\":\"request_rejected\"}"))
+    }
+  }
+
+  func testRealSocketReturns413ForADeclaredOversizedBody() async throws {
+    try await withRunningWebServer { _, port in
+      let request = Data(
+        ("POST /api/v1/worlds HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n"
+          + "Content-Type: application/json\r\nContent-Length: 65537\r\n"
+          + "Connection: close\r\n\r\n").utf8
+      )
+      let response = try await rawHTTPExchange(port: port, request: request)
+      let text = String(decoding: response, as: UTF8.self).lowercased()
+      XCTAssertTrue(text.contains("http/1.1 413"))
+      XCTAssertTrue(text.contains("x-mikrokhoros-request-id:"))
+      XCTAssertTrue(text.contains("content-type: application/json"))
+      XCTAssertTrue(text.contains("{\"error\":\"request_rejected\"}"))
+    }
+  }
+
+  func testRealSocketReturns431ForOversizedHeaders() async throws {
+    try await withRunningWebServer { _, port in
+      let filler = String(repeating: "a", count: 17_000)
+      let request = Data(
+        ("GET / HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nX-Filler: \(filler)\r\n"
+          + "Connection: close\r\n\r\n").utf8
+      )
+      let response = try await rawHTTPExchange(port: port, request: request)
+      let text = String(decoding: response, as: UTF8.self).lowercased()
+      XCTAssertTrue(text.contains("http/1.1 431"))
+      XCTAssertTrue(text.contains("x-mikrokhoros-request-id:"))
+      XCTAssertTrue(text.contains("{\"error\":\"request_rejected\"}"))
+    }
+  }
+
+  func testRealSocketClosesAnIncompleteRequestAfterTheAbsoluteDeadline() async throws {
+    try await withRunningWebServer { _, port in
+      let request = Data(
+        "GET / HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n".utf8
+      )
+      let response = try await rawHTTPExchange(
+        port: port,
+        request: request,
+        timeout: .seconds(7)
+      )
+      XCTAssertTrue(response.isEmpty)
+    }
+  }
+
+  func testRealSocketStartsAFreshIncompleteDeadlineForEachKeepAliveMessage() async throws {
+    try await withRunningWebServer { _, port in
+      let firstRequest = Data(
+        "GET / HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nConnection: keep-alive\r\n\r\n".utf8
+      )
+      try await withRawHTTPClient(port: port, request: firstRequest) { client, channel in
+        let receivedOK = await client.waitUntilContains("HTTP/1.1 200 OK")
+        XCTAssertTrue(receivedOK)
+
+        // The first message is complete, so an idle keep-alive connection must
+        // not consume the next message's five-second budget.  The old
+        // connection-scoped timer would close this connection at roughly five
+        // seconds after accept, only two seconds after this second message
+        // begins.
+        try await Task.sleep(for: .seconds(3))
+        let secondPrefix = Data(
+          "GET / HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n".utf8
+        )
+        try await client.send(secondPrefix, on: channel)
+        try await Task.sleep(for: .seconds(3))
+        XCTAssertFalse(client.isClosed())
+      }
+    }
+  }
+
+  func testCancellationInsensitiveStreamIsJoinedBeforeStopAndCannotWriteAfterClose()
+    async throws
+  {
+    let service = CancellationInsensitiveStreamService()
+    let root = temporaryProductRoot("cancellation-insensitive-stream")
+    let server = KhorosWebServer(webCapabilities: service)
+    let request = WebLaunchRequest(canonicalRoot: root, portSelection: .available)
+    let (launches, continuation) = AsyncStream<URL>.makeStream()
+    let serving = Task {
+      try await server.serve(request) { continuation.yield($0) }
+    }
+
+    do {
+      var iterator = launches.makeAsyncIterator()
+      let nextLaunch = await iterator.next()
+      let launch = try XCTUnwrap(nextLaunch)
+      let port = try XCTUnwrap(launch.port)
+      let token = try XCTUnwrap(launch.fragment?.split(separator: "=", maxSplits: 1).last)
+      let sessionBody = Data(#"{"token":"\#(token)"}"#.utf8)
+      let sessionRequest =
+        Data(
+          ("POST /api/v1/session HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n"
+            + "Origin: http://127.0.0.1:\(port)\r\nContent-Type: application/json\r\n"
+            + "Content-Length: \(sessionBody.count)\r\nConnection: keep-alive\r\n\r\n")
+            .utf8
+        ) + sessionBody
+
+      try await withRawHTTPClient(port: port, request: sessionRequest) { client, channel in
+        let receivedSession = await client.waitUntilContains("\"ok\":true")
+        XCTAssertTrue(receivedSession)
+        let sessionText = String(decoding: client.data(), as: UTF8.self)
+        let cookieLine = try XCTUnwrap(
+          sessionText.split(separator: "\r\n").first { line in
+            line.lowercased().hasPrefix("set-cookie:")
+          }
+        )
+        let cookie = try XCTUnwrap(
+          cookieLine.split(separator: ":", maxSplits: 1).last?
+            .trimmingCharacters(in: .whitespaces)
+            .split(separator: ";", maxSplits: 1).first
+        )
+        let streamBody = Data(#"{"operationID":"stream.fixture","fields":{}}"#.utf8)
+        let streamRequest =
+          Data(
+            ("POST /api/v1/web/report-follow HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n"
+              + "Origin: http://127.0.0.1:\(port)\r\nCookie: \(cookie)\r\n"
+              + "Content-Type: application/json\r\nContent-Length: \(streamBody.count)\r\n"
+              + "Connection: keep-alive\r\n\r\n")
+              .utf8
+          ) + streamBody
+        try await client.send(streamRequest, on: channel)
+        await service.state.waitUntilStarted()
+
+        let stopCount = LockedLaunchCounter()
+        let stopping = Task {
+          await server.stop()
+          stopCount.record()
+        }
+        // The registry gives an active request two seconds before it sends
+        // cancellation.  Keep the server waiting past that threshold so this
+        // regression proves the iterator itself remains owned and joined,
+        // rather than merely observing a producer that happened to finish
+        // during the grace window.
+        try await Task.sleep(for: .milliseconds(2_250))
+        XCTAssertEqual(stopCount.value, 0)
+
+        await service.state.releaseProducer()
+        await stopping.value
+        XCTAssertEqual(stopCount.value, 1)
+        let producerFinished = await service.state.isFinished()
+        XCTAssertTrue(producerFinished)
+        let responseText = String(decoding: client.data(), as: UTF8.self)
+        XCTAssertFalse(responseText.contains("late"))
+      }
+      try await serving.value
+    } catch {
+      await server.stop()
+      _ = try? await serving.value
+      continuation.finish()
+      throw error
+    }
+    continuation.finish()
+    try? FileManager.default.removeItem(at: root)
+  }
+
+  func testCancellationResponsiveInfiniteStreamStopsWithoutManualRelease() async throws {
+    let service = CancellationResponsiveInfiniteStreamService()
+    let root = temporaryProductRoot("cancellation-responsive-stream")
+    let server = KhorosWebServer(webCapabilities: service)
+    let request = WebLaunchRequest(canonicalRoot: root, portSelection: .available)
+    let (launches, continuation) = AsyncStream<URL>.makeStream()
+    let serving = Task {
+      try await server.serve(request) { continuation.yield($0) }
+    }
+
+    do {
+      var iterator = launches.makeAsyncIterator()
+      let nextLaunch = await iterator.next()
+      let launch = try XCTUnwrap(nextLaunch)
+      let port = try XCTUnwrap(launch.port)
+      let token = try XCTUnwrap(launch.fragment?.split(separator: "=", maxSplits: 1).last)
+      let sessionBody = Data(#"{"token":"\#(token)"}"#.utf8)
+      let sessionRequest =
+        Data(
+          ("POST /api/v1/session HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n"
+            + "Origin: http://127.0.0.1:\(port)\r\nContent-Type: application/json\r\n"
+            + "Content-Length: \(sessionBody.count)\r\nConnection: keep-alive\r\n\r\n")
+            .utf8
+        ) + sessionBody
+
+      try await withRawHTTPClient(port: port, request: sessionRequest) { client, channel in
+        let receivedSession = await client.waitUntilContains("\"ok\":true")
+        XCTAssertTrue(receivedSession)
+        let sessionText = String(decoding: client.data(), as: UTF8.self)
+        let cookieLine = try XCTUnwrap(
+          sessionText.split(separator: "\r\n").first { line in
+            line.lowercased().hasPrefix("set-cookie:")
+          }
+        )
+        let cookie = try XCTUnwrap(
+          cookieLine.split(separator: ":", maxSplits: 1).last?
+            .trimmingCharacters(in: .whitespaces)
+            .split(separator: ";", maxSplits: 1).first
+        )
+        let streamBody = Data(#"{"operationID":"stream.infinite","fields":{}}"#.utf8)
+        let streamRequest =
+          Data(
+            ("POST /api/v1/web/report-follow HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n"
+              + "Origin: http://127.0.0.1:\(port)\r\nCookie: \(cookie)\r\n"
+              + "Content-Type: application/json\r\nContent-Length: \(streamBody.count)\r\n"
+              + "Connection: keep-alive\r\n\r\n")
+              .utf8
+          ) + streamBody
+        try await client.send(streamRequest, on: channel)
+        await service.state.waitUntilStarted()
+
+        let stopStart = ContinuousClock.now
+        await server.stop()
+        let stopDuration = ContinuousClock.now - stopStart
+        XCTAssertLessThan(stopDuration, .seconds(3))
+        let producerFinished = await service.state.isFinished()
+        XCTAssertTrue(producerFinished)
+        XCTAssertTrue(client.isClosed())
+      }
+      try await serving.value
+    } catch {
+      await server.stop()
+      _ = try? await serving.value
+      continuation.finish()
+      try? FileManager.default.removeItem(at: root)
+      throw error
+    }
+    continuation.finish()
+    try? FileManager.default.removeItem(at: root)
+  }
+
+  func testIncompleteKeepAliveMessageClosesDuringAnActiveStream() async throws {
+    let service = CancellationInsensitiveStreamService()
+    let root = temporaryProductRoot("stream-incomplete-next-message")
+    let server = KhorosWebServer(webCapabilities: service)
+    let request = WebLaunchRequest(canonicalRoot: root, portSelection: .available)
+    let (launches, continuation) = AsyncStream<URL>.makeStream()
+    let serving = Task {
+      try await server.serve(request) { continuation.yield($0) }
+    }
+
+    do {
+      var iterator = launches.makeAsyncIterator()
+      let nextLaunch = await iterator.next()
+      let launch = try XCTUnwrap(nextLaunch)
+      let port = try XCTUnwrap(launch.port)
+      let token = try XCTUnwrap(launch.fragment?.split(separator: "=", maxSplits: 1).last)
+      let sessionBody = Data(#"{"token":"\#(token)"}"#.utf8)
+      let sessionRequest =
+        Data(
+          ("POST /api/v1/session HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n"
+            + "Origin: http://127.0.0.1:\(port)\r\nContent-Type: application/json\r\n"
+            + "Content-Length: \(sessionBody.count)\r\nConnection: keep-alive\r\n\r\n")
+            .utf8
+        ) + sessionBody
+
+      try await withRawHTTPClient(port: port, request: sessionRequest) { client, channel in
+        let receivedSession = await client.waitUntilContains("\"ok\":true")
+        XCTAssertTrue(receivedSession)
+        let sessionText = String(decoding: client.data(), as: UTF8.self)
+        let cookieLine = try XCTUnwrap(
+          sessionText.split(separator: "\r\n").first { line in
+            line.lowercased().hasPrefix("set-cookie:")
+          }
+        )
+        let cookie = try XCTUnwrap(
+          cookieLine.split(separator: ":", maxSplits: 1).last?
+            .trimmingCharacters(in: .whitespaces)
+            .split(separator: ";", maxSplits: 1).first
+        )
+        let streamBody = Data(#"{"operationID":"stream.fixture","fields":{}}"#.utf8)
+        let streamRequest =
+          Data(
+            ("POST /api/v1/web/report-follow HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n"
+              + "Origin: http://127.0.0.1:\(port)\r\nCookie: \(cookie)\r\n"
+              + "Content-Type: application/json\r\nContent-Length: \(streamBody.count)\r\n"
+              + "Connection: keep-alive\r\n\r\n")
+              .utf8
+          ) + streamBody
+        let partialSecondRequest = Data(
+          "GET / HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n".utf8
+        )
+        // Deliberately send the complete streaming request and the partial
+        // next request in one socket write. NIO's decoder retains the latter
+        // internally, so the raw timeout account must preserve it across the
+        // first request end event.
+        try await client.send(streamRequest + partialSecondRequest, on: channel)
+        await service.state.waitUntilStarted()
+        try await Task.sleep(for: .seconds(5.5))
+        XCTAssertTrue(client.isClosed())
+
+        await service.state.releaseProducer()
+      }
+      await server.stop()
+      try await serving.value
+    } catch {
+      await service.state.releaseProducer()
+      await server.stop()
+      _ = try? await serving.value
+      continuation.finish()
+      throw error
+    }
+    continuation.finish()
+    try? FileManager.default.removeItem(at: root)
+  }
+
+  func testKeepAliveConnectionQuiescesOnStopAndExactPortRestarts() async throws {
+    let server = KhorosWebServer()
+    let root = temporaryProductRoot("keep-alive-stop")
+    let request = WebLaunchRequest(canonicalRoot: root, portSelection: .available)
+    let (launches, continuation) = AsyncStream<URL>.makeStream()
+    let serving = Task {
+      try await server.serve(request) { continuation.yield($0) }
+    }
+    var iterator = launches.makeAsyncIterator()
+    let nextLaunch = await iterator.next()
+    let launch = try XCTUnwrap(nextLaunch)
+    let port = try XCTUnwrap(launch.port)
+
+    do {
+      try await withRawHTTPClient(
+        port: port,
+        request: Data(
+          "GET / HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nConnection: keep-alive\r\n\r\n".utf8
+        )
+      ) { client, _ in
+        let received = await client.waitUntilContains("HTTP/1.1 200 OK")
+        XCTAssertTrue(received)
+        await server.stop()
+        try await serving.value
+      }
+
+      let restart = Task {
+        try await server.serve(
+          WebLaunchRequest(canonicalRoot: root, portSelection: .explicit(port))
+        ) { _ in
+          Task { await server.stop() }
+        }
+      }
+      try await restart.value
+    } catch {
+      await server.stop()
+      _ = try? await serving.value
+      continuation.finish()
+      throw error
+    }
+    continuation.finish()
+    try? FileManager.default.removeItem(at: root)
   }
 
   func testLoopbackServerRejectsASecondStartWithoutReplacingTheActiveListener() async throws {
@@ -3108,6 +3697,164 @@ final class WebBackendTests: XCTestCase {
         ]
       )
     )
+  }
+
+  private struct RawSocketTimeout: Error {}
+
+  private final class RawHTTPClient: ChannelInboundHandler, @unchecked Sendable {
+    typealias InboundIn = ByteBuffer
+    typealias OutboundOut = ByteBuffer
+
+    private let request: Data
+    private let lock = NSLock()
+    private var received = Data()
+    private var closed = false
+    private var waiters: [(needle: String, continuation: CheckedContinuation<Bool, Never>)] = []
+
+    init(request: Data) {
+      self.request = request
+    }
+
+    func channelActive(context: ChannelHandlerContext) {
+      var buffer = context.channel.allocator.buffer(capacity: request.count)
+      buffer.writeBytes(request)
+      context.channel.writeAndFlush(buffer, promise: nil)
+    }
+
+    func send(_ request: Data, on channel: Channel) async throws {
+      var buffer = channel.allocator.buffer(capacity: request.count)
+      buffer.writeBytes(request)
+      try await channel.writeAndFlush(buffer).get()
+    }
+
+    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+      var buffer = Self.unwrapInboundIn(data)
+      let bytes = buffer.readBytes(length: buffer.readableBytes) ?? []
+      let pending = lock.withLock { () -> [CheckedContinuation<Bool, Never>] in
+        received.append(contentsOf: bytes)
+        let text = String(decoding: received, as: UTF8.self)
+        var matching: [CheckedContinuation<Bool, Never>] = []
+        waiters.removeAll { waiter in
+          guard text.contains(waiter.needle) else { return false }
+          matching.append(waiter.continuation)
+          return true
+        }
+        return matching
+      }
+      for continuation in pending { continuation.resume(returning: true) }
+    }
+
+    func channelInactive(context: ChannelHandlerContext) {
+      let pending = lock.withLock { () -> [CheckedContinuation<Bool, Never>] in
+        closed = true
+        let pending = waiters.map(\.continuation)
+        waiters.removeAll()
+        return pending
+      }
+      for continuation in pending { continuation.resume(returning: false) }
+      context.fireChannelInactive()
+    }
+
+    func waitUntilContains(_ needle: String) async -> Bool {
+      await withCheckedContinuation { continuation in
+        let result = lock.withLock { () -> Bool? in
+          let text = String(decoding: received, as: UTF8.self)
+          if text.contains(needle) { return true }
+          if closed { return false }
+          waiters.append((needle: needle, continuation: continuation))
+          return nil
+        }
+        if let result { continuation.resume(returning: result) }
+      }
+    }
+
+    func data() -> Data {
+      lock.withLock { received }
+    }
+
+    func isClosed() -> Bool {
+      lock.withLock { closed }
+    }
+  }
+
+  private func withRunningWebServer<Result>(
+    webCapabilities: (any WebCapabilityServing)? = nil,
+    operation: (KhorosWebServer, Int) async throws -> Result
+  ) async throws -> Result {
+    let root = temporaryProductRoot("real-socket")
+    let server = KhorosWebServer(webCapabilities: webCapabilities)
+    let request = WebLaunchRequest(canonicalRoot: root, portSelection: .available)
+    let (launches, continuation) = AsyncStream<URL>.makeStream()
+    let serving = Task {
+      try await server.serve(request) { continuation.yield($0) }
+    }
+    do {
+      var iterator = launches.makeAsyncIterator()
+      let nextLaunch = await iterator.next()
+      let launch = try XCTUnwrap(nextLaunch)
+      let port = try XCTUnwrap(launch.port)
+      let result = try await operation(server, port)
+      await server.stop()
+      try await serving.value
+      continuation.finish()
+      try? FileManager.default.removeItem(at: root)
+      return result
+    } catch {
+      await server.stop()
+      _ = try? await serving.value
+      continuation.finish()
+      try? FileManager.default.removeItem(at: root)
+      throw error
+    }
+  }
+
+  private func withRawHTTPClient<Result>(
+    port: Int,
+    request: Data,
+    operation: (RawHTTPClient, Channel) async throws -> Result
+  ) async throws -> Result {
+    let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
+    let client = RawHTTPClient(request: request)
+    let channel: Channel
+    do {
+      channel = try await ClientBootstrap(group: group)
+        .channelInitializer { channel in channel.pipeline.addHandler(client) }
+        .connect(host: "127.0.0.1", port: port)
+        .get()
+    } catch {
+      try? await group.shutdownGracefully()
+      throw error
+    }
+    do {
+      let result = try await operation(client, channel)
+      try? await channel.close()
+      try? await group.shutdownGracefully()
+      return result
+    } catch {
+      try? await channel.close()
+      try? await group.shutdownGracefully()
+      throw error
+    }
+  }
+
+  private func rawHTTPExchange(
+    port: Int,
+    request: Data,
+    timeout: Duration = .seconds(3)
+  ) async throws -> Data {
+    try await withRawHTTPClient(port: port, request: request) { client, channel in
+      try await withThrowingTaskGroup(of: Void.self) { group in
+        group.addTask { try await channel.closeFuture.get() }
+        group.addTask {
+          try await Task.sleep(for: timeout)
+          try? await channel.close()
+          throw RawSocketTimeout()
+        }
+        _ = try await group.next()
+        group.cancelAll()
+      }
+      return client.data()
+    }
   }
 
   private struct AuthenticatedFixture {
@@ -3590,10 +4337,35 @@ final class WebBackendTests: XCTestCase {
     typealias InboundIn = ByteBuffer
     typealias OutboundOut = ByteBuffer
 
+    private let onRequest: ((String) -> Void)?
+
+    init(_ onRequest: ((String) -> Void)? = nil) {
+      self.onRequest = onRequest
+    }
+
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+      var request = unwrapInboundIn(data)
+      if let line = request.readString(length: request.readableBytes)?
+        .split(separator: " ", maxSplits: 1).first
+      {
+        onRequest?(String(line))
+      }
       var response = context.channel.allocator.buffer(capacity: 64)
       response.writeString("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
       context.writeAndFlush(wrapOutboundOut(response), promise: nil)
+    }
+  }
+
+  private final class LockedProbeMethod: @unchecked Sendable {
+    private let lock = NSLock()
+    private var method: String?
+
+    func record(_ value: String) {
+      lock.withLock { method = value }
+    }
+
+    var value: String? {
+      lock.withLock { method }
     }
   }
 
@@ -3659,6 +4431,241 @@ final class WebBackendTests: XCTestCase {
 
     func readLine(prompt: String, hidden: Bool) throws -> String? { nil }
     func readStandardInputToEnd() throws -> Data { Data() }
+  }
+
+  private actor DelayedStreamState {
+    private var producerStarted = false
+    private var producerFinished = false
+    private var producerYielded = false
+    private var releaseRequested = false
+    private var startedWaiter: CheckedContinuation<Void, Never>?
+    private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func markStarted() {
+      producerStarted = true
+      startedWaiter?.resume()
+      startedWaiter = nil
+    }
+
+    func waitUntilStarted() async {
+      guard !producerStarted else { return }
+      await withCheckedContinuation { continuation in
+        startedWaiter = continuation
+      }
+    }
+
+    func waitForRelease() async {
+      guard !releaseRequested else { return }
+      // Deliberately ignore Task cancellation.  The web server must retain the
+      // relay and wait for this transaction boundary instead of detaching an
+      // inner producer when it cancels the request task.
+      await withCheckedContinuation { continuation in
+        releaseWaiters.append(continuation)
+      }
+    }
+
+    func releaseProducer() {
+      releaseRequested = true
+      let waiters = releaseWaiters
+      releaseWaiters.removeAll()
+      for waiter in waiters { waiter.resume() }
+    }
+
+    func markFinished() {
+      producerFinished = true
+    }
+
+    func nextOutputAfterRelease() -> String? {
+      guard !producerYielded else { return nil }
+      producerYielded = true
+      producerFinished = true
+      return "late"
+    }
+
+    func isFinished() -> Bool {
+      producerFinished
+    }
+  }
+
+  private final class CancellationInsensitiveStreamService: WebCapabilityServing,
+    @unchecked Sendable
+  {
+    let state = DelayedStreamState()
+    private let descriptor: WebCapabilityDescriptor
+
+    init() {
+      descriptor = WebCapabilityDescriptor(
+        id: "stream.fixture",
+        commandKind: "test.fixture",
+        canonicalPath: ["test", "fixture"],
+        label: "Delayed report",
+        summary: "A cancellation-insensitive stream fixture.",
+        help: "",
+        fields: [],
+        placement: .world,
+        section: "Test",
+        scope: .selectedWorld,
+        interaction: .reportStream
+      )
+    }
+
+    func descriptors(
+      in context: WebCapabilityContext
+    ) throws -> [WebCapabilityDescriptor] {
+      [descriptor]
+    }
+
+    func completions(
+      for request: WebCapabilityCompletionRequest,
+      in context: WebCapabilityContext
+    ) async throws -> [WebCapabilityCompletionValue] {
+      []
+    }
+
+    func execute(
+      _ request: WebCapabilityRequest,
+      in context: WebCapabilityContext
+    ) async throws -> WebCapabilityExecutionResult {
+      throw WebCapabilityError.unavailable
+    }
+
+    func prepare(
+      _ request: WebCapabilityRequest,
+      in context: WebCapabilityContext
+    ) async throws -> WebCapabilityPlan {
+      throw WebCapabilityError.unavailable
+    }
+
+    func commit(
+      _ request: WebCapabilityCommitRequest,
+      in context: WebCapabilityContext
+    ) async throws -> WebCapabilityExecutionResult {
+      throw WebCapabilityError.unavailable
+    }
+
+    func reportStream(
+      _ request: WebCapabilityRequest,
+      in context: WebCapabilityContext
+    ) async throws -> AsyncThrowingStream<String, Error> {
+      let state = self.state
+      // The provider's work is an async iterator operation rather than an
+      // unstructured producer.  The HTTP request task therefore owns the
+      // operation and the server can join it during graceful shutdown.
+      return AsyncThrowingStream(unfolding: {
+        await state.markStarted()
+        await state.waitForRelease()
+        return await state.nextOutputAfterRelease()
+      })
+    }
+  }
+
+  private actor InfiniteStreamState {
+    private var producerStarted = false
+    private var producerFinished = false
+    private var startedWaiter: CheckedContinuation<Void, Never>?
+
+    func nextChunk() async -> String? {
+      guard !producerStarted else { return await waitForNextChunk() }
+      producerStarted = true
+      startedWaiter?.resume()
+      startedWaiter = nil
+      return await waitForNextChunk()
+    }
+
+    func waitUntilStarted() async {
+      guard !producerStarted else { return }
+      await withCheckedContinuation { continuation in
+        startedWaiter = continuation
+      }
+    }
+
+    func isFinished() -> Bool {
+      producerFinished
+    }
+
+    private func waitForNextChunk() async -> String? {
+      do {
+        try await Task.sleep(for: .milliseconds(25))
+      } catch {
+        // The stream is intentionally cancellation-responsive.  Mark the
+        // producer before returning so the shutdown test can prove that the
+        // relay observed cancellation rather than merely closing its socket.
+        producerFinished = true
+        return nil
+      }
+      guard !Task.isCancelled else {
+        producerFinished = true
+        return nil
+      }
+      return "tick"
+    }
+  }
+
+  private final class CancellationResponsiveInfiniteStreamService: WebCapabilityServing,
+    @unchecked Sendable
+  {
+    let state = InfiniteStreamState()
+    private let descriptor: WebCapabilityDescriptor
+
+    init() {
+      descriptor = WebCapabilityDescriptor(
+        id: "stream.infinite",
+        commandKind: "test.infinite",
+        canonicalPath: ["test", "infinite"],
+        label: "Infinite report",
+        summary: "A cancellation-responsive stream fixture.",
+        help: "",
+        fields: [],
+        placement: .world,
+        section: "Test",
+        scope: .selectedWorld,
+        interaction: .reportStream
+      )
+    }
+
+    func descriptors(
+      in context: WebCapabilityContext
+    ) throws -> [WebCapabilityDescriptor] {
+      [descriptor]
+    }
+
+    func completions(
+      for request: WebCapabilityCompletionRequest,
+      in context: WebCapabilityContext
+    ) async throws -> [WebCapabilityCompletionValue] {
+      []
+    }
+
+    func execute(
+      _ request: WebCapabilityRequest,
+      in context: WebCapabilityContext
+    ) async throws -> WebCapabilityExecutionResult {
+      throw WebCapabilityError.unavailable
+    }
+
+    func prepare(
+      _ request: WebCapabilityRequest,
+      in context: WebCapabilityContext
+    ) async throws -> WebCapabilityPlan {
+      throw WebCapabilityError.unavailable
+    }
+
+    func commit(
+      _ request: WebCapabilityCommitRequest,
+      in context: WebCapabilityContext
+    ) async throws -> WebCapabilityExecutionResult {
+      throw WebCapabilityError.unavailable
+    }
+
+    func reportStream(
+      _ request: WebCapabilityRequest,
+      in context: WebCapabilityContext
+    ) async throws -> AsyncThrowingStream<String, Error> {
+      let state = self.state
+      return AsyncThrowingStream(unfolding: {
+        await state.nextChunk()
+      })
+    }
   }
 
   private final class StubWebCapabilityService: WebCapabilityServing,

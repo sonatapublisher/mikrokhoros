@@ -1252,8 +1252,13 @@ collision, a bounded loopback-only `HEAD /` probe may classify a reachable liste
 as mikrokhoros Web through `x-mikrokhoros-listener: khoros-web/1` or as another local
 service so the CLI can give useful recovery guidance. The marker is advisory only:
 it grants no authority, carries no session, and never causes the new process to
-attach to an existing listener. A bind failure without a confirmed reachable
-listener remains a generic bind failure rather than a false port-collision claim.
+attach to an existing listener. The probe has a 250 ms deadline and reads response
+headers only. When the bind error is the platform's address-in-use condition but no
+listener can be confirmed, startup retries the same exact address after 50, 100, 200,
+400, and 800 ms, with a two-second overall bound. A still-unreachable address returns
+`web.port_releasing`; permission, descriptor, invalid-address, and resource-exhaustion
+errors do not enter this retry path. A bind failure without a confirmed reachable
+listener remains bounded and does not disclose platform error details.
 
 `GET` and `HEAD` of the root document accept a bounded, non-authorizing route-hint
 query only: `view`, `world`, `container`, `focus`, `agent`, `source`, `folder`,
@@ -1317,12 +1322,70 @@ keys, bounded string arrays, and typed bodies before mutation or execution. Unkn
 fields and browser-supplied globals fail closed. The world-agent endpoint has a 1 KiB
 payload ceiling. Command bodies have an 8 KiB ceiling and source has a
 4,096-character ceiling; web capability bodies have a 64 KiB ceiling; captured web
-capability stdout and stderr share one aggregate 256 KiB cap. Malformed, expired,
-changed, busy, and transient
-requests return only bounded generic status bodies. `agent add` remains distinct from
+capability stdout and stderr share one aggregate 256 KiB cap. Malformed, expired, or
+unauthorized requests retain the bounded generic `{"error":"request_rejected"}` body.
+Authenticated operational failures return a stable public error category and opaque
+request ID; they never disclose paths, persisted values, tokens, cookies, or platform
+error details. `agent add` remains distinct from
 `agent create`: it does not create identities, alter focus/follow state, or run
 provider processing. Successful mutations refresh only the relevant authoritative
 projections.
+
+### 20.5 Installed Web assets and lifecycle diagnostics
+
+The release installer treats the executable and SwiftPM runtime resource bundles as
+one owned installation set. It stages the set on the destination filesystem, writes
+`.khoros-install-manifest` beside `khoros`, and replaces the prior executable and
+owned bundles only after every new bundle has been copied. A failed replacement rolls
+back the previous owned set. The manifest contains only the v1 header, the platform
+executable name, and validated single-component `*.bundle` names. Uninstall reads the
+manifest and removes only those entries; arbitrary files and unmanifested bundles in
+the same directory remain untouched. Product data selected by `MIKROKHOROS_HOME` is
+never part of installation ownership.
+
+A manifest-free legacy installation has no ownership evidence for adjacent
+resource bundles. If a bundle emitted by the current release already exists beside
+the legacy executable, the installer refuses to replace it and tells the operator
+to move it aside only after verifying ownership, then rerun the installer (or use a
+new installation prefix). It upgrades a manifest-free installation only when the
+current bundle destinations are absent.
+
+The manifest is UTF-8 text. Its parser accepts one optional UTF-8 BOM only at the
+start of the file, empty lines, and LF or CRLF line endings. Each non-empty record
+uses exactly one ASCII space between fields with no surrounding whitespace, and
+keywords and names are matched ordinally (case-sensitively). The POSIX and
+PowerShell installers apply this same grammar.
+
+Each owned file move is atomic and ordinary installer failures use the retained backup
+to roll the complete set back. No cross-platform filesystem primitive can atomically
+commit several adjacent files while also preserving unrelated files in that directory;
+a force-killed installer can therefore leave a mixed set. Rerunning the installer is
+the recovery action. The Web asset contract prevents such a mixed Web shell from
+reporting readiness in the meantime.
+
+The PowerShell installer on Windows uses the same manifest format and ownership
+rules as the POSIX installer. The installed executable must remain adjacent to every
+resource bundle so the executable can locate the native Web shell without invoking
+SwiftPM's fatal missing-bundle accessor.
+The installation manifest prevents executable/bundle version skew during replacement.
+The Web bundle also carries a contract manifest containing the supported API contract
+version and SHA-256 hashes of every required script, document, stylesheet, font, and
+icon in the browser shell. The native Web host validates this manifest before binding
+or reporting readiness. A missing,
+incomplete, incompatible, or modified resource set fails startup with a typed
+installation error. The Web-resources subsection of `khoros doctor` reports the same
+path-free compatibility state and contract version without exposing the bundle
+location; other established doctor sections may still report the configured product
+paths they diagnose.
+
+The foreground CLI owns process termination signals. The reusable Web server owns its
+listener, accepted channels, and request tasks, and exposes idempotent stop semantics
+without installing process-global handlers. The first Ctrl-C or graceful termination
+signal closes the listener, cancels streams, drains finite work for a bounded interval,
+then releases the thread pool and event loops before returning. A second signal is
+the explicit force-exit path. A successful graceful stop therefore makes an immediate
+same-port restart deterministic; a process killed before cleanup may still require
+the bounded `web.port_releasing` retry described above.
 
 The visual and interaction contract is [`ui-design.md`](ui-design.md),
 the complete view and command placement is [`design-v2.txt`](design-v2.txt), and the

@@ -122,6 +122,13 @@ jobs:
           xcrun --sdk macosx --show-sdk-version
       - name: Show toolchain
         run: swift --version
+      - name: Set up Node.js 22 for the Web browser harness
+        if: runner.os != 'Windows'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: Tests/WebBrowser/package-lock.json
       - name: Run tests
         run: swift test
       - name: Build release
@@ -132,3 +139,42 @@ jobs:
         run: make test-terminal SWIFT_BUILD_FLAGS="-c release"
       - name: Smoke-test CLI product
         run: swift run -c release khoros --help
+      - name: Exercise POSIX installation manifest
+        if: runner.os != 'Windows'
+        shell: bash
+        run: make test-install
+      - name: Exercise installed release Web process lifecycle
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          install_root="${RUNNER_TEMP}/mikrokhoros-installed"
+          export KHOROS_INSTALL_ROOT="${install_root}"
+          make install
+          trap 'make uninstall >/dev/null 2>&1 || true' EXIT
+          test -x "${install_root}/bin/khoros"
+          test -s "${install_root}/bin/.khoros-install-manifest"
+          bundle_count=$(find "${install_root}/bin" -mindepth 1 -maxdepth 1 -type d -name '*.bundle' | wc -l)
+          test "${bundle_count}" -gt 0
+          MIKROKHOROS_TEST_BINARY="${install_root}/bin/khoros" make test-web-process
+      - name: Install pinned Playwright browser runtimes
+        if: runner.os != 'Windows'
+        shell: bash
+        working-directory: Tests/WebBrowser
+        run: |
+          set -euo pipefail
+          npm ci
+          if [ "${RUNNER_OS}" = "Linux" ]; then
+            npx playwright install --with-deps chromium webkit
+          else
+            npx playwright install chromium webkit
+          fi
+      - name: Exercise browser Web contract
+        if: runner.os != 'Windows'
+        shell: bash
+        working-directory: Tests/WebBrowser
+        run: npm test
+      - name: Exercise Windows console-control Web lifecycle
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: pwsh -NoProfile -File .\Tests\windows-web-lifecycle.ps1

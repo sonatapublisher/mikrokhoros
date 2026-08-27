@@ -54,6 +54,9 @@ for file in scripts/*.sh; do
   add_header "$file" '#' true
   chmod +x "$file"
 done
+for file in scripts/*.ps1; do
+  add_header "$file" '#' true
+done
 for file in scripts/*.py; do
   add_header "$file" '#' true
   chmod +x "$file"

@@ -27,6 +27,10 @@ for script in scripts/*.sh; do
   files="$files
 $script"
 done
+for script in scripts/*.ps1; do
+  files="$files
+$script"
+done
 for script in scripts/*.py; do
   files="$files
 $script"
@@ -35,7 +39,7 @@ done
 for file in $files; do
   case "$file" in
     *.swift) marker='//' ;;
-    Makefile | *.sh | *.py) marker='#' ;;
+    Makefile | *.sh | *.ps1 | *.py) marker='#' ;;
     *) continue ;;
   esac
   header=$(sed -n '1,24p' "$file")

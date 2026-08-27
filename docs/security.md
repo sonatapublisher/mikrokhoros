@@ -493,8 +493,13 @@ a bounded loopback-only `HEAD /` probe may use
 `x-mikrokhoros-listener: khoros-web/1` to distinguish a reachable mikrokhoros Web
 listener from another reachable local service. This marker is spoofable diagnostic
 metadata, not identity, authentication, authorization, or permission to reuse an
-existing session. A failure without a confirmed reachable listener stays a generic
-bind failure and does not disclose platform error details.
+existing session. The probe reads headers only and has a 250 ms deadline. When the
+platform reports address-in-use but no listener can be confirmed, startup retries the
+same exact address after 50, 100, 200, 400, and 800 ms, within a two-second overall
+bound. Only that typed address-in-use condition enters the retry path; permission,
+descriptor, invalid-address, and resource-exhaustion failures do not. A failure
+without a confirmed reachable listener returns bounded `web.port_releasing` guidance
+after the retry window and never discloses platform error details.
 The host does not invoke a shell or CLI subprocess, deserialize live domain
 objects into ordinary browser responses, or expose canonical filesystem paths or
 treasury key material. Ordinary projections omit credential handles, event journals,
@@ -510,12 +515,64 @@ downloaded file.
 Static files are a fixed bundled allowlist and contain no product data. Every data
 route requires an opaque local session. After the listener is live, the command
 prints a cryptographically random bootstrap value in the URL fragment. Browser code
-removes the fragment from history before exchanging it once, within its short
+removes the fragment from history before exchanging it once, within its 90-second
 lifetime, for a nonpersistent cookie with `Path=/`, `HttpOnly`, and
-`SameSite=Strict`. The session-cookie name is derived from the actual bound loopback
-port, so simultaneous `127.0.0.1` hosts cannot attach to one another's cookie. Bootstrap
+`SameSite=Strict`. A valid same-port session cookie makes a repeated exchange
+idempotent without minting a second session; a replayed or expired bootstrap without
+that cookie remains rejected. Session cookies expire after eight hours or when the
+host exits. The session-cookie name is derived from the actual bound loopback port,
+so simultaneous `127.0.0.1` hosts cannot attach to one another's cookie. Bootstrap
 and session values are not placed in local storage, browser responses, logs,
 referrers, or subsequent URLs.
+
+Authenticated operational responses carry `x-mikrokhoros-request-id` and, for a
+failure, a bounded public error envelope such as
+`{"error":"projection_unavailable","request_id":"<opaque-id>"}`. Public
+categories are limited to `projection_unavailable`, `product_busy`,
+`capability_unavailable`, `service_stopping`, and `contract_mismatch`. Host, Origin,
+route, bootstrap, and missing-session failures retain the exact generic
+`{"error":"request_rejected"}` response. Neither class of response contains
+tokens, cookies, raw request bodies, filesystem paths, persisted product values,
+stack traces, or platform error numbers. Authenticated failure diagnostics use the
+same opaque request ID and log only a bounded route, method, status, duration, and
+typed category.
+
+The release installation boundary owns the executable and the adjacent SwiftPM
+runtime bundles through a v1 `.khoros-install-manifest`. The POSIX and PowerShell
+installers stage the complete set on the destination filesystem and roll back the
+previous owned set when replacement fails. Uninstall reads only that manifest and
+removes only its executable and bundle entries; arbitrary files and unmanifested
+bundles remain untouched, and product data is outside the installation root. A
+manifest-free legacy uninstall removes only the legacy executable and does not guess
+at bundle ownership. The manifest prevents executable/resource version skew during
+replacement. The bundled Web contract independently records the supported API
+contract version and SHA-256 hashes of every required browser-shell dependency:
+scripts, markup, styles, fonts, and icons. The native host validates that contract
+before binding or reporting readiness; the Web resource subsection of `khoros doctor`
+exposes only the path-free compatibility state and contract version. Other established
+doctor sections retain their documented product path reporting. Missing,
+incomplete, incompatible, or modified assets therefore cannot produce a
+ready-but-partially-functional Web shell.
+
+A manifest-free legacy upgrade likewise cannot establish ownership of an adjacent
+bundle. If a current release bundle name is already present, the installer fails
+before moving any existing file and gives bounded guidance to move that bundle aside
+only after verifying ownership and rerun, or select a new installation prefix. This
+prevents an old or user-managed bundle from being silently overwritten merely because
+its name matches the current SwiftPM output.
+
+Staging and rollback cover ordinary installation failures, but a force-kill between
+individual adjacent-file replacements is not a multi-file atomic commit. The safe
+recovery is to rerun the installer; startup contract validation prevents a mixed Web
+asset set from being advertised as ready before that recovery. Installers never try to
+repair such an interruption by deleting unmanifested adjacent files.
+
+The foreground CLI, rather than the reusable Web service, owns process termination
+signals. The first Ctrl-C/SIGTERM closes the listener, cancels report streams and
+disconnected request work, allows finite in-flight requests a bounded drain, then
+releases the worker pool and event loops. A second signal is the explicit force-exit
+path for a transaction that cannot reach its safe boundary. This ownership prevents
+the default operating-system SIGINT path from abandoning the listener lifecycle.
 
 The root document is the sole static resource that accepts a route-hint query on
 `GET` or `HEAD`. Its exact allowlist is `view`, `world`, `container`, `focus`,

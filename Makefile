@@ -25,7 +25,7 @@ PUBLIC_BUILD_ARGS = $(foreach output,$(PUBLIC_BUILD_OUTPUTS),--build-output $(ou
 
 .DEFAULT_GOAL := build
 
-.PHONY: build release test test-cli test-terminal docs check-docs format lint update-licenses check-licenses check-public check-public-release test-public test-secrets preflight check install uninstall pre-commit
+.PHONY: build release test test-cli test-terminal test-web-process test-web-browser test-install docs check-docs format lint update-licenses check-licenses check-public check-public-release test-public test-secrets preflight check install uninstall pre-commit
 
 build:
 	$(SWIFT_WARNING_ENV) $(SWIFT) build $(SWIFT_FLAGS)
@@ -41,6 +41,22 @@ test-cli:
 
 test-terminal:
 	$(SWIFT_WARNING_ENV) SWIFT_BUILD_FLAGS="$(SWIFT_FLAGS)" ./scripts/test-terminal.sh
+
+# Build the release executable first, then run only the real-process web
+# integration test against that exact artifact.  The ordinary `test` target
+# remains a unit-test build and does not recursively invoke this target.
+test-web-process:
+	$(SWIFT_WARNING_ENV) $(SWIFT) build -c release $(SWIFT_FLAGS)
+	build_directory=$$($(SWIFT) build -c release $(SWIFT_FLAGS) --show-bin-path); \
+	test_binary=$${MIKROKHOROS_TEST_BINARY:-$$build_directory/khoros}; \
+	test -x "$$test_binary" || { echo "release khoros binary not found: $$test_binary" >&2; exit 1; }; \
+	MIKROKHOROS_TEST_BINARY="$$test_binary" $(SWIFT_WARNING_ENV) $(SWIFT) test -c release $(SWIFT_FLAGS) --filter MikroKhorosTests.WebProcessIntegrationTests
+
+test-web-browser:
+	cd Tests/WebBrowser && npm ci && npm test
+
+test-install:
+	./scripts/test-install-manifest.sh
 
 docs:
 	$(SWIFT_WARNING_ENV) SWIFT_BUILD_FLAGS="$(SWIFT_FLAGS)" ./scripts/generate-cli-reference.sh
@@ -74,7 +90,7 @@ test-secrets:
 
 preflight: lint check-licenses check-docs check-public test-public test-secrets
 
-check: preflight test test-cli test-terminal release
+check: preflight test test-cli test-terminal test-install release test-web-process test-web-browser
 
 install:
 	SWIFT_BUILD_FLAGS="$(SWIFT_FLAGS)" ./scripts/install.sh

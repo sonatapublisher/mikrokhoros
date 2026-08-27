@@ -517,6 +517,10 @@ public enum WebCapabilityError: Error, Equatable, Sendable {
   case wrongInteraction
   case unavailable
   case busy
+  /// A read-only completion could not acquire the product lock within its
+  /// bounded browser deadline. Mutating execution keeps its existing
+  /// transaction deadline and never maps through this case.
+  case productBusy
   case secretRequired
   case secretNotAllowed
   case invalidSession

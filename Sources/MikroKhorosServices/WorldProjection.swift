@@ -200,6 +200,15 @@ public struct WorldPageSnapshot: Codable, Equatable, Sendable {
   public let objects: [WorldObjectSnapshot]
   public let reports: [WorldReportSnapshot]
   public let inventoryObjectCount: Int
+  /// Additive read completeness metadata. Older clients may omit it and
+  /// decode the snapshot as ready.
+  public let availability: WebProjectionAvailability
+
+  private enum CodingKeys: String, CodingKey {
+    case state, message, worlds, currentWorldID, selectedWorldID, worldName
+    case container, focusedAgentID, primaryAgents, otherAgents, objects, reports
+    case inventoryObjectCount, availability
+  }
 
   public init(
     state: WorldProjectionState,
@@ -214,7 +223,8 @@ public struct WorldPageSnapshot: Codable, Equatable, Sendable {
     otherAgents: [WorldAgentSnapshot] = [],
     objects: [WorldObjectSnapshot] = [],
     reports: [WorldReportSnapshot] = [],
-    inventoryObjectCount: Int = 0
+    inventoryObjectCount: Int = 0,
+    availability: WebProjectionAvailability = .ready
   ) {
     self.state = state
     self.message = message
@@ -229,6 +239,29 @@ public struct WorldPageSnapshot: Codable, Equatable, Sendable {
     self.objects = objects
     self.reports = reports
     self.inventoryObjectCount = inventoryObjectCount
+    self.availability = availability
+  }
+
+  public init(from decoder: Decoder) throws {
+    let values = try decoder.container(keyedBy: CodingKeys.self)
+    state = try values.decode(WorldProjectionState.self, forKey: .state)
+    message = try values.decodeIfPresent(String.self, forKey: .message)
+    worlds = try values.decode([WorldPickerEntry].self, forKey: .worlds)
+    currentWorldID = try values.decodeIfPresent(String.self, forKey: .currentWorldID)
+    selectedWorldID = try values.decodeIfPresent(String.self, forKey: .selectedWorldID)
+    worldName = try values.decodeIfPresent(String.self, forKey: .worldName)
+    container = try values.decodeIfPresent(WorldContainerSnapshot.self, forKey: .container)
+    focusedAgentID = try values.decodeIfPresent(String.self, forKey: .focusedAgentID)
+    primaryAgents = try values.decode([WorldAgentSnapshot].self, forKey: .primaryAgents)
+    otherAgents = try values.decode([WorldAgentSnapshot].self, forKey: .otherAgents)
+    objects = try values.decode([WorldObjectSnapshot].self, forKey: .objects)
+    reports = try values.decode([WorldReportSnapshot].self, forKey: .reports)
+    inventoryObjectCount = try values.decode(Int.self, forKey: .inventoryObjectCount)
+    availability =
+      try values.decodeIfPresent(
+        WebProjectionAvailability.self,
+        forKey: .availability
+      ) ?? .ready
   }
 
   public static let emptyMessage = "No world is selected."
@@ -241,19 +274,40 @@ public struct WorldObjectPageSnapshot: Codable, Equatable, Sendable {
   public let worldID: String?
   public let object: WorldObjectSnapshot?
   public let `interface`: JSONValue?
+  public let availability: WebProjectionAvailability
+
+  private enum CodingKeys: String, CodingKey {
+    case state, message, worldID, object, `interface`, availability
+  }
 
   public init(
     state: WorldProjectionState,
     message: String? = nil,
     worldID: String? = nil,
     object: WorldObjectSnapshot? = nil,
-    interface: JSONValue? = nil
+    interface: JSONValue? = nil,
+    availability: WebProjectionAvailability = .ready
   ) {
     self.state = state
     self.message = message
     self.worldID = worldID
     self.object = object
     self.interface = interface
+    self.availability = availability
+  }
+
+  public init(from decoder: Decoder) throws {
+    let values = try decoder.container(keyedBy: CodingKeys.self)
+    state = try values.decode(WorldProjectionState.self, forKey: .state)
+    message = try values.decodeIfPresent(String.self, forKey: .message)
+    worldID = try values.decodeIfPresent(String.self, forKey: .worldID)
+    object = try values.decodeIfPresent(WorldObjectSnapshot.self, forKey: .object)
+    `interface` = try values.decodeIfPresent(JSONValue.self, forKey: .interface)
+    availability =
+      try values.decodeIfPresent(
+        WebProjectionAvailability.self,
+        forKey: .availability
+      ) ?? .ready
   }
 }
 
@@ -278,19 +332,29 @@ public final class WorldProjectionService: @unchecked Sendable {
   /// their aggregate encoded size finite independently of the stored report
   /// and World-document limits.
   static let maximumProjectedReportBytes = 256 * 1024
+  /// Keep issue accumulation bounded before it reaches the shared public
+  /// availability value.  This prevents a damaged world containing many bad
+  /// rows from allocating an issue for every row in the document.
+  private static let maximumAvailabilityIssues = 32
 
   public let layout: ProductLayout
   public let defaultWorldSelector: String?
   private let reportLimit: Int
+  private let readLockTimeout: TimeInterval?
+  private let propagateOperationalFailures: Bool
 
   public init(
     layout: ProductLayout,
     defaultWorldSelector: String? = nil,
-    reportLimit: Int = 32
+    reportLimit: Int = 32,
+    readLockTimeout: TimeInterval? = nil,
+    propagateOperationalFailures: Bool = false
   ) {
     self.layout = layout
     self.defaultWorldSelector = defaultWorldSelector
     self.reportLimit = max(1, min(reportLimit, 128))
+    self.readLockTimeout = readLockTimeout
+    self.propagateOperationalFailures = propagateOperationalFailures
   }
 
   /// Resolves the optional selector using the human catalog rules. The web
@@ -300,11 +364,35 @@ public final class WorldProjectionService: @unchecked Sendable {
     container: String? = nil,
     focus: String? = nil
   ) throws -> WorldPageSnapshot {
-    try snapshot(
+    try withReadContext { context in
+      try snapshot(
+        world: world ?? defaultWorldSelector,
+        container: container,
+        focus: focus,
+        requireExactWorld: false,
+        readContext: context
+      )
+    }
+  }
+
+  /// Projects using a context owned by the caller. This overload lets a Web
+  /// router compose a World read with other reads without acquiring a second
+  /// product lock.
+  public func snapshot(
+    world: String? = nil,
+    container: String? = nil,
+    focus: String? = nil,
+    readContext: ProductReadContext
+  ) throws -> WorldPageSnapshot {
+    guard readContext.layout == layout else {
+      throw WebProjectionFailure.invalidRequiredState
+    }
+    return try snapshot(
       world: world ?? defaultWorldSelector,
       container: container,
       focus: focus,
-      requireExactWorld: false
+      requireExactWorld: false,
+      readContext: readContext
     )
   }
 
@@ -313,11 +401,33 @@ public final class WorldProjectionService: @unchecked Sendable {
     container: String? = nil,
     focus: String? = nil
   ) throws -> WorldPageSnapshot {
-    try snapshot(
+    try withReadContext { context in
+      try snapshot(
+        world: world,
+        container: container,
+        focus: focus,
+        requireExactWorld: true,
+        readContext: context
+      )
+    }
+  }
+
+  /// Exact-selector World projection using an existing read transaction.
+  public func snapshotExact(
+    world: String? = nil,
+    container: String? = nil,
+    focus: String? = nil,
+    readContext: ProductReadContext
+  ) throws -> WorldPageSnapshot {
+    guard readContext.layout == layout else {
+      throw WebProjectionFailure.invalidRequiredState
+    }
+    return try snapshot(
       world: world,
       container: container,
       focus: focus,
-      requireExactWorld: true
+      requireExactWorld: true,
+      readContext: readContext
     )
   }
 
@@ -325,27 +435,64 @@ public final class WorldProjectionService: @unchecked Sendable {
     world exactWorldID: String,
     object exactObjectID: String
   ) throws -> WorldObjectPageSnapshot {
+    try withReadContext { context in
+      try objectSnapshot(
+        world: exactWorldID,
+        object: exactObjectID,
+        readContext: context
+      )
+    }
+  }
+
+  /// Exact object projection using an existing read transaction.
+  public func objectSnapshot(
+    world exactWorldID: String,
+    object exactObjectID: String,
+    readContext: ProductReadContext
+  ) throws -> WorldObjectPageSnapshot {
+    guard readContext.layout == layout else {
+      throw WebProjectionFailure.invalidRequiredState
+    }
     guard InventoryIdentity.isValid(exactWorldID), InventoryIdentity.isValid(exactObjectID)
     else { throw WorldProjectionError.invalidSelector }
+
+    // The catalog is a required top-level dependency for this endpoint. Keep
+    // failures while loading it outside the selected-world handling below so
+    // a corrupt/missing catalog remains an operational error (and therefore
+    // a Web 503 when this service is configured to propagate failures).
+    let catalog: WorldCatalogStore
     do {
-      return try withLockedProductState { configuration, catalog, inventory in
+      catalog = try readContext.catalog()
+    } catch let error as WebProjectionFailure {
+      if propagateOperationalFailures { throw error }
+      return unavailableObjectSnapshot(
+        worldID: exactWorldID,
+        issue: WebProjectionIssue(
+          code: error == .productBusy ? "product_busy" : "world_catalog_unavailable",
+          scope: "world_object"
+        )
+      )
+    } catch {
+      if propagateOperationalFailures { throw WebProjectionFailure.internalFailure }
+      return unavailableObjectSnapshot(
+        worldID: exactWorldID,
+        issue: WebProjectionIssue(
+          code: "world_catalog_unavailable",
+          scope: "world_object"
+        )
+      )
+    }
+
+    do {
+      return try readContext.withCanonicalRoot {
         guard let record = catalog.document.worlds.first(where: { $0.id == exactWorldID }) else {
           throw WorldProjectionError.invalidSelector
         }
-        let worldURL = try layout.worldURL(for: record.id)
-        let document = try WorldStore.load(
-          from: worldURL,
-          maximumBytes: configuration.runtime.maximumWorldBytes
-        )
+        let document = try readContext.worldDocument(worldID: record.id)
         guard document.worldID == exactWorldID, document.credit != nil else {
           throw WorldProjectionError.unavailable
         }
-        let runtime = try WorldRuntime(
-          document: document,
-          configuration: configuration,
-          inventory: inventory,
-          treasuryAuthority: nil
-        )
+        let runtime = try readContext.worldRuntime(worldID: record.id)
         guard let object = runtime.harness.findObject(exactObjectID),
           object !== runtime.harness.world
         else { throw WorldProjectionError.invalidSelector }
@@ -371,11 +518,48 @@ public final class WorldProjectionService: @unchecked Sendable {
       }
     } catch WorldProjectionError.invalidSelector {
       throw WorldProjectionError.invalidSelector
+    } catch WorldProjectionError.unavailable {
+      return unavailableObjectSnapshot(
+        worldID: exactWorldID,
+        issue: WebProjectionIssue(
+          code: "world_object_unavailable",
+          scope: "world_object",
+          subjectID: exactObjectID
+        )
+      )
+    } catch let error as WebProjectionFailure {
+      switch error {
+      case .notInitialized, .missingRequiredResource:
+        return unavailableObjectSnapshot(
+          worldID: exactWorldID,
+          issue: WebProjectionIssue(
+            code: error == .missingRequiredResource
+              ? "world_document_unavailable"
+              : "world_not_initialized",
+            scope: "world_object",
+            subjectID: exactWorldID
+          )
+        )
+      default:
+        if propagateOperationalFailures { throw error }
+        return unavailableObjectSnapshot(
+          worldID: exactWorldID,
+          issue: WebProjectionIssue(
+            code: error == .productBusy ? "product_busy" : "world_object_unavailable",
+            scope: "world_object",
+            subjectID: exactWorldID
+          )
+        )
+      }
     } catch {
-      return WorldObjectPageSnapshot(
-        state: .unavailable,
-        message: WorldPageSnapshot.unavailableMessage,
-        worldID: exactWorldID
+      if propagateOperationalFailures { throw WebProjectionFailure.internalFailure }
+      return unavailableObjectSnapshot(
+        worldID: exactWorldID,
+        issue: WebProjectionIssue(
+          code: "world_object_unavailable",
+          scope: "world_object",
+          subjectID: exactWorldID
+        )
       )
     }
   }
@@ -396,10 +580,13 @@ public final class WorldProjectionService: @unchecked Sendable {
     world worldSelector: String?,
     container containerID: String?,
     focus focusID: String?,
-    requireExactWorld: Bool
+    requireExactWorld: Bool,
+    readContext: ProductReadContext
   ) throws -> WorldPageSnapshot {
     do {
-      return try withLockedProductState { configuration, catalog, inventory in
+      let catalog = try readContext.catalog()
+      let inventory = try readContext.inventoryStore()
+      return try readContext.withCanonicalRoot {
         let worlds = Self.boundedWorldPickerEntries(
           catalog.allWorlds().map {
             WorldPickerEntry(
@@ -452,20 +639,11 @@ public final class WorldProjectionService: @unchecked Sendable {
         }
 
         do {
-          let worldURL = try layout.worldURL(for: record.id)
-          let document = try WorldStore.load(
-            from: worldURL,
-            maximumBytes: configuration.runtime.maximumWorldBytes
-          )
+          let document = try readContext.worldDocument(worldID: record.id)
           guard document.worldID == record.id, document.credit != nil else {
             throw WorldProjectionError.unavailable
           }
-          let runtime = try WorldRuntime(
-            document: document,
-            configuration: configuration,
-            inventory: inventory,
-            treasuryAuthority: nil
-          )
+          let runtime = try readContext.worldRuntime(worldID: record.id)
           return try makeWorldSnapshot(
             runtime: runtime,
             worlds: worlds,
@@ -477,50 +655,143 @@ public final class WorldProjectionService: @unchecked Sendable {
           )
         } catch WorldProjectionError.invalidSelector {
           throw WorldProjectionError.invalidSelector
-        } catch {
-          return WorldPageSnapshot(
-            state: .unavailable,
-            message: WorldPageSnapshot.unavailableMessage,
+        } catch WorldProjectionError.unavailable {
+          return unavailableWorldSnapshot(
             worlds: worlds,
             currentWorldID: catalog.document.currentWorldID,
             selectedWorldID: record.id,
             worldName: record.name,
-            inventoryObjectCount: inventory.allInventoryObjects().count
+            inventoryObjectCount: inventory.allInventoryObjects().count,
+            issue: WebProjectionIssue(
+              code: "world_unavailable",
+              scope: "world",
+              subjectID: record.id
+            )
+          )
+        } catch let error as WebProjectionFailure {
+          switch error {
+          case .notInitialized:
+            return unavailableWorldSnapshot(
+              worlds: worlds,
+              currentWorldID: catalog.document.currentWorldID,
+              selectedWorldID: record.id,
+              worldName: record.name,
+              inventoryObjectCount: inventory.allInventoryObjects().count,
+              issue: WebProjectionIssue(
+                code: "world_not_initialized",
+                scope: "world",
+                subjectID: record.id
+              )
+            )
+          case .missingRequiredResource:
+            // A catalog entry is itself useful to the picker even if its
+            // document has disappeared.  Keep that index entry and expose a
+            // typed unavailable state rather than turning the entire page
+            // into an empty projection.
+            return unavailableWorldSnapshot(
+              worlds: worlds,
+              currentWorldID: catalog.document.currentWorldID,
+              selectedWorldID: record.id,
+              worldName: record.name,
+              inventoryObjectCount: inventory.allInventoryObjects().count,
+              issue: WebProjectionIssue(
+                code: "world_document_unavailable",
+                scope: "world",
+                subjectID: record.id
+              )
+            )
+          default:
+            if propagateOperationalFailures { throw error }
+            return unavailableWorldSnapshot(
+              worlds: worlds,
+              currentWorldID: catalog.document.currentWorldID,
+              selectedWorldID: record.id,
+              worldName: record.name,
+              inventoryObjectCount: inventory.allInventoryObjects().count,
+              issue: WebProjectionIssue(
+                code: "world_projection_unavailable",
+                scope: "world",
+                subjectID: record.id
+              )
+            )
+          }
+        } catch {
+          if propagateOperationalFailures { throw WebProjectionFailure.internalFailure }
+          return unavailableWorldSnapshot(
+            worlds: worlds,
+            currentWorldID: catalog.document.currentWorldID,
+            selectedWorldID: record.id,
+            worldName: record.name,
+            inventoryObjectCount: inventory.allInventoryObjects().count,
+            issue: WebProjectionIssue(
+              code: "world_projection_unavailable",
+              scope: "world",
+              subjectID: record.id
+            )
           )
         }
       }
     } catch WorldProjectionError.invalidSelector {
       throw WorldProjectionError.invalidSelector
+    } catch let error as WebProjectionFailure {
+      if propagateOperationalFailures { throw error }
+      return unavailableWorldSnapshot(
+        issue: WebProjectionIssue(
+          code: error == .productBusy ? "product_busy" : "world_projection_unavailable",
+          scope: "world"
+        )
+      )
     } catch {
-      return WorldPageSnapshot(
-        state: .unavailable,
-        message: WorldPageSnapshot.unavailableMessage
+      if propagateOperationalFailures { throw WebProjectionFailure.internalFailure }
+      return unavailableWorldSnapshot(
+        issue: WebProjectionIssue(
+          code: "world_projection_unavailable",
+          scope: "world"
+        )
       )
     }
   }
 
-  private func withLockedProductState<Value>(
-    _ body: (
-      RuntimeConfiguration,
-      WorldCatalogStore,
-      InventoryStore
-    ) throws -> Value
+  private func unavailableWorldSnapshot(
+    worlds: [WorldPickerEntry] = [],
+    currentWorldID: String? = nil,
+    selectedWorldID: String? = nil,
+    worldName: String? = nil,
+    inventoryObjectCount: Int = 0,
+    issue: WebProjectionIssue? = nil
+  ) -> WorldPageSnapshot {
+    WorldPageSnapshot(
+      state: .unavailable,
+      message: WorldPageSnapshot.unavailableMessage,
+      worlds: worlds,
+      currentWorldID: currentWorldID,
+      selectedWorldID: selectedWorldID,
+      worldName: worldName,
+      inventoryObjectCount: inventoryObjectCount,
+      availability: issue.map { WebProjectionAvailability(issues: [$0]) } ?? .ready
+    )
+  }
+
+  private func unavailableObjectSnapshot(
+    worldID: String,
+    issue: WebProjectionIssue? = nil
+  ) -> WorldObjectPageSnapshot {
+    WorldObjectPageSnapshot(
+      state: .unavailable,
+      message: WorldPageSnapshot.unavailableMessage,
+      worldID: worldID,
+      availability: issue.map { WebProjectionAvailability(issues: [$0]) } ?? .ready
+    )
+  }
+
+  private func withReadContext<Value>(
+    _ body: (ProductReadContext) throws -> Value
   ) throws -> Value {
-    let lock = try ProductStateLock(root: layout.canonicalRoot)
-    defer { withExtendedLifetime(lock) {} }
-    try ProductStateTransaction.recoverPending(root: layout.canonicalRoot)
-    let configuration = try ConfigurationStore.load(from: layout.configurationURL)
-    let catalog = try WorldCatalogStore(
-      url: layout.catalogURL,
-      maximumBytes: configuration.runtime.maximumWorldBytes
+    let context = try ProductReadContext(
+      layout: layout,
+      acquisitionTimeout: readLockTimeout ?? 30
     )
-    let inventory = try InventoryStore(
-      url: layout.inventoryURL,
-      packageDirectory: layout.packagesDirectoryURL,
-      limits: configuration.runtime,
-      runtimeRegistry: .installedCLI()
-    )
-    return try body(configuration, catalog, inventory)
+    return try body(context)
   }
 
   private func makeWorldSnapshot(
@@ -532,6 +803,22 @@ public final class WorldProjectionService: @unchecked Sendable {
     focusID requestedFocusID: String?,
     inventoryObjectCount: Int
   ) throws -> WorldPageSnapshot {
+    var issues: [WebProjectionIssue] = []
+
+    func recordIssue(code: String, scope: String, subjectID: String? = nil) {
+      guard issues.count < Self.maximumAvailabilityIssues else { return }
+      let publicSubjectID = subjectID.flatMap {
+        InventoryIdentity.isValid($0) ? $0 : nil
+      }
+      issues.append(
+        WebProjectionIssue(
+          code: code,
+          scope: scope,
+          subjectID: publicSubjectID
+        )
+      )
+    }
+
     let activeAgents = runtime.harness.activeAgents
     let activeByID = Dictionary(uniqueKeysWithValues: activeAgents.map { ($0.hash, $0) })
     var focusedAgent: Agent?
@@ -595,23 +882,44 @@ public final class WorldProjectionService: @unchecked Sendable {
         .map { $0 }
     }
     let primaryIDs = Set(primary.map(\.hash))
-    let primaryDTO = try primary.map {
-      try makeAgentSnapshot($0, focused: $0.hash == focusedAgent?.hash, runtime: runtime)
+    let primaryDTO = primary.compactMap { agent -> WorldAgentSnapshot? in
+      do {
+        return try makeAgentSnapshot(
+          agent,
+          focused: agent.hash == focusedAgent?.hash,
+          runtime: runtime
+        )
+      } catch {
+        recordIssue(code: "agent_unavailable", scope: "agent", subjectID: agent.hash)
+        return nil
+      }
     }
     let otherDTO =
-      try activeAgents
+      activeAgents
       .filter { !primaryIDs.contains($0.hash) }
       .sorted { $0.hash < $1.hash }
-      .map { try makeAgentSnapshot($0, focused: false, runtime: runtime) }
-    let objectDTO = try selectedSpace.items.map {
-      try makeObjectSnapshot(
-        $0.object,
-        parent: selectedSpace,
-        coordinate: $0.coordinate,
-        runtime: runtime
-      )
+      .compactMap { agent -> WorldAgentSnapshot? in
+        do {
+          return try makeAgentSnapshot(agent, focused: false, runtime: runtime)
+        } catch {
+          recordIssue(code: "agent_unavailable", scope: "agent", subjectID: agent.hash)
+          return nil
+        }
+      }
+    let objectDTO = selectedSpace.items.compactMap { item -> WorldObjectSnapshot? in
+      do {
+        return try makeObjectSnapshot(
+          item.object,
+          parent: selectedSpace,
+          coordinate: item.coordinate,
+          runtime: runtime
+        )
+      } catch {
+        recordIssue(code: "object_unavailable", scope: "world_object", subjectID: item.object.hash)
+        return nil
+      }
     }
-    let reports = try Self.boundedReports(runtime.reports, limit: reportLimit)
+    let reports = projectedReports(runtime.reports, recordIssue: recordIssue)
     return WorldPageSnapshot(
       state: .available,
       worlds: worlds,
@@ -619,13 +927,60 @@ public final class WorldProjectionService: @unchecked Sendable {
       selectedWorldID: selectedWorldID,
       worldName: runtime.document.worldName,
       container: selectedContainerDTO,
-      focusedAgentID: focusedAgent?.hash,
+      focusedAgentID: primaryDTO.first(where: \.isFocused)?.id,
       primaryAgents: primaryDTO,
       otherAgents: Self.boundedOtherAgentEntries(otherDTO),
       objects: Self.boundedObjectEntries(objectDTO),
       reports: reports,
-      inventoryObjectCount: inventoryObjectCount
+      inventoryObjectCount: inventoryObjectCount,
+      availability: WebProjectionAvailability(issues: issues)
     )
+  }
+
+  /// Projects retained reports independently.  One malformed optional report
+  /// must not discard a valid report prefix or make the whole World page
+  /// unavailable.  The callback keeps the same bounded issue accumulator as
+  /// agents and world objects.
+  private func projectedReports(
+    _ reports: [ObjectReport],
+    recordIssue: (String, String, String?) -> Void
+  ) -> [WorldReportSnapshot] {
+    let encoder = JSONEncoder()
+    encoder.dateEncodingStrategy = .iso8601
+    let candidates =
+      reports
+      .sorted {
+        if $0.timestamp == $1.timestamp { return $0.id > $1.id }
+        return $0.timestamp > $1.timestamp
+      }
+      .prefix(reportLimit)
+    var valid: [ObjectReport] = []
+    valid.reserveCapacity(candidates.count)
+    for report in candidates {
+      do {
+        // Validate both serialization and the public identity contract before
+        // passing a row to the bounded aggregate helper.  JSONEncoder also
+        // rejects non-finite JSONValue numbers here.
+        guard InventoryIdentity.isValid(report.id),
+          InventoryIdentity.isValid(report.worldID),
+          InventoryIdentity.isValid(report.objectID),
+          InventoryIdentity.isValid(report.inventoryObjectID),
+          !report.packageID.isEmpty,
+          !report.packageVersion.isEmpty,
+          !report.type.isEmpty
+        else { throw WorldProjectionError.unavailable }
+        _ = try encoder.encode(WorldReportSnapshot(report))
+        valid.append(report)
+      } catch {
+        recordIssue("report_unavailable", "report", report.id)
+      }
+    }
+    do {
+      return try Self.boundedReports(valid, limit: reportLimit)
+    } catch {
+      recordIssue("report_unavailable", "reports", nil)
+      return []
+    }
   }
 
   /// Projects the newest report prefix that fits within a single bounded

@@ -1,0 +1,15 @@
+{
+  "name": "mikrokhoros-web-browser-harness",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Development-only Playwright contract harness for the mikrokhoros local Web client.",
+  "type": "module",
+  "scripts": {
+    "test": "playwright test",
+    "test:list": "playwright test --list",
+    "test:headed": "playwright test --headed"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.62.1"
+  }
+}

@@ -94,53 +94,49 @@ public final class WorldAgentPresenceService: @unchecked Sendable {
 
   public let layout: ProductLayout
   private let optionLimit: Int
+  private let readLockTimeout: TimeInterval?
 
   public init(
     layout: ProductLayout,
-    optionLimit: Int = maximumOptionEntries
+    optionLimit: Int = maximumOptionEntries,
+    readLockTimeout: TimeInterval? = nil
   ) {
     self.layout = layout
     self.optionLimit = max(1, min(optionLimit, Self.maximumOptionEntries))
+    self.readLockTimeout = readLockTimeout
   }
 
   public func options(worldID: String) throws -> WorldAgentPresenceOptions {
+    let context = try ProductReadContext(
+      layout: layout,
+      acquisitionTimeout: readLockTimeout ?? 30
+    )
+    return try options(worldID: worldID, readContext: context)
+  }
+
+  /// Resolves agent options within an existing product read transaction. The
+  /// context supplies the recovered, lazily loaded stores so a router can
+  /// compose this read with World or projection data without reacquiring the
+  /// product lock.
+  public func options(
+    worldID: String,
+    readContext: ProductReadContext
+  ) throws -> WorldAgentPresenceOptions {
+    guard readContext.layout == layout else {
+      throw WebProjectionFailure.invalidRequiredState
+    }
     guard InventoryIdentity.isValid(worldID) else {
       throw WorldAgentPresenceError.invalidSelector
     }
 
-    let lock = try ProductStateLock(root: layout.canonicalRoot)
-    defer { withExtendedLifetime(lock) {} }
-    try ProductStateTransaction.recoverPending(root: layout.canonicalRoot)
-
-    let configuration = try ConfigurationStore.load(from: layout.configurationURL)
-    let worlds = try WorldCatalogStore(
-      url: layout.catalogURL,
-      maximumBytes: configuration.runtime.maximumWorldBytes
-    )
+    let worlds = try readContext.catalog()
     let worldRecord = try exactWorldRecord(worldID, in: worlds)
-    let agents = try AgentStore(
-      url: layout.agentURL,
-      maximumBytes: configuration.runtime.maximumAgentStoreBytes
-    )
-    let inventory = try InventoryStore(
-      url: layout.inventoryURL,
-      packageDirectory: layout.packagesDirectoryURL,
-      limits: configuration.runtime,
-      runtimeRegistry: .installedCLI()
-    )
-    let document = try WorldStore.load(
-      from: layout.worldURL(for: worldRecord.id),
-      maximumBytes: configuration.runtime.maximumWorldBytes
-    )
+    let agents = try readContext.agentStore()
+    let document = try readContext.worldDocument(worldID: worldRecord.id)
     guard document.worldID == worldRecord.id, document.credit != nil else {
       throw WorldAgentPresenceError.unavailable
     }
-    let runtime = try WorldRuntime(
-      document: document,
-      configuration: configuration,
-      inventory: inventory,
-      treasuryAuthority: nil
-    )
+    let runtime = try readContext.worldRuntime(worldID: worldRecord.id)
 
     let entries = try agents.allAgents().prefix(optionLimit).map { source in
       let concrete = runtime.harness.findAgent(source.id)

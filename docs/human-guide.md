@@ -121,13 +121,48 @@ keep the command running. Use `khoros --world <selector> web` to choose an initi
 world without changing the saved current-world pointer. `web` accepts `--config` and
 `--world`, but not `--output` or `--color`; mikrokhoros Web owns its browser
 presentation. Do not replace `127.0.0.1` with `localhost` or change the bound port;
-the host rejects alternate and forwarded authorities. Ctrl-C stops the host.
+the host rejects alternate and forwarded authorities. Ctrl-C requests a graceful
+stop: the listener closes, active finite work is drained for a bounded interval, and
+the command exits after owned resources are released. Wait for the command to exit
+before starting the same exact port again.
 
 When an exact port is occupied, a listener that identifies as mikrokhoros Web means
 another terminal already owns that address; use its printed launch URL or start a
 separate host with `--port` or `--available-port`. An unknown local listener requires
 a different port. The marker is bounded diagnostic guidance, not authentication or
 permission to attach to another process.
+
+The fixed-port host deliberately does not enable cross-process socket address reuse.
+If a process was interrupted while the operating system is still releasing the exact
+port, the command retries that same port for a bounded interval and reports
+`web.port_releasing` when no listener can be confirmed but the address is not ready.
+Wait briefly and retry, or use `--available-port` when a different port is acceptable.
+The command never silently changes a stable or explicit port. `web.port_unavailable`
+means the probe confirmed an existing local listener; use that listener's printed
+launch URL only when it is your own host.
+
+Launch fragments are one-time values with a short lifetime. After restarting the
+host, use the newest complete URL. If the browser says the launch link was expired
+or already used, stop the old host and rerun `khoros web`; opening a route directly
+cannot create a session. A session is kept only in the browser's in-memory cookie
+and ends when the host is restarted or the session lifetime expires.
+
+Web failures are intentionally separated. A global session or host message means
+the browser must obtain a new session or restart the local host. A view-specific
+“could not load” message means an authenticated projection returned a bounded
+operational error; use that view's Retry action and include its request ID if you
+report the issue. A malformed response or incompatible installed Web asset is a
+contract error and should be repaired by reinstalling the matching executable and
+resource bundles. The browser never displays raw paths, persisted product values,
+tokens, cookies, or platform error details.
+
+`khoros doctor` reports the bundled Web resources as `compatible`, `missing`,
+`incomplete`, `mismatch`, or `unavailable`, together with the supported contract
+version when it can be read. This Web-resource subsection is path-free and does not
+inspect or print browser credentials or product values; the command's established
+product-health sections may still print the configured paths they diagnose. A host
+whose required asset hashes do not match its executable fails before it reports
+readiness.
 
 The World page reads the same canonical product state as the CLI. It can switch the
 route-local world, focus and follow agents, pan or zoom the map, inspect cells, open

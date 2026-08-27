@@ -50,8 +50,44 @@ public enum WebPortListenerHint: String, Equatable, Sendable {
 public enum WebServingError: Error, Equatable, Sendable {
   case alreadyRunning
   case invalidPort
+  /// The executable's adjacent SwiftPM Web resources are absent, incomplete,
+  /// or do not match the API contract compiled into this host.
+  case invalidInstallation
   case portUnavailable(port: Int, listener: WebPortListenerHint)
+  /// The requested exact port had no reachable listener but remained in a
+  /// transient operating-system teardown state through the bounded retry.
+  case portReleasing(port: Int)
   case bindFailed
+}
+
+/// Path-free installation health exposed to `khoros doctor` by the concrete
+/// Web host. Keeping this separate from ``KhorosWebServing`` preserves the
+/// reusable `serve`/`stop` service boundary for embedded and test hosts.
+public enum WebResourceCompatibility: String, Equatable, Sendable {
+  case compatible
+  case missing
+  case incomplete
+  case mismatch
+  case unavailable
+}
+
+public struct WebResourceDiagnostic: Equatable, Sendable {
+  public let compatibility: WebResourceCompatibility
+  public let contractVersion: Int?
+
+  public init(
+    compatibility: WebResourceCompatibility,
+    contractVersion: Int? = nil
+  ) {
+    self.compatibility = compatibility
+    self.contractVersion = contractVersion
+  }
+
+  public static let unavailable = WebResourceDiagnostic(compatibility: .unavailable)
+}
+
+public protocol WebResourceDiagnosing: Sendable {
+  func webResourceDiagnostic() -> WebResourceDiagnostic
 }
 
 /// Inputs for the foreground local World host.

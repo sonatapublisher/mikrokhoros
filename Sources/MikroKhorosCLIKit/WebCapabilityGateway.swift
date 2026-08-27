@@ -443,6 +443,46 @@ public final class CLIWebCapabilityGateway: WebCapabilityServing,
   public static let maximumConcurrentReportStreams = 8
   public static let planLifetime: TimeInterval = 90
 
+  /// Owns one report-stream reservation independently of the stream's value
+  /// semantics. The stream's unfolding closure captures this object, so
+  /// dropping an unconsumed stream also releases the concurrency slot.
+  private final class ReportStreamReservation: @unchecked Sendable {
+    private let lock = NSLock()
+    private weak var owner: CLIWebCapabilityGateway?
+    private var finished = false
+
+    init(owner: CLIWebCapabilityGateway) {
+      self.owner = owner
+    }
+
+    func finish() {
+      let owner = lock.withLock { () -> CLIWebCapabilityGateway? in
+        guard !finished else { return nil }
+        finished = true
+        return self.owner
+      }
+      owner?.finishReportStream()
+    }
+
+    deinit {
+      finish()
+    }
+  }
+
+  private final class ReportStreamState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var previous: String?
+
+    func changedOutput(_ snapshot: String) -> String? {
+      lock.withLock {
+        guard snapshot != previous else { return nil }
+        let output = (previous == nil ? "" : "\n--- reports updated ---\n") + snapshot
+        previous = snapshot
+        return output
+      }
+    }
+  }
+
   private struct ValidatedRequest {
     let definition: CommandDefinition
     let descriptor: WebCapabilityDescriptor
@@ -464,13 +504,21 @@ public final class CLIWebCapabilityGateway: WebCapabilityServing,
   private var consumedPlans: [String: Date] = [:]
   private var activeReportStreams = 0
   private let testBeforeExecution: (@Sendable () async -> Void)?
+  private let readLockTimeout: TimeInterval
 
   public init() {
     testBeforeExecution = nil
+    readLockTimeout = 2
   }
 
   init(testBeforeExecution: @escaping @Sendable () async -> Void) {
     self.testBeforeExecution = testBeforeExecution
+    readLockTimeout = 2
+  }
+
+  init(readLockTimeout: TimeInterval) {
+    testBeforeExecution = nil
+    self.readLockTimeout = readLockTimeout
   }
 
   public func descriptors(
@@ -488,33 +536,34 @@ public final class CLIWebCapabilityGateway: WebCapabilityServing,
       let field = definition.fields.first(where: { $0.id == request.fieldID })
     else { throw WebCapabilityError.invalidField(request.fieldID) }
     if field.completion == .filesystemPath { return [] }
-    let configuration = try ConfigurationStore.load(from: context.layout.configurationURL)
-    let worldID = try resolvedWorldID(
-      request.exactWorldID,
-      fields: request.fields,
-      definition: definition,
-      context: context,
-      required: false
-    )
-    if field.completion == .worldID {
-      return try exactWorldCompletionValues(context: context, configuration: configuration)
+    return try withReadContext(context, acquisitionTimeout: readLockTimeout) { readContext in
+      let configuration = try readContext.configuration()
+      let worldID = try resolvedWorldID(
+        request.exactWorldID,
+        fields: request.fields,
+        definition: definition,
+        readContext: readContext,
+        required: false
+      )
+      if field.completion == .worldID {
+        return try exactWorldCompletionValues(
+          readContext: readContext,
+          configuration: configuration
+        )
         .filter {
           request.source.isEmpty || $0.label.localizedCaseInsensitiveContains(request.source)
             || $0.value.hasPrefix(request.source.lowercased())
         }
         .prefix(configuration.console.maximumSuggestions)
         .map { $0 }
-    }
-    let globals = CommandGlobalOptions(
-      configurationPath: context.layout.configurationURL.path,
-      worldID: worldID,
-      outputMode: .human,
-      colorMode: .never
-    )
-    return MikroKhorosPathContext.$canonicalRootOverride.withValue(
-      context.layout.canonicalRoot
-    ) {
-      CompletionResolver.values(
+      }
+      let globals = CommandGlobalOptions(
+        configurationPath: context.layout.configurationURL.path,
+        worldID: worldID,
+        outputMode: .human,
+        colorMode: .never
+      )
+      return CompletionResolver.values(
         for: field.completion,
         globals: globals,
         configuration: configuration,
@@ -535,8 +584,15 @@ public final class CLIWebCapabilityGateway: WebCapabilityServing,
     guard beginExecution() else { throw WebCapabilityError.busy }
     defer { finishExecution() }
     await waitForTestExecutionReservation()
-    let validated = try validate(request, context: context)
-    try validateBrowserManagementPathInputs(validated, context: context)
+    // Validation and management-contract inspection are one short read
+    // transaction. Release it before command execution acquires the mutation
+    // lock; a prepared browser request must never retain a read lock across
+    // product interaction or a transaction boundary.
+    let validated = try withReadContext(context) { readContext in
+      let validated = try validate(request, readContext: readContext, context: context)
+      try validateBrowserManagementPathInputs(validated, readContext: readContext)
+      return validated
+    }
     switch validated.descriptor.interaction {
     case .confirmation, .reportStream:
       throw WebCapabilityError.wrongInteraction
@@ -560,13 +616,14 @@ public final class CLIWebCapabilityGateway: WebCapabilityServing,
     _ request: WebCapabilityRequest,
     in context: WebCapabilityContext
   ) async throws -> WebCapabilityPlan {
-    let (validated, stateFingerprint) = try withLockedProductState(context: context) {
-      let validated = try validate(request, context: context)
+    let (validated, stateFingerprint) = try withReadContext(context) { readContext in
+      let validated = try validate(request, readContext: readContext, context: context)
       guard validated.descriptor.interaction == .confirmation else {
         throw WebCapabilityError.wrongInteraction
       }
       guard validated.secret == nil else { throw WebCapabilityError.secretNotAllowed }
-      return (validated, try WebProductStateFingerprint.capture(layout: context.layout))
+      let fingerprint = try WebProductStateFingerprint.capture(layout: context.layout)
+      return (validated, fingerprint)
     }
     let planID = randomIdentity()
     let expiresAt = Date().addingTimeInterval(Self.planLifetime)
@@ -617,7 +674,9 @@ public final class CLIWebCapabilityGateway: WebCapabilityServing,
       exactWorldID: stored.request.exactWorldID,
       secret: nil
     )
-    try validateBrowserManagementPathInputs(committed, context: context)
+    try withReadContext(context, acquisitionTimeout: readLockTimeout) { readContext in
+      try validateBrowserManagementPathInputs(committed, readContext: readContext)
+    }
     return await executeValidated(
       committed,
       context: context,
@@ -629,7 +688,9 @@ public final class CLIWebCapabilityGateway: WebCapabilityServing,
     _ request: WebCapabilityRequest,
     in context: WebCapabilityContext
   ) async throws -> AsyncThrowingStream<String, Error> {
-    let validated = try validate(request, context: context)
+    let validated = try withReadContext(context) { readContext in
+      try validate(request, readContext: readContext, context: context)
+    }
     guard validated.descriptor.interaction == .reportStream else {
       throw WebCapabilityError.wrongInteraction
     }
@@ -644,41 +705,43 @@ public final class CLIWebCapabilityGateway: WebCapabilityServing,
       exactWorldID: validated.exactWorldID,
       secret: nil
     )
-    return AsyncThrowingStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
-      let task = Task { [self] in
-        defer { finishReportStream() }
-        var previous: String?
-        do {
-          while !Task.isCancelled {
-            guard self.beginExecution() else {
-              try await Task.sleep(for: .milliseconds(200))
-              continue
-            }
-            let result = await self.executeValidated(listRequest, context: context)
-            self.finishExecution()
-            guard result.accepted else {
-              throw WebCapabilityError.unavailable
-            }
-            let snapshot = result.standardOutput
-            if snapshot != previous {
-              continuation.yield((previous == nil ? "" : "\n--- reports updated ---\n") + snapshot)
-              previous = snapshot
-            }
-            try await Task.sleep(for: .milliseconds(500))
+    let reservation = ReportStreamReservation(owner: self)
+    let state = ReportStreamState()
+    // The unfolding closure executes in the caller's iterator task. This
+    // keeps command work inside the server request tracker instead of
+    // launching an unstructured producer that shutdown cannot join.
+    return AsyncThrowingStream(unfolding: { [self, reservation, state] in
+      do {
+        while !Task.isCancelled {
+          guard self.beginExecution() else {
+            try await Task.sleep(for: .milliseconds(200))
+            continue
           }
-          continuation.finish()
-        } catch is CancellationError {
-          continuation.finish()
-        } catch {
-          continuation.finish(throwing: error)
+          let result = await self.executeValidated(listRequest, context: context)
+          self.finishExecution()
+          guard result.accepted else {
+            throw WebCapabilityError.unavailable
+          }
+          if let output = state.changedOutput(result.standardOutput) {
+            return output
+          }
+          try await Task.sleep(for: .milliseconds(500))
         }
+        reservation.finish()
+        return nil
+      } catch is CancellationError {
+        reservation.finish()
+        return nil
+      } catch {
+        reservation.finish()
+        throw error
       }
-      continuation.onTermination = { @Sendable _ in task.cancel() }
-    }
+    })
   }
 
   private func validate(
     _ request: WebCapabilityRequest,
+    readContext: ProductReadContext,
     context: WebCapabilityContext
   ) throws -> ValidatedRequest {
     guard request.sessionID == nil || request.sessionID == context.sessionID else {
@@ -755,7 +818,7 @@ public final class CLIWebCapabilityGateway: WebCapabilityServing,
       request.exactWorldID,
       fields: normalized,
       definition: definition,
-      context: context,
+      readContext: readContext,
       required: requiredWorld
     )
     if descriptor.scope == .global, request.exactWorldID != nil {
@@ -782,12 +845,12 @@ public final class CLIWebCapabilityGateway: WebCapabilityServing,
   /// through to the CLI.
   private func validateBrowserManagementPathInputs(
     _ request: ValidatedRequest,
-    context: WebCapabilityContext
+    readContext: ProductReadContext
   ) throws {
     switch request.definition.kind {
     case .inventoryConfigure:
       guard let sourceID = request.fields["inventory-id"]?.last else { return }
-      let contract = try inventoryManagementContract(sourceID: sourceID, context: context)
+      let contract = try inventoryManagementContract(sourceID: sourceID, readContext: readContext)
       let pathFieldIDs = Set(contract.fields.lazy.filter { $0.kind == "path" }.map(\.id))
       try rejectBrowserPathAssignments(
         request.fields["set"] ?? [],
@@ -803,7 +866,7 @@ public final class CLIWebCapabilityGateway: WebCapabilityServing,
       guard let sourceID = request.fields["inventory-id"]?.last,
         let actionID = request.fields["action"]?.last
       else { return }
-      let contract = try inventoryManagementContract(sourceID: sourceID, context: context)
+      let contract = try inventoryManagementContract(sourceID: sourceID, readContext: readContext)
       try rejectBrowserUnsafeManagementContract(contract, fieldID: "action")
       guard contract.actions.contains(where: { $0.id == actionID }) else { return }
     case .worldObjectActionRun:
@@ -814,7 +877,7 @@ public final class CLIWebCapabilityGateway: WebCapabilityServing,
       let contract = try worldManagementContract(
         worldID: worldID,
         objectID: objectID,
-        context: context
+        readContext: readContext
       )
       try rejectBrowserUnsafeManagementContract(contract, fieldID: "action")
       guard contract.actions.contains(where: { $0.id == actionID }) else { return }
@@ -822,7 +885,7 @@ public final class CLIWebCapabilityGateway: WebCapabilityServing,
       guard let sourceID = request.fields["inventory-id"]?.last,
         let viewID = request.fields["view"]?.last
       else { return }
-      let contract = try inventoryManagementContract(sourceID: sourceID, context: context)
+      let contract = try inventoryManagementContract(sourceID: sourceID, readContext: readContext)
       try rejectBrowserUnsafeManagementContract(contract, fieldID: "view")
       try rejectBrowserConfigurationView(
         contract.views.first(where: { $0.id == viewID }),
@@ -836,7 +899,7 @@ public final class CLIWebCapabilityGateway: WebCapabilityServing,
       let contract = try worldManagementContract(
         worldID: worldID,
         objectID: objectID,
-        context: context
+        readContext: readContext
       )
       try rejectBrowserUnsafeManagementContract(contract, fieldID: "view")
       try rejectBrowserConfigurationView(
@@ -850,9 +913,11 @@ public final class CLIWebCapabilityGateway: WebCapabilityServing,
 
   private func inventoryManagementContract(
     sourceID: String,
-    context: WebCapabilityContext
+    readContext: ProductReadContext
   ) throws -> NativeManagementContract {
-    let snapshot = try WebProjectionService(layout: context.layout).inventory()
+    let snapshot = try WebProjectionService(layout: readContext.layout).inventory(
+      readContext: readContext
+    )
     guard let source = snapshot.sources.first(where: { $0.id == sourceID }) else {
       throw WebCapabilityError.unavailable
     }
@@ -862,11 +927,12 @@ public final class CLIWebCapabilityGateway: WebCapabilityServing,
   private func worldManagementContract(
     worldID: String,
     objectID: String,
-    context: WebCapabilityContext
+    readContext: ProductReadContext
   ) throws -> NativeManagementContract {
-    let snapshot = try WorldProjectionService(layout: context.layout).objectSnapshot(
+    let snapshot = try WorldProjectionService(layout: readContext.layout).objectSnapshot(
       world: worldID,
-      object: objectID
+      object: objectID,
+      readContext: readContext
     )
     guard let interface = snapshot.interface,
       case .object(let wrapper) = interface,
@@ -949,7 +1015,7 @@ public final class CLIWebCapabilityGateway: WebCapabilityServing,
     _ supplied: String?,
     fields: [String: [String]],
     definition: CommandDefinition,
-    context: WebCapabilityContext,
+    readContext: ProductReadContext,
     required: Bool
   ) throws -> String? {
     if let supplied, let fieldWorld = fields["world"]?.last, supplied != fieldWorld {
@@ -963,11 +1029,7 @@ public final class CLIWebCapabilityGateway: WebCapabilityServing,
     guard InventoryIdentity.isValid(candidate), candidate == candidate.lowercased() else {
       throw WebCapabilityError.invalidWorldContext
     }
-    let configuration = try ConfigurationStore.load(from: context.layout.configurationURL)
-    let catalog = try WorldCatalogStore(
-      url: context.layout.catalogURL,
-      maximumBytes: configuration.runtime.maximumWorldBytes
-    )
+    let catalog = try readContext.catalog()
     guard catalog.document.worlds.contains(where: { $0.id == candidate }) else {
       throw WebCapabilityError.invalidWorldContext
     }
@@ -1146,13 +1208,10 @@ public final class CLIWebCapabilityGateway: WebCapabilityServing,
   }
 
   private func exactWorldCompletionValues(
-    context: WebCapabilityContext,
+    readContext: ProductReadContext,
     configuration: RuntimeConfiguration
   ) throws -> [WebCapabilityCompletionValue] {
-    let catalog = try WorldCatalogStore(
-      url: context.layout.catalogURL,
-      maximumBytes: configuration.runtime.maximumWorldBytes
-    )
+    let catalog = try readContext.catalog()
     return catalog.document.worlds.sorted {
       $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
     }
@@ -1231,22 +1290,39 @@ public final class CLIWebCapabilityGateway: WebCapabilityServing,
   private func productStateFingerprint(
     context: WebCapabilityContext
   ) throws -> String {
-    try withLockedProductState(context: context) {
+    try withReadContext(context, acquisitionTimeout: readLockTimeout) { _ in
       try WebProductStateFingerprint.capture(layout: context.layout)
     }
   }
 
-  private func withLockedProductState<Value>(
-    context: WebCapabilityContext,
-    _ body: () throws -> Value
+  private func withReadContext<Value>(
+    _ context: WebCapabilityContext,
+    acquisitionTimeout: TimeInterval? = nil,
+    _ body: (ProductReadContext) throws -> Value
   ) throws -> Value {
-    let productLock = try ProductStateLock(root: context.layout.canonicalRoot)
-    defer { withExtendedLifetime(productLock) {} }
-    return try MikroKhorosPathContext.$canonicalRootOverride.withValue(
-      context.layout.canonicalRoot
-    ) {
-      try ProductStateTransaction.recoverPending()
-      return try body()
+    do {
+      let readContext = try ProductReadContext(
+        layout: context.layout,
+        acquisitionTimeout: acquisitionTimeout ?? readLockTimeout
+      )
+      return try readContext.withCanonicalRoot {
+        try body(readContext)
+      }
+    } catch let error as WebProjectionFailure {
+      switch error {
+      case .productBusy:
+        throw WebCapabilityError.productBusy
+      case .notInitialized, .invalidRequiredState, .missingRequiredResource,
+        .internalFailure:
+        throw WebCapabilityError.unavailable
+      }
+    } catch let error as WebCapabilityError {
+      throw error
+    } catch {
+      // Keep unexpected persistence/runtime failures inside the capability
+      // boundary. The transport may expose only the stable unavailable code;
+      // the detailed cause belongs in the host diagnostic.
+      throw WebCapabilityError.unavailable
     }
   }
 

@@ -329,7 +329,22 @@ extension CommandExecutor {
         let configurationURL =
           configurationPath.map { URL(fileURLWithPath: $0) }
           ?? ConfigurationStore.defaultURL
+        let webResourceDiagnostic =
+          (webHost as? any WebResourceDiagnosing)?.webResourceDiagnostic()
+          ?? .unavailable
         if parsed.kind == .web {
+          // The interactive console already owns terminal input and its
+          // command queue.  A foreground web host has a separate process
+          // signal owner and must not be started from that queue; doing so
+          // would leave two independent lifecycles competing for one
+          // terminal.  Direct `khoros web` invocations still use the normal
+          // StandardCommandIO path and remain valid.
+          if io is ConsoleCommandIO {
+            throw MikroKhorosError.runtime(
+              "web.interactive_rejected",
+              "run `khoros web` as its own terminal command; the interactive console cannot own a foreground web host"
+            )
+          }
           let explicitPort = try arguments.value(for: "--port")
           let useAvailablePort = arguments.flag("--available-port")
           try arguments.requireEmpty()
@@ -365,17 +380,29 @@ extension CommandExecutor {
             portSelection: portSelection
           )
           do {
-            try await webHost.serve(request) { launchURL in
+            let lifecycle = ForegroundWebLifecycle(
+              webHost: webHost,
+              onStopping: {
+                io.writeStandardOutput("web: stopping…\n")
+              }
+            )
+            let result = try await lifecycle.run(request) { launchURL in
               print(launchURL.absoluteString)
               if let port = launchURL.port {
                 print("web: ready on http://127.0.0.1:\(port)/")
               }
               print("web: open the launch link above; stop with Ctrl-C")
             }
+            return result.exitStatus
+          } catch WebTerminationSignalSourceError.installationFailed {
+            throw MikroKhorosError.runtime(
+              "web.signal_install_failed",
+              "the foreground web command could not install its termination handler",
+              suggestions: ["run `khoros web` again from a terminal with signal support"]
+            )
           } catch let error as WebServingError {
             throw webServingFailure(error)
           }
-          return 0
         }
         if CommandExecutor.route(for: parsed.kind) == .adapters {
           try arguments.requireEmpty()
@@ -499,7 +526,8 @@ extension CommandExecutor {
             configuration: configuration,
             configurationURL: configurationURL,
             worlds: worlds,
-            treasuryAuthority: treasuryAuthority
+            treasuryAuthority: treasuryAuthority,
+            webResources: webResourceDiagnostic
           )
           withExtendedLifetime(stateLock) {}
           return 0
@@ -588,7 +616,8 @@ extension CommandExecutor {
             configurationURL: configurationURL,
             worldURL: concreteWorldURL,
             worlds: worlds,
-            treasuryAuthority: treasuryAuthority
+            treasuryAuthority: treasuryAuthority,
+            webResources: webResourceDiagnostic
           )
         case .agentCreate, .agentList, .agentShow, .agentConfigure, .agentAdd, .agentRemove,
           .agentProfileSet, .agentProfileClear, .agentRetry:
@@ -699,6 +728,15 @@ extension CommandExecutor {
           "use `khoros web --available-port` to let the operating system choose",
         ]
       )
+    case .invalidInstallation:
+      return .runtime(
+        "web.installation_invalid",
+        "the installed Web resources are missing, incomplete, or incompatible with this khoros binary",
+        suggestions: [
+          "reinstall mikrokhoros so the executable and resource bundles are replaced together",
+          "run `khoros doctor` to confirm the Web resource contract",
+        ]
+      )
     case .portUnavailable(let port, let listener):
       let message: String
       let suggestions: [String]
@@ -727,6 +765,19 @@ extension CommandExecutor {
           "port": String(port),
         ],
         suggestions: suggestions
+      )
+    case .portReleasing(let port):
+      return .runtime(
+        "web.port_releasing",
+        "port \(port) is still being released by a recently stopped local service",
+        details: [
+          "address": "127.0.0.1",
+          "port": String(port),
+        ],
+        suggestions: [
+          "wait briefly and retry the same command",
+          "use `khoros web --available-port` to let the operating system choose",
+        ]
       )
     case .bindFailed:
       return .runtime(
@@ -870,7 +921,8 @@ extension CommandExecutor {
     configurationURL: URL,
     worldURL: URL,
     worlds: WorldCatalogStore,
-    treasuryAuthority: TreasuryAuthorityState
+    treasuryAuthority: TreasuryAuthorityState,
+    webResources: WebResourceDiagnostic
   ) throws {
     try runtime.configuration.validate()
     try agents.validateStorage()
@@ -973,6 +1025,7 @@ extension CommandExecutor {
     print("agent_catalog:")
     print("  path: \(CLI.scalar(agents.url.path))")
     print("  agents: \(agents.allAgents().count)")
+    printWebResourceDiagnostic(webResources)
     if warnings.isEmpty {
       print("warnings: []")
     } else {
@@ -987,7 +1040,8 @@ extension CommandExecutor {
     configuration: RuntimeConfiguration,
     configurationURL: URL,
     worlds: WorldCatalogStore,
-    treasuryAuthority: TreasuryAuthorityState
+    treasuryAuthority: TreasuryAuthorityState,
+    webResources: WebResourceDiagnostic
   ) throws {
     try configuration.validate()
     try agents.validateStorage()
@@ -1025,12 +1079,19 @@ extension CommandExecutor {
     print("  path: \(CLI.scalar(inventory.url.path))")
     print("  packages: \(inventory.installedPackages.count)")
     print("  objects: \(inventory.allInventoryObjects(includeDeleted: true).count)")
+    printWebResourceDiagnostic(webResources)
     if warnings.isEmpty {
       print("warnings: []")
     } else {
       print("warnings:")
       for warning in warnings { print("  - \(CLI.scalar(warning))") }
     }
+  }
+
+  private static func printWebResourceDiagnostic(_ diagnostic: WebResourceDiagnostic) {
+    print("web:")
+    print("  resources: \(diagnostic.compatibility.rawValue)")
+    print("  contract_version: \(diagnostic.contractVersion.map(String.init) ?? "null")")
   }
 
   /// Validates every managed world and all global references without relying on

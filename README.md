@@ -257,22 +257,31 @@ loopback port without fallback; `--available-port` is the only mode that asks th
 operating system to choose an available port atomically. The command prints one
 short-lived launch URL. Open that exact URL in a local browser; aliases such as
 `localhost`, a changed port, and forwarded Host values are rejected. The host remains
-attached to the command; stop it with Ctrl-C. It does not open a browser
-automatically. When no world exists, open the custom World menu and choose `Create
-new world`; the committed bare world becomes current and opens at its exact route.
+attached to the command; stop it with Ctrl-C and wait for the command to exit before
+starting it again. A graceful stop closes the listener and drains bounded
+in-flight work; it does not open a browser automatically. When no world exists, open
+the custom World menu and choose `Create new world`; the committed bare world becomes
+current and opens at its exact route.
 If an exact port is occupied, mikrokhoros does not silently move: a known
 mikrokhoros Web listener directs you to the launch URL printed by its terminal, and
 an unknown local listener directs you to choose `--port` or `--available-port`.
 The listener marker is diagnostic only and never attaches to or authorizes another
-process.
+process. The fixed-port host deliberately does not enable cross-process socket
+address reuse. If a just-stopped process is still releasing an exact port, the
+command reports `web.port_releasing` after a bounded same-port retry; wait briefly
+and retry, or choose `--available-port` when a different port is acceptable.
 
 After the launch exchange, the browser may reload or bookmark an exact web
 route on that same `127.0.0.1:<port>` authority, including `?view=inventory` and
 exact World route hints. The initial fragment launch still establishes the session;
-opening a route in a browser without that session requires reopening the printed
-launch URL. A generic `{"error":"request_rejected"}` response is reserved for a
-request whose route shape or authority failed the local boundary; first verify the
-exact printed `127.0.0.1:<port>` authority and a canonical route.
+the fragment is short-lived and single-use, so always use the newest complete launch
+URL after restarting the host. Opening a route in a browser without a valid session
+shows a session recovery message rather than a projection failure. A generic
+`{"error":"request_rejected"}` response is reserved for a request whose route,
+authority, or session failed the local boundary; first verify the exact printed
+`127.0.0.1:<port>` authority and a canonical route. Authenticated operational errors
+include a bounded error code and request ID, which can be paired with the redacted
+terminal diagnostic without exposing product data.
 
 ## Platforms
 
@@ -295,9 +304,24 @@ From a checkout:
 make install
 ```
 
-The installer builds a release executable and copies it to `~/.local/bin/khoros`.
-Set `KHOROS_INSTALL_ROOT` to choose another prefix. `make uninstall` removes only
-the executable and preserves product data.
+The installer builds a release executable and stages it with every SwiftPM runtime
+resource bundle required by the native Web host, then installs the set beside
+`~/.local/bin/khoros`. It writes the ownership manifest
+`~/.local/bin/.khoros-install-manifest` as the uninstall authority. Replacement is
+staged on the destination filesystem and rolls back the previous executable and
+owned bundles if a copy or rename fails. When a prior manifest exists, an existing
+bundle not listed by it is treated as user-owned and is not overwritten. A legacy
+installation without a manifest is upgraded only when none of the current bundle
+names already exists beside the legacy executable. If a same-named bundle is
+present, the installer stops because ownership cannot be proven; move it aside after
+verifying ownership and rerun the installer, or choose a new install prefix. Set
+`KHOROS_INSTALL_ROOT` to choose another prefix.
+
+`make uninstall` reads that manifest and removes only the installed `khoros`
+executable and the resource bundles it owns. Unrelated files and unmanifested
+bundles in the same `bin` directory are preserved. A pre-manifest installation
+removes only its legacy executable and leaves adjacent bundles for manual review;
+product data under `MIKROKHOROS_HOME` is always preserved.
 
 Add the per-user binary directory to your shell. For zsh, place this line in
 `~/.zshrc`; for bash, place it in `~/.bashrc`:
@@ -317,11 +341,74 @@ khoros --help
 From PowerShell:
 
 ```powershell
-swift build -c release
-$bin = Join-Path $env:LOCALAPPDATA "MikroKhoros\bin"
-New-Item -ItemType Directory -Force -Path $bin | Out-Null
-$release = swift build -c release --show-bin-path
-Copy-Item (Join-Path $release "khoros.exe") (Join-Path $bin "khoros.exe") -Force
+$env:KHOROS_INSTALL_ROOT = Join-Path $env:LOCALAPPDATA "mikrokhoros"
+Set-Location <path-to-mikrokhoros-checkout>
+& .\scripts\install.ps1
+
+# Start a new PowerShell window after installation, then verify:
+khoros --help
+```
+
+The PowerShell installer uses the same `.khoros-install-manifest` format as the
+macOS/Linux installer. It stages `khoros.exe` and every adjacent SwiftPM `.bundle`
+before replacing the previous owned set, and refuses to overwrite a bundle claimed
+by neither the previous manifest nor the current release. A manifest-free legacy
+installation also stops when a current bundle name already exists, because no
+ownership record proves that bundle belongs to mikrokhoros; move it aside after
+verifying ownership and rerun the installer. To remove the Windows
+installation while preserving product data and unrelated files:
+
+```powershell
+Set-Location <path-to-mikrokhoros-checkout>
+& .\scripts\uninstall.ps1
+```
+
+If the execution policy blocks repository scripts, run the same command through a
+trusted, one-time process policy rather than changing the machine policy:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1
+```
+
+The Windows scripts expect Swift 6.1+ and the normal SwiftPM release output. They
+do not invoke a shell from the installed product; the scripts are developer-side
+installation automation only.
+
+For a manual installation, copy the executable and all `*.bundle` directories from
+`swift build -c release --show-bin-path` together and write the same manifest beside
+`khoros.exe`:
+
+```text
+# mikrokhoros-install-manifest-v1
+executable khoros.exe
+bundle <SwiftPM bundle name>
+```
+
+The manifest accepts an optional UTF-8 BOM only at the start of the file, empty
+lines, and either LF or CRLF line endings. Non-empty records use exactly one ASCII
+space between fields, with no leading or trailing whitespace; keywords and names
+are case-sensitive. The executable record is `khoros` on macOS/Linux and
+`khoros.exe` on Windows.
+
+Do not copy only `khoros.exe`: the Web resource bundle is required for a complete
+installed browser surface.
+
+The Web resource bundle contains a contract manifest with the API contract version
+and SHA-256 hashes of every required browser-shell dependency, including scripts,
+markup, styles, fonts, and icons. The native host validates
+that manifest before it reports `web: ready`; a missing, incomplete, or mismatched
+bundle fails startup with `web.installation_invalid`. `khoros doctor` reports the
+same path-free Web-resource compatibility state and contract version.
+
+The previous PATH setup remains valid:
+
+```powershell
+$installRoot = if ($env:KHOROS_INSTALL_ROOT) {
+  $env:KHOROS_INSTALL_ROOT
+} else {
+  Join-Path $env:LOCALAPPDATA "mikrokhoros"
+}
+$bin = Join-Path $installRoot "bin"
 $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
 if (($userPath -split ";") -notcontains $bin) {
   $nextPath = if ($userPath) { "$userPath;$bin" } else { $bin }
@@ -329,9 +416,9 @@ if (($userPath -split ";") -notcontains $bin) {
 }
 ```
 
-Open a new PowerShell window and run `khoros --help`. For a guided first path after
-installation, read [Operating mikrokhoros](docs/human-guide.md) or begin the
-[hands-on tours](docs/tours/README.md).
+The snippet computes `$bin` from `KHOROS_INSTALL_ROOT` or the default user install
+root. For a guided first path after installation, read [Operating mikrokhoros](docs/human-guide.md)
+or begin the [hands-on tours](docs/tours/README.md).
 
 ## Choose your path
 
