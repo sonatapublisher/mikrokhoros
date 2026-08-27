@@ -2,7 +2,7 @@
   "schema_version": 1,
   "contract_version": 1,
   "assets": {
-    "app.js": "61db44afea249719d8e1c0a2632dcbc1d2944df43639b705b4bae6290e0c72e7",
+    "app.js": "52d3887588263acd58ae89681d29696e7216ff90bc417f22b66954cbc3ad4a4d",
     "google-sans-flex-latin-ext.woff2": "d4cb271638d97c08301098b629bb7dc4e216b09cfe4b8dfae368bfa99412b3e2",
     "google-sans-flex-latin.woff2": "fa677db111b6e8c5db7c0ce6d5aec1f45e3a98fa25fd3fc75b39b4c5987bac58",
     "google-sans-flex-vietnamese.woff2": "88d3e82ce4da4f50d41cb3dceac2e4a5c211874449045cd7e3a114bbebe949a5",

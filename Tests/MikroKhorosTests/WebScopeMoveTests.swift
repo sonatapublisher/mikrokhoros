@@ -174,6 +174,7 @@ final class WebScopeMoveTests: XCTestCase {
     let asset = try XCTUnwrap(WebAssetStore().asset(for: "/app.js"))
     let source = try XCTUnwrap(String(data: asset.data, encoding: .utf8))
     XCTAssertTrue(source.contains("/api/v1/inventory/scope-move"))
+    XCTAssertTrue(source.contains("\"worldID\", \"worldTemplateID\", \"inventoryScope\""))
     XCTAssertTrue(source.contains("Confirm first"))
     XCTAssertTrue(source.contains("Final confirmation unlocks in"))
     XCTAssertTrue(source.contains("General"))

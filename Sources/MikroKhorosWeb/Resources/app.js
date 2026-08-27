@@ -4206,7 +4206,7 @@ function normalizedCapability(raw) {
   const completions = new Set([
     "none", "choices", "file-or-url", "configurationKey", "adapterID", "agentID", "inventoryID",
     "inventoryFolderID", "packageID", "worldObjectID", "merchantID", "notificationID", "reportID", "restockRuleID",
-    "worldID", "worldTemplateID",
+    "worldID", "worldTemplateID", "inventoryScope",
   ]);
   const cardinalities = new Set(["required", "optional", "repeated", "requiredRepeated"]);
   const historyPolicies = new Set(["store", "omit"]);

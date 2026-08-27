@@ -153,6 +153,42 @@ test.describe("local Web reliability contract", () => {
     await expect(page.locator("#worldCommandInput")).toBeDisabled();
   });
 
+  test("accepts the canonical Inventory scope completion from the capability catalog", async ({ page, host }) => {
+    host.setRoute("capabilities", {
+      body: {
+        capabilities: [{
+          id: "inventoryMove",
+          command: "inventory move",
+          summary: "Move one Inventory object between General and a World.",
+          view: "inventory",
+          section: "Sources",
+          scope: "global",
+          mode: "form",
+          enabled: false,
+          fields: [{
+            id: "to",
+            label: "destination scope",
+            help: "Choose General or an existing World.",
+            syntax: "option --to",
+            cardinality: "required",
+            completion: "inventoryScope",
+            historyPolicy: "store",
+            choices: [],
+            kind: "autocomplete",
+            control: "autocomplete",
+          }],
+          refreshTargets: ["inventory"],
+          successTestID: "web-inventory-move-success",
+          failureTestID: "web-inventory-move-failure",
+        }],
+      },
+    });
+    await page.goto(host.url());
+
+    await expect(page.locator("#globalWebState")).toBeHidden();
+    await expect(page.locator("#worldCommandInput")).toBeEnabled();
+  });
+
   test("treats malformed World JSON as a global contract mismatch", async ({ page, host }) => {
     host.setRoute("world", { body: "{malformed" });
     await page.goto(host.url());
