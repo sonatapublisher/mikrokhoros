@@ -262,6 +262,8 @@ public final class AgentSession {
   public let agent: Agent
   private let interpreter: ActionInterpreter
   public private(set) var history: [AIConversationMessage]
+  public private(set) var providerContinuation: AIProviderContinuation?
+  public private(set) var workingDirectory: String
   private var historyCharacterLimit: Int
 
   public var maximumHistoryCharacters: Int {
@@ -278,12 +280,17 @@ public final class AgentSession {
     harness: Harness,
     agent: Agent,
     history: [AIConversationMessage] = [],
+    providerContinuation: AIProviderContinuation? = nil,
+    workingDirectory: String = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+      .resolvingSymlinksInPath().standardizedFileURL.path,
     maximumHistoryCharacters: Int? = nil
   ) {
     self.harness = harness
     self.agent = agent
     self.interpreter = ActionInterpreter(harness: harness)
     self.history = history
+    self.providerContinuation = providerContinuation
+    self.workingDirectory = workingDirectory
     self.historyCharacterLimit = min(
       max(0, maximumHistoryCharacters ?? harness.limits.maximumModelHistoryCharacters),
       harness.limits.maximumModelHistoryCharacters
@@ -552,13 +559,23 @@ public final class AgentSession {
       agent.pendingBroadcasts.insert(contentsOf: broadcasts, at: 0)
       throw error
     }
-    let response: String
+    let completion: AICompletionResult
     do {
-      response = try await client.complete(profile: profile, request: request, history: history)
+      completion = try await client.complete(
+        AICompletionInvocation(
+          profile: profile,
+          request: request,
+          history: history,
+          continuation: providerContinuation,
+          workingDirectory: workingDirectory
+        )
+      )
     } catch {
+      providerContinuation = nil
       agent.pendingBroadcasts.insert(contentsOf: broadcasts, at: 0)
       throw error
     }
+    let response = completion.assistantText
     let turn: AgentTurn
     var responseAccepted = false
     do {
@@ -600,9 +617,32 @@ public final class AgentSession {
     // acceptance, and model-history persistence all succeeded.  Failed
     // provider transport and rejected output leave the unread event retryable.
     if responseAccepted {
+      providerContinuation = completion.continuation
       acknowledgeDeliveredBroadcasts(broadcasts)
+    } else {
+      providerContinuation = nil
+      restorePendingBroadcasts(broadcasts)
     }
     return turn
+  }
+
+  public func invalidateProviderContinuation() {
+    providerContinuation = nil
+  }
+
+  /// Updates the provider execution identity before a request is submitted.
+  /// A native session is valid only for the exact profile and canonical
+  /// working directory that created it.
+  public func configureProvider(profile: AIProfile?, workingDirectory: String) {
+    let identityChanged =
+      self.workingDirectory != workingDirectory
+      || providerContinuation.map {
+        guard let profile else { return true }
+        return $0.profileID != profile.id || $0.adapterID != profile.adapterID
+      } == true
+    if identityChanged { providerContinuation = nil }
+    self.workingDirectory = workingDirectory
+    if profile == nil { providerContinuation = nil }
   }
 
   private func restorePendingBroadcasts(_ events: [AgentBroadcastEvent]) {

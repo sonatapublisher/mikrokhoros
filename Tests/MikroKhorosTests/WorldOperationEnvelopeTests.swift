@@ -184,11 +184,11 @@ final class WorldOperationEnvelopeTests: XCTestCase {
     XCTAssertThrowsError(try JSONEncoder().encode(envelope))
   }
 
-  func testWorldSchemaSevenRequiresVersionedFieldsAndRejectsRetiredKeys() throws {
+  func testWorldSchemaEightRequiresVersionedFieldsAndRejectsRetiredKeys() throws {
     var value = try XCTUnwrap(
       try JSONSerialization.jsonObject(with: encodedDocument()) as? [String: Any]
     )
-    for version in [6, 8] {
+    for version in [6, 9] {
       value["schemaVersion"] = version
       XCTAssertThrowsError(
         try decodedDocument(JSONSerialization.data(withJSONObject: value))
@@ -226,7 +226,7 @@ final class WorldOperationEnvelopeTests: XCTestCase {
     )
   }
 
-  func testWorldStoreRejectsNonSchemaSevenWithoutCreatingAFile() throws {
+  func testWorldStoreRejectsNonCurrentSchemaWithoutCreatingAFile() throws {
     let directory = FileManager.default.temporaryDirectory
       .appendingPathComponent("mikrokhoros-world-schema-(UUID().uuidString)", isDirectory: true)
     let url = directory.appendingPathComponent("world.json")

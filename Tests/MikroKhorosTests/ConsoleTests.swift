@@ -744,6 +744,17 @@ final class ConsoleTests: XCTestCase {
     XCTAssertTrue(io.error.contains("world create"))
   }
 
+  func testForegroundWebCommandIsRejectedFromInteractiveConsoleQueue() async {
+    let io = ConsoleCommandIO(maximumInputCharacters: 1_024)
+
+    let status = await CommandExecutor.execute(arguments: ["web"], io: io)
+
+    XCTAssertEqual(status, 1)
+    let output = io.drainOutput()
+    XCTAssertTrue(output.contains("web.interactive_rejected"), output)
+    XCTAssertTrue(output.contains("own terminal command"), output)
+  }
+
   func testOrdinaryErrorContinuesWithTheNextQueuedCommand() async throws {
     let directory = temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: directory) }

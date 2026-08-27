@@ -158,9 +158,10 @@ public final class ProductReadContext {
       throw WebProjectionFailure.missingRequiredResource
     }
     do {
-      let value = try WorldStore.load(
+      let value = try WorldStore.loadMigratingIfNeeded(
         from: worldURL,
-        maximumBytes: configuration.runtime.maximumWorldBytes
+        maximumBytes: configuration.runtime.maximumWorldBytes,
+        root: layout.canonicalRoot
       )
       loadedWorldDocuments[worldID] = value
       return value
@@ -180,7 +181,8 @@ public final class ProductReadContext {
         document: document,
         configuration: try configuration(),
         inventory: try inventoryStore(),
-        treasuryAuthority: nil
+        treasuryAuthority: nil,
+        productRoot: layout.canonicalRoot
       )
     } catch {
       throw Self.classify(error, resource: layout.worldsDirectoryURL)

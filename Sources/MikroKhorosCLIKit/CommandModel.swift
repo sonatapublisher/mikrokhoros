@@ -628,16 +628,21 @@ public enum CommandCatalog {
         fields: [
           id("agent-id", .required, completion: .agentID),
           .option("--adapter", .required, completion: .adapterID),
-          .option("--model", .required),
+          .option("--model", default: .literal("default")),
           .option("--name"),
+          .option("--working-directory", completion: .filesystemPath),
           .option("--endpoint", history: privateText),
-          .option("--credential-env"),
+          .option("--credential-env", history: privateText),
           .option("--temperature"),
           .option("--max-output-tokens"),
           .option(
             "--reasoning",
-            completion: .choices(["none", "low", "medium", "high", "xhigh", "max"])
+            completion: .choices([
+              "default", "off", "none", "minimal", "low", "medium", "high", "xhigh", "max",
+              "ultra",
+            ])
           ),
+          .option("--service-tier"),
         ]
       )
     case .agentProfileClear:

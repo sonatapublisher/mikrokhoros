@@ -83,7 +83,9 @@ Higher-trust components are:
 - the canonical `ObjectLocationIndex` computed from registered containment, four
   holding roots, and agent backpacks;
 - credential versions stored outside model-visible and exportable data; and
-- capability grants captured by a concrete deployment.
+- capability grants captured by a concrete deployment; and
+- for a profile explicitly selected by the human, the installed coding CLI and its
+  existing login, configuration, tool-permission, and network policy.
 
 Untrusted structured data includes:
 
@@ -91,6 +93,8 @@ Untrusted structured data includes:
 - package files, package-declared management contracts, reports, and remote results;
 - Library documents and other fetched content;
 - provider output, earlier model-visible history, and compaction records;
+- coding-CLI status, progress, thought, tool-call, tool-result, permission, stderr,
+  and final-response streams before protocol validation;
 - configuration, agent-catalog, Inventory, credential-handle, and world files
   before validation;
 - wallet messages, requested funding text, wallet selectors, package/object names,
@@ -104,7 +108,9 @@ data. It is public protocol text, never a credential or authorization database.
 
 - `AgentModelRequest.system` contains the stable action and world contract.
 - `AgentModelRequest.input` contains a quoted event and current-state envelope.
-- Provider adapters preserve distinct message roles end to end.
+- HTTP message-provider adapters preserve distinct message roles end to end. A local
+  coding CLI receives a bounded escaped prompt envelope and does not provide an
+  equivalent provider-level system role.
 - Every request rebuilds the complete system contract, including requests made after
   history compaction.
 - The current user-role request is the only source of live state. Compaction emits a
@@ -131,6 +137,62 @@ copied from the system contract, the current request, or earlier provider-visibl
 user context. A match fails without reproducing it. This overlap test is defense in
 depth: fragmented, encoded, or paraphrased disclosure can evade exact comparison, so
 authorization never depends on it.
+
+## Local coding-CLI provider boundary
+
+Selecting a `local-cli` profile is an explicit trust decision. The runtime does not
+ask again on every turn. The coding CLI may use the human’s existing login, local
+configuration, tool permissions, subprocess capabilities, and adapter-defined network
+policy. Its tool loop executes before the world-action transaction and can change
+files in the effective working directory or contact remote services. Those operating-
+system and network effects are not part of the world journal and cannot be rolled
+back when final model text is later rejected or a world action fails.
+
+The provider engine narrows, but cannot remove, that external-process authority:
+
+- only a shipped or strictly decoded custom registry definition selects the
+  executable, prefix arguments, prompt delivery, wire parser, timeout, permission
+  policy, and session strategy;
+- the process runner passes a direct executable and argv to Swift Subprocess and
+  never invokes a shell, command interpreter, repository script, or browser-supplied
+  command template;
+- one resolved executable identity is reused for version, auth, model, capability,
+  and execution calls, preventing a probe/run path split;
+- probes run in a neutral temporary directory, are individually bounded, and expose
+  only bounded classification diagnostics rather than raw stderr, environment
+  values, prompts, or tool output;
+- a default coding workspace is isolated by exact world and agent ID and is owner-
+  private on POSIX; a custom working directory must already be absolute and is
+  canonicalized before spawn;
+- custom environment declarations map child variable names only to source variable
+  names. Literal values and missing source values are never serialized into the
+  custom definition or diagnostic;
+- structured output is framed incrementally with a 1 MiB frame bound. Thought,
+  progress, status, permission, tool calls, and tool results are discarded as action
+  candidates. Malformed, oversized, out-of-order, unknown, or unterminated streams
+  fail closed;
+- only bounded final assistant text enters `PromptSafety`, action parsing, exact
+  capability mediation, and the world transaction. Tool output that resembles a
+  world action is never executed;
+- stderr is retained only as a bounded 64 KiB tail for local error classification and
+  is never written to world state, model history, Web projection, or ordinary CLI
+  diagnostics; and
+- cancellation, inactivity, caller disconnect, and task cancellation share an
+  idempotent process-tree teardown. ACP sends `session/cancel` first; POSIX terminates
+  the dedicated process group and Windows terminates its kill-on-close Job Object.
+
+Native continuation IDs are opaque untrusted identifiers, limited to one line and
+512 characters. World schema 8 stores them only for real agents and only in the same
+atomic save as accepted history/action state. Profile or canonical-workspace changes,
+provider/protocol failure, rejected output, failed action, profile clearing, or
+concrete-world removal invalidates the continuation. Resume-not-found receives one
+cold retry with bounded history; auth, model, timeout, protocol, and tool failures do
+not retry, and there is no cross-adapter fallback.
+
+The legacy `role-separated-bridge` value is decode-only. It has no request encoder,
+HTTP client, or execution path. Existing profiles can be shown, cleared, and
+replaced, while invocation fails with `ai.profile_bridge_removed`; the runtime never
+silently converts one to direct CLI execution.
 
 ## Runtime mediation
 
@@ -397,10 +459,11 @@ future delivery without changing stored reports.
 - Configuration, agent-catalog, Inventory, console-history, and world documents are versioned,
   size-bounded, decoded into typed schemas, semantically validated, and atomically
   replaced after storage synchronization.
-- The current persistence contract is world schema 7, AgentStore schema 3, and
-  administrative snapshot schema 2. Coin/single-hand formats and all other versions
-  fail closed; there is no automatic migration, legacy import, or compatibility
-  conversion.
+- The current persistence contract is world schema 8, AgentStore schema 3, and
+  administrative snapshot schema 2. World schema 7 is upgraded under the product
+  lock and a recoverable transaction by adding an empty continuation map. Coin/
+  single-hand formats and world schemas older than 7 fail closed; there is no other
+  automatic migration, legacy import, or compatibility conversion.
 - The world catalog maps exact runtime IDs to managed files and owns the human
   current-world pointer. World paths are derived from those IDs; names, caller paths,
   and the process working directory never grant world authority.
@@ -500,10 +563,15 @@ bound. Only that typed address-in-use condition enters the retry path; permissio
 descriptor, invalid-address, and resource-exhaustion failures do not. A failure
 without a confirmed reachable listener returns bounded `web.port_releasing` guidance
 after the retry window and never discloses platform error details.
-The host does not invoke a shell or CLI subprocess, deserialize live domain
-objects into ordinary browser responses, or expose canonical filesystem paths or
-treasury key material. Ordinary projections omit credential handles, event journals,
-model histories, private object state, and administrative snapshots. Two deliberately
+The host does not invoke a shell, accept a browser-supplied executable path, argv,
+environment, working directory, or product root, deserialize live domain objects
+into ordinary browser responses, or expose canonical filesystem paths or treasury
+key material. Agent profile and retry capabilities may ask the canonical provider
+runtime to spawn the selected registry-owned coding CLI. Ordinary projections show
+only a safe executable basename, status, version, and bounded model metadata; they
+omit environment-reference names, canonical working directories, continuation IDs,
+stderr, credential handles, event journals, model histories, private object state,
+and administrative snapshots. Two deliberately
 private operations are explicit exceptions: `world inspect` reveals a bounded
 administrative snapshot in the current local tab, and `world export` downloads the
 private world journal. The export can contain histories, object private state, and

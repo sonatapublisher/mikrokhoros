@@ -5,6 +5,48 @@ runtime and the capabilities available in the current source tree.
 
 ## Unreleased
 
+### AI provider core
+
+- Coding-agent profiles now run through the native `local-cli` transport rather
+  than an HTTP bridge. One data-driven Swift engine owns executable resolution,
+  bounded concurrent diagnostics, direct-argv process execution, stream parsing,
+  cancellation, final-text extraction, and adapter-native continuation.
+- The shipped registry now contains 27 coding CLIs across Claude JSONL, generic JSON
+  event stream, Copilot JSONL, Qoder JSONL, ACP JSON-RPC, Pi RPC, DeepSeek Harness
+  profile JSONL, and plain-text protocols. Binary names and fallbacks include
+  `vela`, `traecli`, `qodercli`, `dsh`, `agy`, `openclaude`, `cbc`, `codewhale`,
+  `dsnix`, and `opencode-cli`.
+- `khoros adapters` now reports `not-installed`, `installed`, `ready`,
+  `auth-required`, `incompatible`, or `probe-failed` together with bounded safe
+  version/auth/model metadata. Codex uses its installed `login status` and
+  `debug models` commands, supports `gpt-5.6-luna` with `max`, and no longer asks for
+  a provider endpoint.
+- Agent profile forms are adapter-aware. Local CLIs default model selection to
+  `default`, reject inapplicable HTTP options, support an optional canonical working
+  directory, and expose reasoning or service tier only when declared by the adapter.
+- Strict custom adapters can be declared in `adapters.local.json` by inheriting one
+  shipped local adapter. They cannot contain shell templates, executable code, or
+  literal environment values; an invalid file is rejected atomically.
+- Legacy `role-separated-bridge` profiles remain readable, showable, clearable, and
+  replaceable, but invocation now fails with `ai.profile_bridge_removed` and never
+  silently converts or falls back to another adapter.
+
+### Provider persistence and safety
+
+- World schema 8 stores bounded provider continuations by exact agent ID. Schema 7
+  worlds migrate under the product lock and recoverable transaction with all prior
+  agent, journal, history, credit, and operation state preserved.
+- Accepted continuation, model history, and action journal state are saved together.
+  Provider/protocol failure, rejected output, failed actions, profile or working-
+  directory changes, profile clearing, and concrete-world removal invalidate the
+  continuation while unread work remains retryable.
+- Local coding CLIs run without a shell in private per-world/per-agent workspaces by
+  default. Structured parsers discard thought, progress, status, permission, and tool
+  output; only bounded final assistant text reaches world-action validation.
+- Agent profile and retry operations in mikrokhoros Web use the same provider runtime
+  while ordinary projections redact canonical executable paths, working directories,
+  environment references, continuation IDs, and stderr.
+
 ### Installation
 
 - The installer now places SwiftPM runtime resource bundles beside `khoros`, so

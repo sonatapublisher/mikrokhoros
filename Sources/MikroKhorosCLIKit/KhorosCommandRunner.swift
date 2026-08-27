@@ -125,6 +125,12 @@ private enum CLI {
     let walletMode = CLI.scalar(formatWalletMode(walletID: walletID, harness: harness))
     let walletDebt = CLI.scalar(formatWalletDebt(walletID: walletID, harness: harness))
     let holdings = Self.holdingsSummary(for: agent)
+    let localCLIConsent =
+      agent.aiProfile?.transport == .localCLI
+      ? scalar(
+        "selected local CLI may use its existing login, configuration, tool permissions, and network policy"
+      )
+      : "null"
     return """
       agent:
         id: \(scalar(agent.hash))
@@ -142,6 +148,7 @@ private enum CLI {
         wallet_mode: \(walletMode)
         wallet_debt: \(walletDebt)
         ai_profile: \(scalar(profile))
+        ai_profile_consent: \(localCLIConsent)
         pending_notifications: \(agent.pendingBroadcasts.count)
         maximum_actions: \(agent.maximumActionsPerResponse)
         effective_maximum_actions: \(min(
@@ -160,6 +167,12 @@ private enum CLI {
       return agentSummary(activeAgent, harness: harness)
     }
     let profile = record.profile.map { "\($0.adapterID)/\($0.model)" } ?? "none"
+    let localCLIConsent =
+      record.profile?.transport == .localCLI
+      ? scalar(
+        "selected local CLI may use its existing login, configuration, tool permissions, and network policy"
+      )
+      : "null"
     return """
       agent:
         id: \(scalar(record.id))
@@ -177,6 +190,7 @@ private enum CLI {
         wallet_mode: null
         wallet_debt: null
         ai_profile: \(scalar(profile))
+        ai_profile_consent: \(localCLIConsent)
         pending_notifications: 0
         maximum_actions: \(record.maximumActionsPerResponse)
       """
@@ -406,7 +420,7 @@ extension CommandExecutor {
         }
         if CommandExecutor.route(for: parsed.kind) == .adapters {
           try arguments.requireEmpty()
-          printAdapters()
+          await printAdapters()
           return 0
         }
         switch CommandExecutor.route(for: parsed.kind) {
@@ -561,7 +575,7 @@ extension CommandExecutor {
         let worldURL = try selectedWorld.map { try WorldStore.url(for: $0.id) }
         let worldDocument =
           try worldURL.map {
-            try WorldStore.load(
+            try WorldStore.loadMigratingIfNeeded(
               from: $0,
               maximumBytes: configuration.runtime.maximumWorldBytes
             )
@@ -1123,7 +1137,7 @@ extension CommandExecutor {
     var warnings: [String] = []
     for record in worlds.allWorlds() {
       let worldURL = try WorldStore.url(for: record.id)
-      let document = try WorldStore.load(
+      let document = try WorldStore.loadMigratingIfNeeded(
         from: worldURL,
         maximumBytes: configuration.runtime.maximumWorldBytes
       )
@@ -1231,7 +1245,7 @@ extension CommandExecutor {
         print("worlds:")
         for record in records {
           let url = try WorldStore.url(for: record.id)
-          let document = try WorldStore.load(
+          let document = try WorldStore.loadMigratingIfNeeded(
             from: url,
             maximumBytes: configuration.runtime.maximumWorldBytes
           )
@@ -1276,7 +1290,7 @@ extension CommandExecutor {
       try arguments.requireEmpty()
       let record = try worlds.resolve(query)
       let worldURL = try WorldStore.url(for: record.id)
-      var document = try WorldStore.load(
+      var document = try WorldStore.loadMigratingIfNeeded(
         from: worldURL,
         maximumBytes: configuration.runtime.maximumWorldBytes
       )
@@ -1530,7 +1544,7 @@ extension CommandExecutor {
     let worldExisted = selected != nil
     let initialDocument =
       try selected.map {
-        try WorldStore.load(
+        try WorldStore.loadMigratingIfNeeded(
           from: WorldStore.url(for: $0.id),
           maximumBytes: configuration.runtime.maximumWorldBytes
         )
@@ -1848,19 +1862,39 @@ extension CommandExecutor {
     }
   }
 
-  private static func printAdapters() {
+  private static func printAdapters() async {
+    let registry = AIAdapterRegistry.loadDefault()
     print("adapters:")
-    for availability in AIAdapterCatalog.detect() {
+    for availability in await registry.diagnose() {
       let item = availability.definition
       print("  - id: \(CLI.scalar(item.id))")
       print("    name: \(CLI.scalar(item.name))")
       print("    category: \(item.category.rawValue)")
       print("    transport: \(item.transport.rawValue)")
-      print("    detected: \(availability.isDetected)")
-      if let executable = availability.detectedExecutable {
+      print("    status: \(availability.status.rawValue)")
+      if let executable = availability.resolvedExecutable {
         print("    executable: \(CLI.scalar(executable))")
       }
-      print("    bridge_required: \(item.requiresRoleSeparatedBridge)")
+      print("    version: \(availability.version.map(CLI.scalar) ?? "null")")
+      print("    auth: \(availability.authStatus.rawValue)")
+      print("    model_source: \(availability.modelSource.rawValue)")
+      print("    models: \(CLI.scalar(availability.models.map(\.id).joined(separator: ",")))")
+      let reasoning = Set(
+        availability.models.flatMap(\.reasoningOptions)
+          + (registry.localDefinition(id: item.id)?.reasoningOptions ?? [])
+      ).sorted()
+      let serviceTiers = Set(
+        availability.models.flatMap(\.serviceTierOptions)
+          + (registry.localDefinition(id: item.id)?.serviceTierOptions ?? [])
+      ).sorted()
+      print("    reasoning: \(CLI.scalar(reasoning.joined(separator: ",")))")
+      print("    service_tiers: \(CLI.scalar(serviceTiers.joined(separator: ",")))")
+      if !availability.diagnostics.isEmpty {
+        print("    diagnostics: \(CLI.scalar(availability.diagnostics.joined(separator: "; ")))")
+      }
+    }
+    if let diagnostic = registry.customConfigurationDiagnostic {
+      print("custom_configuration: \(CLI.scalar(diagnostic))")
     }
   }
 
@@ -1988,7 +2022,9 @@ extension CommandExecutor {
     case "retry":
       let agent = try runtime.harness.resolveAgent(arguments.require("agent id"))
       try arguments.requireEmpty()
-      if let turn = try await runtime.handlePendingRequest(for: agent) {
+      if let turn = try await handlePendingRequestPersistingInvalidation(
+        runtime: runtime, agent: agent
+      ) {
         try saveWorld(runtime)
         print(turn.text)
       } else {
@@ -2019,19 +2055,17 @@ extension CommandExecutor {
     }
     switch operation {
     case "set":
-      guard let adapterID = try arguments.value(for: "--adapter"),
-        let model = try arguments.value(for: "--model")
-      else {
-        throw MikroKhorosError.command("profile set requires --adapter and --model")
+      guard let adapterID = try arguments.value(for: "--adapter") else {
+        throw MikroKhorosError.command("profile set requires --adapter")
       }
-      guard let definition = AIAdapterCatalog.definition(id: adapterID) else {
+      let registry = AIAdapterRegistry.loadDefault()
+      guard let definition = registry.definition(id: adapterID) else {
         throw MikroKhorosError.profile("unknown AI adapter id")
       }
+      let model = try arguments.value(for: "--model") ?? "default"
       let name = try arguments.value(for: "--name") ?? "\(definition.name) profile"
-      let endpoint = try arguments.value(for: "--endpoint") ?? definition.defaultEndpoint
-      let credential =
-        try arguments.value(for: "--credential-env")
-        ?? definition.defaultCredentialEnvironmentVariable
+      let suppliedEndpoint = try arguments.value(for: "--endpoint")
+      let suppliedCredential = try arguments.value(for: "--credential-env")
       let temperature = try arguments.value(for: "--temperature").map {
         guard let value = Double($0) else {
           throw MikroKhorosError.command("temperature must be a number")
@@ -2042,17 +2076,83 @@ extension CommandExecutor {
         try CLI.integer($0, label: "maximum output tokens")
       }
       let reasoning = try arguments.value(for: "--reasoning")
+      let serviceTier = try arguments.value(for: "--service-tier")
+      let requestedWorkingDirectory = try arguments.value(for: "--working-directory")
       try arguments.requireEmpty()
+
+      if definition.category == .localCLI {
+        guard suppliedEndpoint == nil, suppliedCredential == nil,
+          temperature == nil, maximum == nil
+        else {
+          throw MikroKhorosError.profile(
+            "local CLI adapters do not accept endpoint, credential, temperature, or output-token options"
+          )
+        }
+      } else {
+        guard requestedWorkingDirectory == nil else {
+          throw MikroKhorosError.profile(
+            "working directory is supported only by local CLI adapters"
+          )
+        }
+        guard serviceTier == nil || definition.supportsServiceTier else {
+          throw MikroKhorosError.profile("service tier is not supported by this adapter")
+        }
+        guard temperature == nil || definition.supportsTemperature else {
+          throw MikroKhorosError.profile("temperature is not supported by this adapter")
+        }
+        guard maximum == nil || definition.supportsMaximumOutputTokens else {
+          throw MikroKhorosError.profile(
+            "maximum output tokens are not supported by this adapter"
+          )
+        }
+        guard reasoning == nil || definition.supportsReasoning else {
+          throw MikroKhorosError.profile("reasoning effort is not supported by this adapter")
+        }
+      }
+      let workingDirectory: String?
+      if let requestedWorkingDirectory {
+        #if os(Windows)
+          let normalized = requestedWorkingDirectory.replacingOccurrences(of: "/", with: "\\")
+          let characters = Array(normalized)
+          let isAbsolute =
+            normalized.hasPrefix("\\\\")
+            || (characters.count >= 3 && characters[0].isLetter
+              && characters[1] == ":" && characters[2] == "\\")
+        #else
+          let isAbsolute = requestedWorkingDirectory.hasPrefix("/")
+        #endif
+        guard isAbsolute else {
+          throw MikroKhorosError.profile(
+            "working directory must be an existing absolute directory"
+          )
+        }
+        let candidate = URL(fileURLWithPath: requestedWorkingDirectory, isDirectory: true)
+          .resolvingSymlinksInPath().standardizedFileURL
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: candidate.path, isDirectory: &isDirectory),
+          isDirectory.boolValue
+        else {
+          throw MikroKhorosError.profile(
+            "working directory must be an existing absolute directory"
+          )
+        }
+        workingDirectory = candidate.path
+      } else {
+        workingDirectory = nil
+      }
       let profile = try AIProfile(
         name: name,
         adapterID: adapterID,
         transport: definition.transport,
         model: model,
-        endpoint: endpoint,
-        credentialEnvironmentVariable: credential,
+        endpoint: suppliedEndpoint ?? definition.defaultEndpoint,
+        credentialEnvironmentVariable:
+          suppliedCredential ?? definition.defaultCredentialEnvironmentVariable,
         temperature: temperature,
         maximumOutputTokens: maximum,
-        reasoningEffort: reasoning
+        reasoningEffort: reasoning,
+        serviceTier: serviceTier,
+        workingDirectory: workingDirectory
       )
       _ = try agents.setProfile(profile, for: source.id)
       if let agent {
@@ -2064,7 +2164,9 @@ extension CommandExecutor {
       print("adapter: \(CLI.scalar(profile.adapterID))")
       print("latest_unread_queued: \(agent.map { !$0.pendingBroadcasts.isEmpty } ?? false)")
       if let agent, agent.isInWorld, !agent.pendingBroadcasts.isEmpty,
-        let turn = try await runtime.handlePendingRequest(for: agent)
+        let turn = try await handlePendingRequestPersistingInvalidation(
+          runtime: runtime, agent: agent
+        )
       {
         try saveWorld(runtime)
         print(turn.text)
@@ -2893,7 +2995,7 @@ extension CommandExecutor {
       var seen = Set(initial.map(\.id))
       while !Task.isCancelled {
         try await Task.sleep(for: .milliseconds(500))
-        let document = try WorldStore.load(
+        let document = try WorldStore.loadMigratingIfNeeded(
           from: worldURL,
           maximumBytes: runtime.configuration.runtime.maximumWorldBytes
         )
@@ -3529,10 +3631,29 @@ extension CommandExecutor {
   ) async throws {
     for agent in runtime.harness.activeAgents
     where agent.aiProfile != nil && !agent.pendingBroadcasts.isEmpty {
-      guard let turn = try await runtime.handlePendingRequest(for: agent) else { continue }
+      guard
+        let turn = try await handlePendingRequestPersistingInvalidation(
+          runtime: runtime, agent: agent
+        )
+      else { continue }
       try saveWorld(runtime)
       print("agent_turn: \(CLI.scalar(agent.hash))")
       print(turn.text)
+    }
+  }
+
+  /// A provider transport/protocol failure invalidates the native session in
+  /// memory. Persist that invalidation before surfacing the original failure,
+  /// while leaving the unread world event available for an explicit retry.
+  private static func handlePendingRequestPersistingInvalidation(
+    runtime: WorldRuntime,
+    agent: Agent
+  ) async throws -> AgentTurn? {
+    do {
+      return try await runtime.handlePendingRequest(for: agent)
+    } catch let requestError {
+      try saveWorld(runtime)
+      throw requestError
     }
   }
 

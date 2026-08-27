@@ -48,7 +48,7 @@ agent add <agent-id> [--at <at>] [--auto-adapt]
 Add an agent to the selected world.
 agent remove <agent-id>
 Remove an agent from the selected world.
-agent profile set <agent-id> --adapter <adapter> --model <model> [--name <name>] [--endpoint <endpoint>] [--credential-env <credential-env>] [--temperature <temperature>] [--max-output-tokens <max-output-tokens>] [--reasoning <reasoning>]
+agent profile set <agent-id> --adapter <adapter> [--model <model>] [--name <name>] [--working-directory <working-directory>] [--endpoint <endpoint>] [--credential-env <credential-env>] [--temperature <temperature>] [--max-output-tokens <max-output-tokens>] [--reasoning <reasoning>] [--service-tier <service-tier>]
 Attach or replace an AI profile.
 agent profile clear <agent-id>
 Detach an AI profile.

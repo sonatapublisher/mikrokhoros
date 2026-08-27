@@ -109,7 +109,8 @@ public final class WorldCreationService: @unchecked Sendable {
       document: document,
       configuration: configuration,
       inventory: inventory,
-      treasuryAuthority: treasuryAuthority
+      treasuryAuthority: treasuryAuthority,
+      productRoot: layout.canonicalRoot
     )
     let priorInventory = inventory.document
     let priorCatalog = worlds.document

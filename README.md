@@ -60,7 +60,8 @@ setting and proposes a small bounded action; the runtime resolves identities, ch
 preconditions, commits valid consequences, and carries authoritative state into the
 next observation. Movement, containment, possession, and observation remain bounded
 runtime mechanics. The domain model uses `swift-crypto` 4.3.1 for local Ed25519 and
-SHA-256 integrity mechanisms; the web host uses SwiftNIO 2.101.3.
+SHA-256 integrity mechanisms; the web host uses SwiftNIO 2.101.3; direct coding-CLI
+execution uses Swift Subprocess 0.4.0.
 
 <img src="https://github.com/sonatapublisher/mikrokhoros/raw/refs/heads/main/assets/mikrokhoros-world-map.png" alt="Concept illustration of a persistent world with connected facilities, neighborhoods, cultivated areas, and a harbor." width="100%" />
 
@@ -126,8 +127,52 @@ controls to the native in-process command engine. Domain views define browser
 navigation. Only an Inventory source or a concrete world object uses the generic
 `ObjectManagementInterface` renderer. The host injects the trusted product layout,
 configuration, session, output mode, and exact world context. mikrokhoros Web is not
-a separate `.app` bundle, Node or TypeScript service, second runtime, CLI subprocess,
-operating-system shell, or browser editor for persistence files.
+a separate `.app` bundle, Node or TypeScript service, second runtime,
+operating-system shell, or browser editor for persistence files. The canonical
+in-process provider runtime may spawn the exact coding CLI selected in an agent
+profile; browser input cannot supply its executable path, arguments, environment,
+working directory, or product root.
+
+### AI providers and coding CLIs
+
+HTTP profiles continue to use supported external model services and compatible local
+servers with the existing endpoint and credential-reference policy. Local coding-CLI
+profiles use `local-cli` and run the installed executable directly, without a
+provider endpoint, shell, HTTP bridge, or automatic fallback to another adapter.
+
+The shipped local registry contains 27 adapters: `claude`, `amp`, `codebuddy`,
+`codex`, `cursor-agent`, `opencode`, `mimo`, `byok-opencode`, `copilot`, `qoder`,
+`amr`, `devin`, `hermes`, `kimi`, `kiro`, `kilo`, `reasonix`, `trae-cli`, `vibe`,
+`pi`, `deepseek-harness`, `aider`, `antigravity`, `atomcode`, `deepseek`,
+`grok-build`, and `qwen`. `khoros adapters` resolves each executable once and reports
+bounded version, authentication, model, reasoning, and service-tier diagnostics.
+Coding CLIs use their own existing login and configuration.
+
+Each agent gets a private default working directory at
+`<MIKROKHOROS_HOME>/agent-workspaces/<world-id>/<agent-id>/`. A profile may instead
+select an existing absolute directory; the runtime canonicalizes it before launch.
+Native sessions are retained only for adapters that support them and are stored in
+the same atomic world document as accepted model history and action journal data.
+Changing the profile or working directory, a provider/protocol failure, rejected
+output, a failed world action, or removing the agent from the concrete world clears
+the continuation. A missing upstream session receives one cold retry with bounded
+history; it never switches adapters.
+
+Selecting a local coding CLI is consent for that trusted CLI to use its current
+login, configuration, tool permissions, and adapter-defined network policy. Its tool
+loop runs before the final world-action transaction and may modify files in the
+effective working directory or perform network activity; mikrokhoros cannot roll
+those external effects back. Only the final assistant text reaches output safety,
+action parsing, capability mediation, and the world transaction. Legacy
+`role-separated-bridge` profiles remain inspectable and clearable, but execution
+fails with `ai.profile_bridge_removed` until the profile is configured again.
+
+Custom local definitions may be added declaratively in
+`<MIKROKHOROS_HOME>/adapters.local.json`. They must inherit one shipped local
+adapter, may select only built-in probe/event parsers, and may map child environment
+variable names only to source variable names. The file cannot contain shell
+templates, literal credentials, closures, or executable code; an invalid file is
+rejected atomically while shipped adapters remain available.
 
 An exact object interface carries its declared field, action, view, and report
 metadata. Fields describe type, required/deployable state, safe defaults, choices,
@@ -192,6 +237,9 @@ they do not become agent messages or authority.
 - Native Wallets, four holdings, recursive bearer property rights, and signed local
   credit records for resource, property, and custody interactions within a world.
 - Native management surfaces for Wallet, Messenger, and Objective Board.
+- Direct, shell-free coding-CLI execution through a 27-adapter runtime registry,
+  bounded probes and stream parsers, adapter-owned tool loops, and native sessions
+  for the adapters that support them.
 - Bare worlds by default and the trusted `default-khoros` template, which composes
   Athena, Objective Board, Library, Warehouse, and Marketplace from five independent
   Inventory sources.
@@ -221,9 +269,10 @@ page memory as inert text.
 `default-khoros` resolves facilities from exact template lineage, and agent
 equipment follows its own lifecycle.
 
-World schema 7, AgentStore schema 3, and administrative snapshot schema 2 define
-the current persistence line. The CLI accepts these formats only and provides no
-automatic migration or legacy import for Coin, single-hand, or other legacy files.
+World schema 8, AgentStore schema 3, and administrative snapshot schema 2 define
+the current persistence line. World schema 7 is upgraded transactionally to schema
+8 by adding an empty provider-continuation map; older Coin, single-hand, and other
+legacy files remain unsupported.
 
 Planned layers include the Hall, cross-world networking, and network or blockchain
 settlement. See the

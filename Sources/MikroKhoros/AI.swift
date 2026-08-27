@@ -24,6 +24,9 @@ public enum AITransportKind: String, Codable, CaseIterable, Sendable {
   case azureOpenAI = "azure-openai"
   case anthropic
   case gemini
+  case localCLI = "local-cli"
+  /// Decode-only compatibility marker for profiles written before direct CLI execution.
+  /// There is intentionally no execution path for this transport.
   case roleSeparatedBridge = "role-separated-bridge"
 }
 
@@ -38,10 +41,13 @@ public struct AIProfile: Codable, Equatable, Sendable {
   public let temperature: Double?
   public let maximumOutputTokens: Int?
   public let reasoningEffort: String?
+  public let serviceTier: String?
+  public let workingDirectory: String?
 
   private enum CodingKeys: String, CodingKey {
     case id, name, adapterID, transport, model, endpoint
     case credentialEnvironmentVariable, temperature, maximumOutputTokens, reasoningEffort
+    case serviceTier, workingDirectory
   }
 
   public init(
@@ -54,7 +60,9 @@ public struct AIProfile: Codable, Equatable, Sendable {
     credentialEnvironmentVariable: String? = nil,
     temperature: Double? = nil,
     maximumOutputTokens: Int? = nil,
-    reasoningEffort: String? = nil
+    reasoningEffort: String? = nil,
+    serviceTier: String? = nil,
+    workingDirectory: String? = nil
   ) throws {
     guard !id.isEmpty, id.count <= 128, !id.contains(where: { $0.isWhitespace }) else {
       throw MikroKhorosError.profile("profile id must be one token of at most 128 characters")
@@ -69,6 +77,9 @@ public struct AIProfile: Codable, Equatable, Sendable {
     }
     guard !model.isEmpty, model.count <= 256, !model.contains(where: { $0.isNewline }) else {
       throw MikroKhorosError.profile("model must be one line of at most 256 characters")
+    }
+    if transport == .localCLI, endpoint != nil {
+      throw MikroKhorosError.profile("local CLI profiles do not accept a provider endpoint")
     }
     let resolvedEndpoint = endpoint ?? AIAdapterCatalog.definition(id: adapterID)?.defaultEndpoint
     if let resolvedEndpoint {
@@ -95,11 +106,27 @@ public struct AIProfile: Codable, Equatable, Sendable {
       throw MikroKhorosError.profile("maximum output tokens must be between 1 and 1000000")
     }
     if let reasoningEffort,
-      !["none", "low", "medium", "high", "xhigh", "max"].contains(reasoningEffort)
+      !["default", "off", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+        .contains(reasoningEffort)
     {
-      throw MikroKhorosError.profile(
-        "reasoning effort must be none, low, medium, high, xhigh, or max"
-      )
+      throw MikroKhorosError.profile("reasoning effort is not a supported value")
+    }
+    if let serviceTier {
+      guard !serviceTier.isEmpty, serviceTier.count <= 128,
+        !serviceTier.contains(where: { $0.isNewline })
+      else {
+        throw MikroKhorosError.profile("service tier must be one line of at most 128 characters")
+      }
+    }
+    if let workingDirectory {
+      guard !workingDirectory.isEmpty, workingDirectory.count <= 4_096,
+        !workingDirectory.contains(where: { $0.isNewline }),
+        Self.isAbsoluteFilePath(workingDirectory)
+      else {
+        throw MikroKhorosError.profile(
+          "working directory must be an absolute path of at most 4096 characters"
+        )
+      }
     }
     self.id = id
     self.name = name
@@ -111,6 +138,20 @@ public struct AIProfile: Codable, Equatable, Sendable {
     self.temperature = temperature
     self.maximumOutputTokens = maximumOutputTokens
     self.reasoningEffort = reasoningEffort
+    self.serviceTier = serviceTier
+    self.workingDirectory = workingDirectory
+  }
+
+  private static func isAbsoluteFilePath(_ value: String) -> Bool {
+    #if os(Windows)
+      let normalized = value.replacingOccurrences(of: "/", with: "\\")
+      if normalized.hasPrefix("\\\\") { return true }
+      guard normalized.count >= 3 else { return false }
+      let characters = Array(normalized)
+      return characters[0].isLetter && characters[1] == ":" && characters[2] == "\\"
+    #else
+      return value.hasPrefix("/")
+    #endif
   }
 
   public init(from decoder: Decoder) throws {
@@ -128,7 +169,9 @@ public struct AIProfile: Codable, Equatable, Sendable {
         ),
         temperature: container.decodeIfPresent(Double.self, forKey: .temperature),
         maximumOutputTokens: container.decodeIfPresent(Int.self, forKey: .maximumOutputTokens),
-        reasoningEffort: container.decodeIfPresent(String.self, forKey: .reasoningEffort)
+        reasoningEffort: container.decodeIfPresent(String.self, forKey: .reasoningEffort),
+        serviceTier: container.decodeIfPresent(String.self, forKey: .serviceTier),
+        workingDirectory: container.decodeIfPresent(String.self, forKey: .workingDirectory)
       )
     } catch {
       throw DecodingError.dataCorrupted(
@@ -162,12 +205,77 @@ public struct AIProfile: Codable, Equatable, Sendable {
   private static func isLoopbackHost(_ host: String) -> Bool {
     ["localhost", "127.0.0.1", "::1", "[::1]"].contains(host.lowercased())
   }
+
+  func validateAdapterOptions(in registry: AIAdapterRegistry = .loadDefault()) throws {
+    guard let definition = registry.definition(id: adapterID) else {
+      throw MikroKhorosError.profile("AI profile references an unknown adapter")
+    }
+    if transport == .roleSeparatedBridge, definition.category == .localCLI { return }
+    guard definition.transport == transport else {
+      throw MikroKhorosError.profile("AI profile transport does not match its adapter")
+    }
+    if definition.category == .localCLI {
+      guard endpoint == nil, credentialEnvironmentVariable == nil,
+        temperature == nil, maximumOutputTokens == nil
+      else {
+        throw MikroKhorosError.profile(
+          "local CLI profiles use their own login and do not accept HTTP provider options"
+        )
+      }
+      if let local = registry.localDefinition(id: adapterID) {
+        if let reasoningEffort, !local.reasoningOptions.contains(reasoningEffort) {
+          throw MikroKhorosError.profile("reasoning effort is not supported by this adapter")
+        }
+        if let serviceTier, !local.serviceTierOptions.contains(serviceTier) {
+          throw MikroKhorosError.profile("service tier is not supported by this adapter")
+        }
+      }
+      return
+    }
+    guard workingDirectory == nil else {
+      throw MikroKhorosError.profile("working directory is supported only by local CLI adapters")
+    }
+    guard temperature == nil || definition.supportsTemperature else {
+      throw MikroKhorosError.profile("temperature is not supported by this adapter")
+    }
+    guard maximumOutputTokens == nil || definition.supportsMaximumOutputTokens else {
+      throw MikroKhorosError.profile("maximum output tokens are not supported by this adapter")
+    }
+    guard reasoningEffort == nil || definition.supportsReasoning else {
+      throw MikroKhorosError.profile("reasoning effort is not supported by this adapter")
+    }
+    guard serviceTier == nil || definition.supportsServiceTier else {
+      throw MikroKhorosError.profile("service tier is not supported by this adapter")
+    }
+    guard endpoint != nil || definition.defaultEndpoint != nil else {
+      throw MikroKhorosError.profile("this AI profile requires an endpoint")
+    }
+  }
 }
 
 public enum AIAdapterCategory: String, Codable, Sendable {
   case provider
   case localServer = "local-server"
   case localCLI = "local-cli"
+}
+
+public struct AIModelOption: Codable, Equatable, Sendable {
+  public let id: String
+  public let label: String
+  public let reasoningOptions: [String]
+  public let serviceTierOptions: [String]
+
+  public init(
+    id: String,
+    label: String? = nil,
+    reasoningOptions: [String] = [],
+    serviceTierOptions: [String] = []
+  ) {
+    self.id = id
+    self.label = label ?? id
+    self.reasoningOptions = reasoningOptions
+    self.serviceTierOptions = serviceTierOptions
+  }
 }
 
 public struct AIAdapterDefinition: Codable, Equatable, Sendable {
@@ -178,7 +286,10 @@ public struct AIAdapterDefinition: Codable, Equatable, Sendable {
   public let binaries: [String]
   public let defaultEndpoint: String?
   public let defaultCredentialEnvironmentVariable: String?
-  public let requiresRoleSeparatedBridge: Bool
+  public let supportsTemperature: Bool
+  public let supportsMaximumOutputTokens: Bool
+  public let supportsReasoning: Bool
+  public let supportsServiceTier: Bool
 
   public init(
     id: String,
@@ -188,7 +299,10 @@ public struct AIAdapterDefinition: Codable, Equatable, Sendable {
     binaries: [String] = [],
     defaultEndpoint: String? = nil,
     defaultCredentialEnvironmentVariable: String? = nil,
-    requiresRoleSeparatedBridge: Bool = false
+    supportsTemperature: Bool = false,
+    supportsMaximumOutputTokens: Bool = false,
+    supportsReasoning: Bool = false,
+    supportsServiceTier: Bool = false
   ) {
     self.id = id
     self.name = name
@@ -197,16 +311,71 @@ public struct AIAdapterDefinition: Codable, Equatable, Sendable {
     self.binaries = binaries
     self.defaultEndpoint = defaultEndpoint
     self.defaultCredentialEnvironmentVariable = defaultCredentialEnvironmentVariable
-    self.requiresRoleSeparatedBridge = requiresRoleSeparatedBridge
+    self.supportsTemperature = supportsTemperature
+    self.supportsMaximumOutputTokens = supportsMaximumOutputTokens
+    self.supportsReasoning = supportsReasoning
+    self.supportsServiceTier = supportsServiceTier
   }
+}
+
+public enum AIAdapterStatus: String, Codable, Equatable, Sendable {
+  case notInstalled = "not-installed"
+  case installed
+  case ready
+  case authRequired = "auth-required"
+  case incompatible
+  case probeFailed = "probe-failed"
+}
+
+public enum AIAuthStatus: String, Codable, Equatable, Sendable {
+  case notApplicable = "not-applicable"
+  case unknown
+  case authenticated
+  case required
+  case failed
+}
+
+public enum AIModelSource: String, Codable, Equatable, Sendable {
+  case none
+  case fallback
+  case dynamic
 }
 
 public struct AIAdapterAvailability: Equatable, Sendable {
   public let definition: AIAdapterDefinition
-  public let detectedExecutable: String?
+  public let status: AIAdapterStatus
+  public let resolvedExecutable: String?
+  public let version: String?
+  public let authStatus: AIAuthStatus
+  public let modelSource: AIModelSource
+  public let models: [AIModelOption]
+  public let diagnostics: [String]
+
+  public init(
+    definition: AIAdapterDefinition,
+    status: AIAdapterStatus,
+    resolvedExecutable: String? = nil,
+    version: String? = nil,
+    authStatus: AIAuthStatus = .notApplicable,
+    modelSource: AIModelSource = .none,
+    models: [AIModelOption] = [],
+    diagnostics: [String] = []
+  ) {
+    self.definition = definition
+    self.status = status
+    self.resolvedExecutable = resolvedExecutable
+    self.version = version
+    self.authStatus = authStatus
+    self.modelSource = modelSource
+    self.models = models
+    self.diagnostics = diagnostics
+  }
+
+  /// Compatibility spelling retained for callers that only need the safe basename/path result.
+  public var detectedExecutable: String? { resolvedExecutable }
 
   public var isDetected: Bool {
-    definition.category != .localCLI || detectedExecutable != nil
+    definition.category != .localCLI || resolvedExecutable != nil
   }
 }
 
@@ -217,131 +386,72 @@ public enum AIAdapterCatalog {
         id: "openai", name: "OpenAI", category: .provider,
         transport: .openAIResponses,
         defaultEndpoint: "https://api.openai.com/v1/responses",
-        defaultCredentialEnvironmentVariable: "OPENAI_API_KEY"
+        defaultCredentialEnvironmentVariable: "OPENAI_API_KEY",
+        supportsTemperature: true,
+        supportsMaximumOutputTokens: true,
+        supportsReasoning: true
       ),
       .init(
         id: "anthropic", name: "Anthropic", category: .provider,
         transport: .anthropic,
         defaultEndpoint: "https://api.anthropic.com/v1/messages",
-        defaultCredentialEnvironmentVariable: "ANTHROPIC_API_KEY"
+        defaultCredentialEnvironmentVariable: "ANTHROPIC_API_KEY",
+        supportsTemperature: true,
+        supportsMaximumOutputTokens: true
       ),
       .init(
         id: "azure-openai", name: "Azure OpenAI", category: .provider,
         transport: .azureOpenAI,
-        defaultCredentialEnvironmentVariable: "AZURE_OPENAI_API_KEY"
+        defaultCredentialEnvironmentVariable: "AZURE_OPENAI_API_KEY",
+        supportsTemperature: true,
+        supportsMaximumOutputTokens: true
       ),
       .init(
         id: "google-gemini", name: "Google Gemini", category: .provider,
         transport: .gemini,
-        defaultCredentialEnvironmentVariable: "GEMINI_API_KEY"
+        defaultCredentialEnvironmentVariable: "GEMINI_API_KEY",
+        supportsTemperature: true,
+        supportsMaximumOutputTokens: true
       ),
       .init(
         id: "openai-compatible", name: "OpenAI-compatible endpoint",
-        category: .provider, transport: .openAICompatible
+        category: .provider, transport: .openAICompatible,
+        supportsTemperature: true, supportsMaximumOutputTokens: true
       ),
       .init(
         id: "ollama", name: "Ollama", category: .localServer,
         transport: .openAICompatible,
-        defaultEndpoint: "http://127.0.0.1:11434/v1/chat/completions"
+        defaultEndpoint: "http://127.0.0.1:11434/v1/chat/completions",
+        supportsTemperature: true,
+        supportsMaximumOutputTokens: true
       ),
       .init(
         id: "lm-studio", name: "LM Studio", category: .localServer,
         transport: .openAICompatible,
-        defaultEndpoint: "http://127.0.0.1:1234/v1/chat/completions"
+        defaultEndpoint: "http://127.0.0.1:1234/v1/chat/completions",
+        supportsTemperature: true,
+        supportsMaximumOutputTokens: true
       ),
-      .init(id: "vllm", name: "vLLM", category: .localServer, transport: .openAICompatible),
+      .init(
+        id: "vllm", name: "vLLM", category: .localServer, transport: .openAICompatible,
+        supportsTemperature: true, supportsMaximumOutputTokens: true
+      ),
       .init(
         id: "atlas-cloud", name: "Atlas Cloud", category: .provider,
-        transport: .openAICompatible
+        transport: .openAICompatible,
+        supportsTemperature: true,
+        supportsMaximumOutputTokens: true
       ),
     ]
 
-    let local: [(String, String, [String])] = [
-      ("amr", "Vela / AMR", ["amr"]),
-      ("claude", "Claude Code", ["claude"]),
-      ("codex", "Codex", ["codex"]),
-      ("devin", "Devin", ["devin"]),
-      ("opencode", "OpenCode", ["opencode"]),
-      ("byok-opencode", "BYOK OpenCode", ["opencode"]),
-      ("hermes", "Hermes", ["hermes"]),
-      ("trae-cli", "Trae CLI", ["trae"]),
-      ("grok-build", "Grok Build", ["grok"]),
-      ("kimi", "Kimi", ["kimi"]),
-      ("cursor-agent", "Cursor Agent", ["cursor-agent"]),
-      ("qwen", "Qwen", ["qwen"]),
-      ("qoder", "Qoder", ["qoder"]),
-      ("copilot", "GitHub Copilot CLI", ["copilot", "github-copilot"]),
-      ("amp", "Amp", ["amp"]),
-      ("pi", "Pi Agent", ["pi"]),
-      ("kiro", "Kiro", ["kiro-cli", "kiro"]),
-      ("kilo", "Kilo", ["kilo"]),
-      ("vibe", "Mistral Vibe", ["vibe"]),
-      ("deepseek", "DeepSeek CLI", ["deepseek"]),
-      ("deepseek-harness", "DeepSeek Harness", ["deepseek-harness"]),
-      ("aider", "Aider", ["aider"]),
-      ("antigravity", "Antigravity", ["antigravity"]),
-      ("reasonix", "Reasonix", ["reasonix"]),
-      ("codebuddy", "CodeBuddy", ["codebuddy"]),
-      ("mimo", "Mimo", ["mimo"]),
-      ("atomcode", "AtomCode", ["atomcode"]),
-    ]
-    let localDefinitions = local.map {
-      AIAdapterDefinition(
-        id: $0.0,
-        name: $0.1,
-        category: .localCLI,
-        transport: .roleSeparatedBridge,
-        binaries: $0.2,
-        requiresRoleSeparatedBridge: true
-      )
-    }
-    let result = providers + localDefinitions
-    precondition(Set(result.map(\.id)).count == result.count, "duplicate AI adapter id")
-    return result
+    precondition(Set(providers.map(\.id)).count == providers.count, "duplicate HTTP adapter id")
+    return providers
   }()
 
   public static func definition(id: String) -> AIAdapterDefinition? {
     definitions.first { $0.id == id }
   }
 
-  public static func detect(
-    environment: [String: String] = ProcessInfo.processInfo.environment
-  ) -> [AIAdapterAvailability] {
-    definitions.map { definition in
-      AIAdapterAvailability(
-        definition: definition,
-        detectedExecutable: firstExecutable(
-          named: definition.binaries,
-          path: environment["PATH"] ?? ""
-        )
-      )
-    }
-  }
-
-  private static func firstExecutable(named names: [String], path: String) -> String? {
-    guard !names.isEmpty else { return nil }
-    #if os(Windows)
-      let separator: Character = ";"
-      let suffixes = ["", ".exe", ".cmd", ".bat"]
-    #else
-      let separator: Character = ":"
-      let suffixes = [""]
-    #endif
-    for directory in path.split(separator: separator).map(String.init) where !directory.isEmpty {
-      for name in names {
-        for suffix in suffixes {
-          let candidate = URL(fileURLWithPath: directory)
-            .appendingPathComponent(name + suffix).path
-          #if os(Windows)
-            if FileManager.default.fileExists(atPath: candidate) { return candidate }
-          #else
-            if FileManager.default.isExecutableFile(atPath: candidate) { return candidate }
-          #endif
-        }
-      }
-    }
-    return nil
-  }
 }
 
 public enum AIMessageRole: String, Codable, Sendable {
@@ -359,19 +469,150 @@ public struct AIConversationMessage: Codable, Equatable, Sendable {
   }
 }
 
-public protocol AICompleting: Sendable {
-  func complete(
+public enum AIProviderSessionKind: String, Codable, Equatable, Sendable {
+  case generatedCLI = "generated-cli"
+  case capturedCLI = "captured-cli"
+  case acpLoad = "acp-load"
+  case profileStdio = "profile-stdio"
+}
+
+public struct AIProviderContinuation: Codable, Equatable, Sendable {
+  public let profileID: String
+  public let adapterID: String
+  public let sessionKind: AIProviderSessionKind
+  public let sessionID: String
+
+  private enum CodingKeys: String, CodingKey {
+    case profileID, adapterID, sessionKind, sessionID
+  }
+
+  public init(
+    profileID: String,
+    adapterID: String,
+    sessionKind: AIProviderSessionKind,
+    sessionID: String
+  ) throws {
+    guard !profileID.isEmpty, profileID.count <= 128,
+      !profileID.contains(where: { $0.isWhitespace }),
+      !adapterID.isEmpty, adapterID.count <= 128,
+      !adapterID.contains(where: { $0.isWhitespace })
+    else {
+      throw MikroKhorosError.profile("provider continuation identity is invalid")
+    }
+    guard !sessionID.isEmpty, sessionID.count <= 512,
+      !sessionID.contains(where: { $0.isNewline })
+    else {
+      throw MikroKhorosError.profile(
+        "provider continuation session id must be one line of at most 512 characters"
+      )
+    }
+    self.profileID = profileID
+    self.adapterID = adapterID
+    self.sessionKind = sessionKind
+    self.sessionID = sessionID
+  }
+
+  public init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    do {
+      try self.init(
+        profileID: container.decode(String.self, forKey: .profileID),
+        adapterID: container.decode(String.self, forKey: .adapterID),
+        sessionKind: container.decode(AIProviderSessionKind.self, forKey: .sessionKind),
+        sessionID: container.decode(String.self, forKey: .sessionID)
+      )
+    } catch {
+      throw DecodingError.dataCorrupted(
+        .init(codingPath: decoder.codingPath, debugDescription: "invalid provider continuation")
+      )
+    }
+  }
+}
+
+public struct AICompletionInvocation: Sendable {
+  public let profile: AIProfile
+  public let request: AgentModelRequest
+  public let history: [AIConversationMessage]
+  public let continuation: AIProviderContinuation?
+  public let workingDirectory: String
+
+  public init(
     profile: AIProfile,
     request: AgentModelRequest,
-    history: [AIConversationMessage]
-  ) async throws -> String
+    history: [AIConversationMessage],
+    continuation: AIProviderContinuation?,
+    workingDirectory: String
+  ) {
+    self.profile = profile
+    self.request = request
+    self.history = history
+    self.continuation = continuation
+    self.workingDirectory = workingDirectory
+  }
+}
+
+public struct AICompletionResult: Equatable, Sendable {
+  public let assistantText: String
+  public let continuation: AIProviderContinuation?
+
+  public init(assistantText: String, continuation: AIProviderContinuation? = nil) {
+    self.assistantText = assistantText
+    self.continuation = continuation
+  }
+}
+
+public protocol AICompleting: Sendable {
+  func complete(_ invocation: AICompletionInvocation) async throws -> AICompletionResult
 }
 
 public struct AICompletionClient: AICompleting, Sendable {
   public let limits: RuntimeLimits
+  private let registry: AIAdapterRegistry
+  private let processRunner: any ProviderProcessRunning
 
-  public init(limits: RuntimeLimits = .defaults) {
+  public init(
+    limits: RuntimeLimits = .defaults,
+    registry: AIAdapterRegistry = .loadDefault(),
+    processRunner: any ProviderProcessRunning = ProviderProcessRunner()
+  ) {
     self.limits = limits
+    self.registry = registry
+    self.processRunner = processRunner
+  }
+
+  public func complete(_ invocation: AICompletionInvocation) async throws -> AICompletionResult {
+    let profile = invocation.profile
+    let request = invocation.request
+    let history = invocation.history
+    try PromptSafety.validateModelContext(request: request, history: history, limits: limits)
+    let output: String
+    switch profile.transport {
+    case .openAIResponses:
+      output = try await completeOpenAIResponses(
+        profile: profile, request: request, history: history
+      )
+    case .openAICompatible, .azureOpenAI:
+      output = try await completeOpenAI(profile: profile, request: request, history: history)
+    case .anthropic:
+      output = try await completeAnthropic(profile: profile, request: request, history: history)
+    case .gemini:
+      output = try await completeGemini(profile: profile, request: request, history: history)
+    case .localCLI:
+      return try await LocalCLIProviderEngine(
+        registry: registry,
+        processRunner: processRunner,
+        limits: limits
+      ).complete(invocation)
+    case .roleSeparatedBridge:
+      throw MikroKhorosError.runtime(
+        "ai.profile_bridge_removed",
+        "this legacy coding-agent bridge profile cannot run",
+        suggestions: [
+          "clear the profile and configure the direct local CLI adapter again"
+        ]
+      )
+    }
+    return AICompletionResult(assistantText: output)
   }
 
   public func complete(
@@ -379,21 +620,17 @@ public struct AICompletionClient: AICompleting, Sendable {
     request: AgentModelRequest,
     history: [AIConversationMessage] = []
   ) async throws -> String {
-    try PromptSafety.validateModelContext(request: request, history: history, limits: limits)
-    switch profile.transport {
-    case .openAIResponses:
-      return try await completeOpenAIResponses(
-        profile: profile, request: request, history: history
+    let directory = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+      .resolvingSymlinksInPath().standardizedFileURL.path
+    return try await complete(
+      AICompletionInvocation(
+        profile: profile,
+        request: request,
+        history: history,
+        continuation: nil,
+        workingDirectory: directory
       )
-    case .openAICompatible, .azureOpenAI:
-      return try await completeOpenAI(profile: profile, request: request, history: history)
-    case .anthropic:
-      return try await completeAnthropic(profile: profile, request: request, history: history)
-    case .gemini:
-      return try await completeGemini(profile: profile, request: request, history: history)
-    case .roleSeparatedBridge:
-      return try await completeBridge(profile: profile, request: request, history: history)
-    }
+    ).assistantText
   }
 
   private func completeOpenAIResponses(
@@ -596,27 +833,6 @@ public struct AICompletionClient: AICompleting, Sendable {
     return output
   }
 
-  private func completeBridge(
-    profile: AIProfile,
-    request: AgentModelRequest,
-    history: [AIConversationMessage]
-  ) async throws -> String {
-    let body = BridgeRequest(
-      adapter: profile.adapterID,
-      model: profile.model,
-      system: request.system,
-      input: request.input,
-      history: history,
-      reasoningEffort: profile.reasoningEffort
-    )
-    let response: BridgeResponse = try await perform(
-      url: endpoint(for: profile), headers: [:], body: body, response: BridgeResponse.self
-    )
-    guard !response.output.isEmpty else {
-      throw MikroKhorosError.profile("AI bridge returned no action text")
-    }
-    return response.output
-  }
 }
 
 private struct ResponsesInputMessage: Encodable {
@@ -711,18 +927,3 @@ private struct GeminiResponse: Decodable {
   struct Candidate: Decodable { let content: GeminiContent }
   let candidates: [Candidate]
 }
-
-private struct BridgeRequest: Encodable {
-  let adapter: String
-  let model: String
-  let system: String
-  let input: String
-  let history: [AIConversationMessage]
-  let reasoningEffort: String?
-
-  enum CodingKeys: String, CodingKey {
-    case adapter, model, system, input, history
-    case reasoningEffort = "reasoning_effort"
-  }
-}
-private struct BridgeResponse: Decodable { let output: String }

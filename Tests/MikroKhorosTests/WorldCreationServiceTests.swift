@@ -168,7 +168,7 @@ final class WorldCreationServiceTests: XCTestCase {
       maximumBytes: configuration.runtime.maximumWorldBytes
     )
     XCTAssertEqual(document.schemaVersion, WorldDocument.currentSchemaVersion)
-    XCTAssertEqual(document.schemaVersion, 7)
+    XCTAssertEqual(document.schemaVersion, 8)
     XCTAssertEqual(document.worldID, result.id)
     XCTAssertEqual(document.worldName, name)
     XCTAssertTrue(document.agents.isEmpty)

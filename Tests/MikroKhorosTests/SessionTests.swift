@@ -23,22 +23,14 @@ private actor RecordingClient: AICompleting {
 
   init(response: String) { self.response = response }
 
-  func complete(
-    profile: AIProfile,
-    request: AgentModelRequest,
-    history: [AIConversationMessage]
-  ) async throws -> String {
-    requests.append(request)
-    return response
+  func complete(_ invocation: AICompletionInvocation) async throws -> AICompletionResult {
+    requests.append(invocation.request)
+    return AICompletionResult(assistantText: response)
   }
 }
 
 private struct FailingClient: AICompleting {
-  func complete(
-    profile: AIProfile,
-    request: AgentModelRequest,
-    history: [AIConversationMessage]
-  ) async throws -> String {
+  func complete(_ invocation: AICompletionInvocation) async throws -> AICompletionResult {
     throw MikroKhorosError.profile("provider unavailable")
   }
 }
@@ -51,14 +43,12 @@ private actor HistoryEchoingClient: AICompleting {
     self.earlierRequestText = earlierRequestText
   }
 
-  func complete(
-    profile: AIProfile,
-    request: AgentModelRequest,
-    history: [AIConversationMessage]
-  ) async throws -> String {
+  func complete(_ invocation: AICompletionInvocation) async throws -> AICompletionResult {
     callCount += 1
-    if callCount == 1 { return "move east" }
-    return "object (write (\(earlierRequestText)))"
+    if callCount == 1 { return AICompletionResult(assistantText: "move east") }
+    return AICompletionResult(
+      assistantText: "object (write (\(earlierRequestText)))"
+    )
   }
 }
 
@@ -512,6 +502,15 @@ final class SessionTests: XCTestCase {
   }
 
   func testProviderEndpointsRequireTlsAndDecodedProfilesAreRevalidated() throws {
+    let missingEndpoint = try AIProfile(
+      name: "Missing endpoint",
+      adapterID: "openai-compatible",
+      transport: .openAICompatible,
+      model: "model"
+    )
+    XCTAssertThrowsError(try missingEndpoint.validateAdapterOptions()) { error in
+      XCTAssertEqual((error as? MikroKhorosError)?.issue.code, "ai.profile_invalid")
+    }
     XCTAssertThrowsError(
       try AIProfile(
         name: "Remote",
@@ -565,7 +564,7 @@ final class SessionTests: XCTestCase {
     XCTAssertThrowsError(try JSONDecoder().decode(AIProfile.self, from: invalidPersistedProfile))
   }
 
-  func testAdapterCatalogMatchesSupportedOpenDesignOptions() throws {
+  func testRuntimeRegistryMatchesSupportedAdapterOptions() throws {
     let required: Set<String> = [
       "amr", "claude", "codex", "devin", "opencode", "byok-opencode",
       "hermes", "trae-cli", "grok-build", "kimi", "cursor-agent", "qwen",
@@ -573,24 +572,24 @@ final class SessionTests: XCTestCase {
       "deepseek-harness", "aider", "antigravity", "reasonix", "codebuddy",
       "mimo", "atomcode",
     ]
-    let ids = AIAdapterCatalog.definitions.map(\.id)
+    let registry = AIAdapterRegistry.loadDefault()
+    let ids = registry.definitions.map(\.id)
     XCTAssertEqual(Set(ids).count, ids.count)
     XCTAssertTrue(required.isSubset(of: Set(ids)))
     XCTAssertEqual(AIAdapterCatalog.definition(id: "openai")?.transport, .openAIResponses)
-    XCTAssertTrue(
-      AIAdapterCatalog.definition(id: "codex")?.requiresRoleSeparatedBridge == true
-    )
+    XCTAssertEqual(registry.definition(id: "codex")?.transport, .localCLI)
   }
 
-  func testCodingCLIProfileRequiresRoleSeparatedBridge() throws {
+  func testCodingCLIProfileUsesDirectLocalTransportAndLegacyBridgeRemainsReadable() throws {
     let (harness, agent, _, _) = try setup()
-    let missing = try AIProfile(
+    let direct = try AIProfile(
       name: "Codex",
       adapterID: "codex",
-      transport: .roleSeparatedBridge,
-      model: "gpt-5.6-sol"
+      transport: .localCLI,
+      model: "gpt-5.6-luna",
+      reasoningEffort: "max"
     )
-    XCTAssertThrowsError(try harness.attachProfile(missing, to: agent))
+    XCTAssertNoThrow(try harness.attachProfile(direct, to: agent))
 
     let bridged = try AIProfile(
       name: "Codex",
@@ -604,11 +603,10 @@ final class SessionTests: XCTestCase {
 }
 
 private struct RequestEchoingClient: AICompleting {
-  func complete(
-    profile: AIProfile,
-    request: AgentModelRequest,
-    history: [AIConversationMessage]
-  ) async throws -> String {
-    "object (write (This deliberately long notification supplies enough distinct words for exact echo detection))"
+  func complete(_ invocation: AICompletionInvocation) async throws -> AICompletionResult {
+    AICompletionResult(
+      assistantText:
+        "object (write (This deliberately long notification supplies enough distinct words for exact echo detection))"
+    )
   }
 }

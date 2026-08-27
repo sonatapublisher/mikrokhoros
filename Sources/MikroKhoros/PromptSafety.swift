@@ -390,8 +390,10 @@ public enum PromptSafety {
   }
 }
 
-/// The host must preserve these roles when calling a model provider. The system
-/// text must never be concatenated with the mutable input string.
+/// HTTP message providers preserve these roles. Local coding CLIs receive a
+/// bounded, length-delimited prompt envelope because their command transport
+/// does not expose an equivalent provider system role; the two values remain
+/// distinct until that final transport encoding.
 public struct AgentModelRequest: Equatable, Sendable {
   public let system: String
   public let input: String

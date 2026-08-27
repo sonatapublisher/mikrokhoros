@@ -488,6 +488,50 @@ public final class WebProjectionService: @unchecked Sendable {
     }
   }
 
+  public func settingsDiagnosed() async throws -> NativeSettingsSnapshot {
+    let snapshot = try withReadContext { context in
+      try settings(readContext: context)
+    }
+    let registry = AIAdapterRegistry.loadDefault()
+    let diagnosed = await registry.diagnose()
+      .sorted { $0.definition.id < $1.definition.id }
+      .prefix(maximumPackages)
+      .map { availability in
+        let reasoning = Set(
+          availability.models.flatMap(\.reasoningOptions)
+            + (registry.localDefinition(id: availability.definition.id)?.reasoningOptions ?? [])
+        ).sorted()
+        let serviceTiers = Set(
+          availability.models.flatMap(\.serviceTierOptions)
+            + (registry.localDefinition(id: availability.definition.id)?.serviceTierOptions ?? [])
+        ).sorted()
+        return NativeAdapterRow(
+          id: availability.definition.id,
+          label: availability.definition.name,
+          declared: true,
+          detected: availability.isDetected,
+          status: availability.status.rawValue,
+          executable: availability.resolvedExecutable.map {
+            URL(fileURLWithPath: $0).lastPathComponent
+          },
+          version: availability.version,
+          auth: availability.authStatus.rawValue,
+          modelSource: availability.modelSource.rawValue,
+          models: availability.models.map(\.id),
+          reasoning: reasoning,
+          serviceTiers: serviceTiers
+        )
+      }
+    return NativeSettingsSnapshot(
+      groups: snapshot.groups,
+      currentWorld: snapshot.currentWorld,
+      status: snapshot.status,
+      counts: snapshot.counts,
+      adapters: Array(diagnosed),
+      availability: snapshot.availability
+    )
+  }
+
   /// Projects settings and its subsystem readiness within an existing read
   /// transaction.
   public func settings(readContext context: ProductReadContext) throws
@@ -510,7 +554,26 @@ public final class WebProjectionService: @unchecked Sendable {
         }
       )
     }
-    let adapters = AIAdapterCatalog.detect().sorted { $0.definition.id < $1.definition.id }
+    let registry = AIAdapterRegistry.loadDefault()
+    let environment = ProcessInfo.processInfo.environment
+    let adapters = registry.definitions.map { definition -> AIAdapterAvailability in
+      guard definition.category == .localCLI,
+        let local = registry.localDefinition(id: definition.id)
+      else {
+        return AIAdapterAvailability(definition: definition, status: .ready)
+      }
+      let executable = AIExecutableResolver.resolve(
+        definition: local, environment: environment
+      )
+      return AIAdapterAvailability(
+        definition: definition,
+        status: executable == nil ? .notInstalled : .installed,
+        resolvedExecutable: executable,
+        authStatus: .unknown,
+        modelSource: .fallback,
+        models: local.fallbackModels
+      )
+    }.sorted { $0.definition.id < $1.definition.id }
       .prefix(
         maximumPackages
       ).map {
@@ -518,7 +581,15 @@ public final class WebProjectionService: @unchecked Sendable {
           id: $0.definition.id,
           label: $0.definition.name,
           declared: true,
-          detected: $0.isDetected
+          detected: $0.isDetected,
+          status: $0.status.rawValue,
+          executable: $0.resolvedExecutable.map { URL(fileURLWithPath: $0).lastPathComponent },
+          version: $0.version,
+          auth: $0.authStatus.rawValue,
+          modelSource: $0.modelSource.rawValue,
+          models: $0.models.map(\.id),
+          reasoning: [],
+          serviceTiers: []
         )
       }
 

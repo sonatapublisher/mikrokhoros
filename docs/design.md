@@ -11,8 +11,11 @@ and manages agents, chooses AI profiles, installs object packages, owns Inventor
 source objects, deploys concrete copies, and reads administrative state.
 
 An attached LLM is one agent’s cognition. The world has already been selected by the
-human. The LLM receives a role-separated request and returns one or more raw world
-action lines. Runtime code authorizes and executes each action against current state.
+human. HTTP message providers receive a role-separated request; local coding CLIs
+receive a bounded prompt envelope because their command interfaces do not provide an
+equivalent provider-level system role. In both cases, the provider returns final
+assistant text containing one or more raw world action lines. Runtime code authorizes
+and executes each action against current state.
 
 The first-party executable is `khoros`. Its human CLI and the agent action language
 are separate interfaces:
@@ -87,11 +90,12 @@ IDs rather than file paths.
 
 Inventory schema 4 stores the permanent folder hierarchy, source folder membership,
 fork provenance, optional exact-world binding, canonical template-source provenance,
-and artifact retention keyed by exact world ID. World schema 7 stores the display
+and artifact retention keyed by exact world ID. World schema 8 stores the display
 name, template applications and repairs, runtime-adapter identity/state, concrete
 instance revisions, instance movement and management mutations, projected topology,
 four-slot holdings, world-local credit snapshots, signed credit records, operation
-envelopes, bounded nested-invocation receipts, and bounded external-effect receipts.
+envelopes, bounded nested-invocation receipts, bounded external-effect receipts,
+model histories, and native provider continuations keyed by exact agent ID.
 The AgentStore is schema 3 and the administrative world snapshot is schema 2. The
 world catalog schema stores exact IDs, names, timestamps, and the current selection.
 
@@ -103,11 +107,13 @@ committed state before the next command loads files. Each journal records the ex
 affected world IDs; credential collection is deferred until a world-deletion
 transaction commits, so rollback can restore every retained artifact.
 
-This release is a clean persistence break. Coin/single-hand world formats, world
-schemas other than 7, AgentStore schemas other than 3, and administrative snapshots
-other than 2 are rejected. No world or agent migration is provided; legacy import and
-automatic legacy conversion are outside the product contract. The retired
-`--workspace` spelling is rejected before product mutation.
+World schema 7 is upgraded under the product lock and recoverable transaction to
+schema 8 by adding an empty continuation map while preserving agents, history,
+journal, credit, and operation state. Coin/single-hand world formats and world
+schemas older than 7, AgentStore schemas other than 3, and administrative snapshots
+other than 2 are rejected. No other legacy import or automatic conversion is part of
+the product contract. The retired `--workspace` spelling is rejected before product
+mutation.
 
 ### 3.1 Human command architecture
 
@@ -707,8 +713,10 @@ lineage, captured grants, invocation access, and exact public function signature
 ## 15. Agent request and action protocol
 
 The agent system field defines world-action syntax and safety boundaries. The input
-field contains current quoted notifications and self-state. Provider adapters
-preserve role separation.
+field contains current quoted notifications and self-state. HTTP message adapters
+preserve provider-level role separation. A local coding CLI instead receives one
+length-bounded and escaped prompt envelope; this is a transport constraint and is
+not represented as a provider system role.
 
 After model-history compaction, the runtime adds a data-only checkpoint and rebuilds
 the complete system field for the next request. Mutable world data is not promoted
@@ -736,6 +744,92 @@ are quoted in their result receipt. Failed or rejected action text is omitted.
 
 Results and interleaved notifications form one ordered YAML-compatible event stream.
 Stable error codes carry bounded details and concrete generic recovery hints.
+
+### 15.1 Provider core and local coding CLIs
+
+`AIAdapterRegistry` is created for the command/runtime lifecycle. It combines shipped
+HTTP definitions, 27 shipped local-CLI definitions, and strict declarative custom
+definitions from `<MIKROKHOROS_HOME>/adapters.local.json`. Shipped duplicate IDs are
+a programmer error. A duplicate, malformed, unknown-key, over-limit, or incompatible
+custom definition rejects the complete custom file while leaving shipped definitions
+available. A custom definition must inherit exactly one shipped local adapter; it
+cannot inherit another custom adapter or introduce a parser, closure, command
+template, shell expansion, literal environment value, or executable code.
+
+Public adapter metadata is separate from the internal runtime definition. A local
+definition declares executable candidates and an optional environment override,
+version/help/auth/model probes, fallback model metadata, prompt delivery, one of the
+eight closed wire formats, one closed event parser, session strategy, permission
+policy, environment-name references, and bounded timeouts. All 27 adapters share one
+process engine and argument-builder surface. A new adapter needs a new parser only if
+it introduces a wire format that none of the closed parsers can interpret.
+
+Executable resolution uses an exact configured path or adapter environment override,
+`PATH` with Windows `PATHEXT`, common user toolchain locations, declared fallback
+names, and then the packaged macOS Codex location. The selected path is reused for
+version, capability, authentication, model, and execution calls. Probes run by direct
+argv in a neutral temporary directory. At most eight adapters are diagnosed at once;
+within one adapter the version/compatibility gate runs before concurrent help, auth,
+and model probes. A failure is isolated to that probe or adapter, and output remains
+in deterministic registry order. The default probe timeout is five seconds with a
+60-second hard cap.
+
+Dynamic model metadata takes precedence over fallback metadata, but `default` is
+always present and the runtime never silently substitutes another model. Codex uses
+`codex login status` and `codex debug models --bundled`, falling back to
+`codex debug models`. Coding CLIs consume their own installed login and configuration;
+`local-cli` profiles reject provider endpoints. Profile fields such as reasoning,
+service tier, temperature, output-token limit, credential reference, and working
+directory are accepted only when the selected adapter definition supports them.
+
+`ProviderProcessRunner` launches the selected executable and argv directly through
+Swift Subprocess. It never invokes a shell, platform command interpreter, or
+repository script. Standard input, output, and error streams use Swift concurrency.
+Frames are parsed incrementally, are limited to 1 MiB, and feed only final assistant
+text to world-output validation. Thought, progress, status, permission, tool call,
+and tool result events never become action text. Malformed JSON, invalid ordering,
+unknown protocol frames, an oversized frame, or a successful exit without a terminal
+assistant result fails closed. Final text remains bounded by
+`maximumProviderResponseBytes`; only a 64 KiB path-free error tail may be retained for
+classification and it is never stored in world history.
+
+Activity resets an adapter-defined inactivity watchdog; there is no total-duration
+deadline while valid activity continues. Cancellation, inactivity, caller
+disconnect, and task cancellation converge on one idempotent process-tree teardown.
+POSIX launches a dedicated process group and sends TERM before KILL after three
+seconds. Windows uses a process group and kill-on-close Job Object. ACP sends
+`session/cancel` before process teardown. ACP execution performs `initialize`,
+`session/new` or `session/load`, optional model configuration, `session/prompt`,
+permission handling, updates, and the terminal response in protocol order.
+
+Cold local invocations receive the immutable action protocol, bounded prior history,
+and current observation in an escaped envelope. Warm native-session invocations send
+only the new observation. Claude and CodeBuddy use generated CLI session IDs; Codex
+and OpenCode capture their structured-stream IDs; DeepSeek Harness keeps its profile
+stdio continuation; AMR uses ACP `session/load`; other shipped adapters are
+stateless. A recognized resume-not-found response clears the continuation and makes
+exactly one cold retry. Authentication, model, protocol, timeout, and tool failures
+are not retried, and no error ever causes cross-adapter fallback.
+
+World schema 8 stores at most one single-line 512-character opaque continuation per
+real agent. The continuation is written in the same atomic world save as accepted
+model history and the action journal. Profile identity, model/options, or canonical
+working-directory changes; profile clearing; provider/protocol failure; rejected
+output; any failed world action; and concrete-world removal invalidate it. Each agent
+defaults to a lazily created owner-private directory under
+`agent-workspaces/<world-id>/<agent-id>/`. A custom working directory must already be
+an absolute directory and is canonicalized before launch. Default workspaces are not
+deleted with the agent or world because they may contain files created by the CLI.
+
+Selecting a local coding CLI is the human’s consent for that trusted CLI to use its
+existing login, configuration, tool permissions, and adapter-defined network policy.
+Its coding tool loop runs outside the world-action transaction and may change files
+or contact the network before final text is accepted; those effects cannot be rolled
+back by mikrokhoros. The final assistant text still passes output safety, action
+parsing, exact capability mediation, and the world transaction. A legacy
+`role-separated-bridge` profile remains decodable, inspectable, clearable, and
+replaceable, but has no request encoder, HTTP client, or execution path and returns
+`ai.profile_bridge_removed` when invoked.
 
 ## 16. Messenger and broadcasts
 
@@ -886,11 +980,11 @@ provider call, never auto-adapts, and is idempotent. The agent’s Eye, backpack
 native Wallet at `(4,0)`, four holding positions, Scratchpad, Messenger, and
 calculator are created by the agent lifecycle rather than the world template.
 
-The schema transition is intentionally a clean break: only world schema 7, AgentStore
-schema 3, and administrative snapshot schema 2 are supported. Coin/single-hand world
-documents, older agent catalogs, and older administrative snapshots fail closed. No
-automatic migration, legacy import, or compatibility conversion is part of this
-runtime; a new product root/world must be initialized instead.
+The current line is world schema 8, AgentStore schema 3, and administrative snapshot
+schema 2. Schema 7 worlds receive the single transactional migration described in
+section 3. Coin/single-hand world documents, world schemas older than 7, older agent
+catalogs, and older administrative snapshots fail closed. No other automatic
+migration, legacy import, or compatibility conversion is part of this runtime.
 
 Built-in object families also include portals/keys, summoners, containers,
 merchants, objectives, Library catalogs/documents, and Warehouse directories.
@@ -954,8 +1048,13 @@ atomically, a repeated start fails explicitly, and shutdown releases only the
 resources owned by that lifecycle. Overlapping stop callers join one completion
 signal that resolves only after the lifecycle is idle, so an immediate restart is
 well-defined. A start stopped before callback delivery never announces a stale URL.
-The web adapter never invokes a CLI subprocess, opens an operating-system shell,
-parses presentation output as state, or edits JSON files as an alternate runtime.
+The web adapter never opens an operating-system shell, accepts a browser-selected
+executable/argv/environment/product root, parses presentation output as state, or
+edits JSON files as an alternate runtime. Agent profile and retry capabilities call
+the same canonical provider core as the CLI, so selecting a local coding-CLI profile
+may spawn that registry-owned executable. Ordinary projections expose only its safe
+basename, status, version, and bounded model metadata—not canonical paths, working
+directories, environment-reference names, continuation IDs, or error streams.
 
 World is the spatial default and the only view with a persistent world picker.
 Choosing a world changes the browser route without mutating the persisted

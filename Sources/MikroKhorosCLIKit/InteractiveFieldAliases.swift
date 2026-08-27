@@ -155,6 +155,8 @@ public enum InteractiveFieldAliasCatalog {
       return aliases("web port", "Exact loopback TCP port from 1 through 65535.")
     case "reasoning":
       return aliases("reasoning effort", "Reasoning-effort value supported by the selected model.")
+    case "service-tier":
+      return aliases("service tier", "Optional service tier supported by the selected model.")
     case "recursive":
       return flag(
         "contained items", "Choose whether the operation includes nested contents.",
@@ -199,6 +201,11 @@ public enum InteractiveFieldAliasCatalog {
       return aliases("world", "World name, complete ID, or unique ID prefix.")
     case "world-object-id":
       return aliases("world object", "World-object name, complete ID, or unique ID prefix.")
+    case "working-directory":
+      return aliases(
+        "working directory",
+        "Optional existing absolute directory used by this local coding CLI. Leave blank for the private per-agent workspace."
+      )
     case "yes":
       return flag(
         "confirmation behavior",

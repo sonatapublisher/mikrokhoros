@@ -17,6 +17,23 @@ import XCTest
 
 @testable import MikroKhoros
 
+private struct ContinuationCompletionClient: AICompleting {
+  let response: String
+  let continuation: AIProviderContinuation
+
+  func complete(_ invocation: AICompletionInvocation) async throws -> AICompletionResult {
+    AICompletionResult(assistantText: response, continuation: continuation)
+  }
+}
+
+private struct PersistenceFailingCompletionClient: AICompleting {
+  func complete(_ invocation: AICompletionInvocation) async throws -> AICompletionResult {
+    throw MikroKhorosError.runtime(
+      "ai.provider_process_failed", "the provider fixture failed"
+    )
+  }
+}
+
 final class WorldPersistenceTests: XCTestCase {
   private func temporaryWorldURL() -> URL {
     FileManager.default.temporaryDirectory
@@ -73,6 +90,107 @@ final class WorldPersistenceTests: XCTestCase {
     XCTAssertEqual(restoredAgent.aiProfile, profile)
     XCTAssertEqual(restoredAgent.pendingBroadcasts.count, 1)
     XCTAssertEqual(restoredAgent.pendingBroadcasts.first?.id, message.id)
+  }
+
+  func testProviderContinuationPersistsOnlyWithAcceptedTurnAndFailureClearsIt() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+      "mikrokhoros-continuation-\(UUID().uuidString)", isDirectory: true
+    )
+    let url = root.appendingPathComponent("world.json")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let runtime = try WorldRuntime(
+      treasuryAuthority: testTreasuryAuthorityState,
+      productRoot: root
+    )
+    let agent = try runtime.createAgent(name: "session-agent")
+    _ = try runtime.addAgent(agent)
+    let profile = try AIProfile(
+      name: "Codex",
+      adapterID: "codex",
+      transport: .localCLI,
+      model: "gpt-5.6-luna",
+      reasoningEffort: "max"
+    )
+    try runtime.attachProfile(profile, to: agent)
+    let continuation = try AIProviderContinuation(
+      profileID: profile.id,
+      adapterID: "codex",
+      sessionKind: .capturedCLI,
+      sessionID: "thread-accepted"
+    )
+
+    _ = try runtime.sendMessage(to: agent, body: "move once", sender: "human")
+    let accepted = try await runtime.handlePendingRequest(
+      for: agent,
+      using: ContinuationCompletionClient(response: "move east", continuation: continuation)
+    )
+    XCTAssertEqual(accepted?.status, .success)
+    XCTAssertEqual(runtime.document.providerContinuations[agent.hash], continuation)
+    XCTAssertFalse(runtime.document.histories[agent.hash, default: []].isEmpty)
+    XCTAssertTrue(
+      runtime.document.events.contains {
+        if case .actions(_, let agentID, _, _, _, _, _) = $0 { return agentID == agent.hash }
+        return false
+      }
+    )
+    try WorldStore.save(runtime.document, to: url)
+    XCTAssertEqual(
+      try WorldStore.load(from: url).providerContinuations[agent.hash], continuation
+    )
+
+    _ = try runtime.sendMessage(to: agent, body: "retry after failure", sender: "human")
+    do {
+      _ = try await runtime.handlePendingRequest(
+        for: agent, using: PersistenceFailingCompletionClient()
+      )
+      XCTFail("expected provider failure")
+    } catch {
+      // Expected: the continuation is invalidated while the source event stays unread.
+    }
+    XCTAssertNil(runtime.document.providerContinuations[agent.hash])
+    XCTAssertFalse(agent.pendingBroadcasts.isEmpty)
+    try WorldStore.save(runtime.document, to: url)
+    let restored = try WorldRuntime(
+      document: WorldStore.load(from: url),
+      treasuryAuthority: testTreasuryAuthorityState,
+      productRoot: root
+    )
+    XCTAssertNil(restored.document.providerContinuations[agent.hash])
+    XCTAssertFalse(try restored.harness.resolveAgent(agent.hash).pendingBroadcasts.isEmpty)
+  }
+
+  func testRejectedProviderActionClearsContinuationAndLeavesUnreadRetryable() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+      "mikrokhoros-rejected-continuation-\(UUID().uuidString)", isDirectory: true
+    )
+    defer { try? FileManager.default.removeItem(at: root) }
+    let runtime = try WorldRuntime(
+      treasuryAuthority: testTreasuryAuthorityState,
+      productRoot: root
+    )
+    let agent = try runtime.createAgent(name: "rejected-agent")
+    _ = try runtime.addAgent(agent)
+    let profile = try AIProfile(
+      name: "Codex", adapterID: "codex", transport: .localCLI, model: "default"
+    )
+    try runtime.attachProfile(profile, to: agent)
+    let continuation = try AIProviderContinuation(
+      profileID: profile.id,
+      adapterID: "codex",
+      sessionKind: .capturedCLI,
+      sessionID: "thread-must-not-persist"
+    )
+    _ = try runtime.sendMessage(to: agent, body: "unsafe response", sender: "human")
+
+    let rejected = try await runtime.handlePendingRequest(
+      for: agent,
+      using: ContinuationCompletionClient(
+        response: "launch an operating-system command", continuation: continuation
+      )
+    )
+    XCTAssertEqual(rejected?.status, .error)
+    XCTAssertNil(runtime.document.providerContinuations[agent.hash])
+    XCTAssertFalse(agent.pendingBroadcasts.isEmpty)
   }
 
   func testRejectedModelTextIsNotPersistedInJournal() throws {
@@ -230,7 +348,7 @@ final class WorldPersistenceTests: XCTestCase {
         with: JSONEncoder().encode(WorldDocument())
       ) as? [String: Any]
     )
-    encoded["schemaVersion"] = WorldDocument.currentSchemaVersion - 1
+    encoded["schemaVersion"] = WorldDocument.currentSchemaVersion - 2
     try JSONSerialization.data(withJSONObject: encoded, options: [.sortedKeys]).write(
       to: url,
       options: .atomic
@@ -239,7 +357,7 @@ final class WorldPersistenceTests: XCTestCase {
       XCTAssertEqual((error as? MikroKhorosError)?.issue.code, "world.persistence_failed")
       XCTAssertEqual(
         (error as? MikroKhorosError)?.issue.message,
-        "unsupported world schema version found 6; required 7"
+        "unsupported world schema version found 6; required 8"
       )
     }
   }

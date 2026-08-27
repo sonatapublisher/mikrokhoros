@@ -510,7 +510,7 @@ public enum InteractiveConsole {
         if let match = matchingDefinition, tokens.count == match.path.count {
           let definition = match.definition
           guard
-            let built = try build(
+            let built = try await build(
               definition: definition,
               barrier: barrier,
               globals: globals,
@@ -699,7 +699,7 @@ public enum InteractiveConsole {
     editor: LineEditor,
     terminal: any TerminalBackend,
     commandIO: ConsoleCommandIO
-  ) throws -> InteractiveCommandSubmission? {
+  ) async throws -> InteractiveCommandSubmission? {
     var capturedGlobals = globals
     let resolvedWorldID = try selectedWorldID(globals: globals, configuration: configuration)
     if definition.requiresSelectedWorld, capturedGlobals.worldID == nil {
@@ -736,7 +736,29 @@ public enum InteractiveConsole {
     )
     var values: [String: [String]] = [:]
     var explicit = Set<String>()
+    let adapterRegistry = AIAdapterRegistry.loadDefault()
+    var profileAvailability: AIAdapterAvailability?
     for (fieldIndex, field) in definition.fields.enumerated() {
+      let selectedAdapter = values["adapter"]?.first.flatMap(adapterRegistry.definition(id:))
+      if definition.kind == .agentProfileSet, let selectedAdapter {
+        let applies: Bool
+        switch field.id {
+        case "endpoint": applies = selectedAdapter.category != .localCLI
+        case "credential-env": applies = selectedAdapter.category == .provider
+        case "temperature": applies = selectedAdapter.supportsTemperature
+        case "max-output-tokens": applies = selectedAdapter.supportsMaximumOutputTokens
+        case "reasoning": applies = selectedAdapter.supportsReasoning
+        case "service-tier": applies = selectedAdapter.supportsServiceTier
+        case "working-directory": applies = selectedAdapter.category == .localCLI
+        default: applies = true
+        }
+        if !applies { continue }
+        if selectedAdapter.category == .localCLI, profileAvailability == nil,
+          field.id != "adapter"
+        {
+          profileAvailability = await adapterRegistry.diagnose(adapterID: selectedAdapter.id)
+        }
+      }
       let management = try managementInterface(
         for: definition.kind,
         values: values,
@@ -800,6 +822,29 @@ public enum InteractiveConsole {
         globals: capturedGlobals,
         configuration: configuration
       )
+      if definition.kind == .agentProfileSet,
+        let adapterID = values["adapter"]?.first,
+        let local = adapterRegistry.localDefinition(id: adapterID)
+      {
+        switch field.id {
+        case "model":
+          available = (profileAvailability?.models ?? local.fallbackModels).map(\.id)
+        case "reasoning":
+          let model = values["model"]?.first ?? "default"
+          let modelOptions =
+            (profileAvailability?.models ?? local.fallbackModels)
+            .first(where: { $0.id == model })?.reasoningOptions ?? []
+          available = modelOptions.isEmpty ? local.reasoningOptions : modelOptions
+        case "service-tier":
+          let model = values["model"]?.first ?? "default"
+          let modelOptions =
+            (profileAvailability?.models ?? local.fallbackModels)
+            .first(where: { $0.id == model })?.serviceTierOptions ?? []
+          available = modelOptions.isEmpty ? local.serviceTierOptions : modelOptions
+        default:
+          break
+        }
+      }
       if field.id == "action" {
         available +=
           management?.actions.filter {
@@ -956,7 +1001,7 @@ public enum InteractiveConsole {
     let catalog = try WorldCatalogStore(maximumBytes: configuration.runtime.maximumWorldBytes)
     let record = try catalog.selected(globals.worldID)
     let worldURL = try WorldStore.url(for: record.id)
-    let document = try WorldStore.load(
+    let document = try WorldStore.loadMigratingIfNeeded(
       from: worldURL,
       maximumBytes: configuration.runtime.maximumWorldBytes
     )
@@ -1257,7 +1302,7 @@ enum CompletionResolver {
     case .none: return []
     case .choices(let values): return values
     case .configurationKey: return ConfigurationKey.all.map(\.path).sorted()
-    case .adapterID: return AIAdapterCatalog.definitions.map(\.id).sorted()
+    case .adapterID: return AIAdapterRegistry.loadDefault().definitions.map(\.id).sorted()
     case .filesystemPath:
       return filesystemValues(
         source: source,
@@ -1370,7 +1415,7 @@ enum CompletionResolver {
       let catalog = try? WorldCatalogStore(maximumBytes: configuration.runtime.maximumWorldBytes),
       let record = try? catalog.selected(globals.worldID),
       let url = try? WorldStore.url(for: record.id),
-      let document = try? WorldStore.load(
+      let document = try? WorldStore.loadMigratingIfNeeded(
         from: url,
         maximumBytes: configuration.runtime.maximumWorldBytes
       )

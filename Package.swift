@@ -33,11 +33,15 @@ let package = Package(
   dependencies: [
     .package(url: "https://github.com/apple/swift-crypto.git", exact: "4.3.1"),
     .package(url: "https://github.com/apple/swift-nio.git", exact: "2.101.3"),
+    .package(url: "https://github.com/swiftlang/swift-subprocess.git", exact: "0.4.0"),
   ],
   targets: [
     .target(
       name: "MikroKhoros",
-      dependencies: [.product(name: "Crypto", package: "swift-crypto")],
+      dependencies: [
+        .product(name: "Crypto", package: "swift-crypto"),
+        .product(name: "Subprocess", package: "swift-subprocess"),
+      ],
       swiftSettings: projectSwiftSettings
     ),
     .target(

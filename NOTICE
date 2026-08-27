@@ -41,6 +41,30 @@ This product contains test vectors from Google's wycheproof project.
 
 ---
 
+This product includes Swift Subprocess 0.4.0.
+
+Copyright (c) 2025 Apple Inc. and the Swift project authors
+
+  * LICENSE (Apache License 2.0; source headers identify the Swift Runtime
+    Library Exception):
+    * https://github.com/swiftlang/swift-subprocess/blob/13d087685b95d64d6aac9b94500d347bbe84c39b/LICENSE
+  * HOMEPAGE:
+    * https://github.com/swiftlang/swift-subprocess
+
+-------------------------------------------------------------------------------
+
+This product includes Swift System 1.8.1 as a transitive dependency of Swift
+Subprocess.
+
+Copyright (c) 2020 Apple Inc. and the Swift System project authors
+
+  * LICENSE (Apache License 2.0 with Runtime Library Exception):
+    * https://github.com/apple/swift-system/blob/1.8.1/LICENSE.txt
+  * HOMEPAGE:
+    * https://github.com/apple/swift-system
+
+-------------------------------------------------------------------------------
+
 This product includes SwiftNIO 2.101.3 and contains a derivation of various files
 from SwiftNIO.
 

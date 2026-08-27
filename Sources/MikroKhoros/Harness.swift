@@ -507,18 +507,18 @@ public final class Harness {
     guard agentRegistry[agent.hash] === agent else {
       throw MikroKhorosError.profile("agent is not registered with this world")
     }
-    guard let definition = AIAdapterCatalog.definition(id: profile.adapterID) else {
+    let registry = AIAdapterRegistry.loadDefault()
+    try profile.validateAdapterOptions(in: registry)
+    guard let definition = registry.definition(id: profile.adapterID) else {
       throw MikroKhorosError.profile("AI profile references an unknown adapter")
+    }
+    if profile.transport == .roleSeparatedBridge, definition.category == .localCLI {
+      agent.aiProfile = profile
+      enqueueLatestUnreadFromCarriedSources(for: agent)
+      return
     }
     guard definition.transport == profile.transport else {
       throw MikroKhorosError.profile("AI profile transport does not match its adapter")
-    }
-    if definition.requiresRoleSeparatedBridge {
-      guard profile.endpoint != nil, profile.transport == .roleSeparatedBridge else {
-        throw MikroKhorosError.profile(
-          "this coding-agent adapter requires a role-separated HTTP bridge endpoint"
-        )
-      }
     }
     agent.aiProfile = profile
     enqueueLatestUnreadFromCarriedSources(for: agent)

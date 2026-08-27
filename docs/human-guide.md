@@ -274,8 +274,28 @@ mutation. Browser-side world entry is not an identity-creation operation and doe
 auto-run provider processing.
 
 Profiles can use supported external model services, compatible local servers, or
-role-separated coding-agent adapters. Provider credentials remain human-controlled;
-adapter and model selection do not change the agent's world authority.
+direct local coding-CLI adapters. HTTP providers keep their endpoint and credential-
+reference fields. A local CLI uses its installed login/configuration and must not be
+given a provider endpoint. Adapter and model selection do not change the agent's
+world authority, but selecting a coding CLI permits its adapter-owned tool loop to
+use the effective working directory and network policy before final action text is
+accepted.
+
+Inspect local availability before configuring a profile:
+
+```bash
+khoros adapters
+khoros agent profile set Sol --adapter codex --model gpt-5.6-luna \
+  --name Sol --reasoning max
+```
+
+The guided form asks only fields supported by the selected adapter. For Codex it does
+not ask for an endpoint or credential variable; model defaults to `default`, and
+reasoning/service-tier choices come from the installed model catalog when available.
+An omitted working directory creates a private per-world/per-agent workspace lazily.
+`--working-directory` accepts only an existing absolute directory and stores its
+canonical identity. Profile selection is the consent step; there is no repeated
+confirmation before each provider turn.
 
 ### Messages, objectives, and facilities
 
@@ -603,7 +623,7 @@ The default product root is `~/.mikrokhoros`:
   Each `worlds/<world-id>.json` contains that world's journal, agent snapshots,
   holdings, deployment snapshots, listeners, reports, restock rules, Wallet snapshot
   and signed record chain, operation envelopes, and model histories. World documents
-  use schema 7.
+  use schema 8 and may contain bounded native provider continuations.
 
 `MIKROKHOROS_HOME` selects another complete product root for isolated development and
 automation. `--config <file>` overrides configuration for one command. Product data
@@ -640,11 +660,12 @@ result; the tour index includes focused recovery guidance.
 
 ### Compatibility boundary
 
-The current storage contract is intentionally a clean break: world schema 7,
-AgentStore schema 3, and administrative snapshot schema 2. Coin/single-hand and
-other older files are rejected before load. mikrokhoros has no automatic migration,
-explicit legacy import, or compatibility conversion. The retired `--workspace`
-option returns unsupported-format guidance and never mutates state.
+The current storage contract is world schema 8, AgentStore schema 3, and
+administrative snapshot schema 2. World schema 7 is upgraded transactionally by
+adding an empty provider-continuation map. Coin/single-hand and older world files are
+rejected before load. mikrokhoros has no other automatic migration, explicit legacy
+import, or compatibility conversion. The retired `--workspace` option returns
+unsupported-format guidance and never mutates state.
 
 ## Further reading
 

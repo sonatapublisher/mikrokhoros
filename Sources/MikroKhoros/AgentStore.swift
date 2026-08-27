@@ -157,19 +157,7 @@ public struct UserAgentRecord: Codable, Equatable, Sendable {
   }
 
   static func validateProfile(_ profile: AIProfile) throws {
-    guard let definition = AIAdapterCatalog.definition(id: profile.adapterID) else {
-      throw MikroKhorosError.profile("AI profile references an unknown adapter")
-    }
-    guard definition.transport == profile.transport else {
-      throw MikroKhorosError.profile("AI profile transport does not match its adapter")
-    }
-    if definition.requiresRoleSeparatedBridge,
-      profile.endpoint == nil || profile.transport != .roleSeparatedBridge
-    {
-      throw MikroKhorosError.profile(
-        "this coding-agent adapter requires a role-separated HTTP bridge endpoint"
-      )
-    }
+    try profile.validateAdapterOptions()
   }
 }
 

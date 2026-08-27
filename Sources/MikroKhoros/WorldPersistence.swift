@@ -1223,7 +1223,7 @@ private final class WorldEntropy {
 }
 
 public struct WorldDocument: Codable, Equatable, Sendable {
-  public static let currentSchemaVersion = 7
+  public static let currentSchemaVersion = 8
 
   public var schemaVersion: Int
   public var worldID: String
@@ -1232,12 +1232,13 @@ public struct WorldDocument: Codable, Equatable, Sendable {
   public var agents: [WorldAgentRecord]
   public var events: [WorldEvent]
   public var histories: [String: [AIConversationMessage]]
+  public var providerContinuations: [String: AIProviderContinuation]
   public var credit: CreditServiceSnapshot?
   public var operations: [WorldOperationEnvelope]
 
   private enum CodingKeys: String, CodingKey, CaseIterable {
     case schemaVersion, worldID, worldName, templateApplications
-    case agents, events, histories, credit, operations
+    case agents, events, histories, providerContinuations, credit, operations
   }
 
   public init(
@@ -1248,6 +1249,7 @@ public struct WorldDocument: Codable, Equatable, Sendable {
     agents: [WorldAgentRecord] = [],
     events: [WorldEvent] = [],
     histories: [String: [AIConversationMessage]] = [:],
+    providerContinuations: [String: AIProviderContinuation] = [:],
     credit: CreditServiceSnapshot? = nil,
     operations: [WorldOperationEnvelope] = []
   ) {
@@ -1258,6 +1260,7 @@ public struct WorldDocument: Codable, Equatable, Sendable {
     self.agents = agents
     self.events = events
     self.histories = histories
+    self.providerContinuations = providerContinuations
     self.credit = credit
     self.operations = operations
   }
@@ -1270,7 +1273,7 @@ public struct WorldDocument: Codable, Equatable, Sendable {
     )
     let container = try decoder.container(keyedBy: CodingKeys.self)
     let storedVersion = try container.decode(Int.self, forKey: .schemaVersion)
-    guard storedVersion == Self.currentSchemaVersion else {
+    guard storedVersion == 7 || storedVersion == Self.currentSchemaVersion else {
       throw MikroKhorosError.persistence(
         "unsupported world schema version found \(storedVersion); required \(Self.currentSchemaVersion)"
       )
@@ -1280,7 +1283,12 @@ public struct WorldDocument: Codable, Equatable, Sendable {
     ]
     guard requiredKeys.allSatisfy(container.contains) else {
       throw MikroKhorosError.persistence(
-        "world document is missing a required schema-7 field"
+        "world document is missing a required schema-\(storedVersion) field"
+      )
+    }
+    if storedVersion == Self.currentSchemaVersion, !container.contains(.providerContinuations) {
+      throw MikroKhorosError.persistence(
+        "world document is missing a required schema-8 field"
       )
     }
     let worldID = try container.decode(String.self, forKey: .worldID)
@@ -1297,6 +1305,13 @@ public struct WorldDocument: Codable, Equatable, Sendable {
       [String: [AIConversationMessage]].self,
       forKey: .histories
     )
+    providerContinuations =
+      storedVersion == 7
+      ? [:]
+      : try container.decode(
+        [String: AIProviderContinuation].self,
+        forKey: .providerContinuations
+      )
     credit = try container.decodeIfPresent(CreditServiceSnapshot.self, forKey: .credit)
     operations = try container.decode([WorldOperationEnvelope].self, forKey: .operations)
   }
@@ -1315,6 +1330,7 @@ public struct WorldDocument: Codable, Equatable, Sendable {
     try container.encode(agents, forKey: .agents)
     try container.encode(events, forKey: .events)
     try container.encode(histories, forKey: .histories)
+    try container.encode(providerContinuations, forKey: .providerContinuations)
     try container.encodeIfPresent(credit, forKey: .credit)
     try container.encode(operations, forKey: .operations)
   }
@@ -1385,6 +1401,7 @@ public final class WorldRuntime {
   public private(set) var restockRules: [String: RestockRule] = [:]
   public private(set) var activity: [ActivityRecord] = []
   private var sessions: [String: AgentSession] = [:]
+  private let productRoot: URL
   private let entropy: WorldEntropy
   private let inventoryReferenceOwner: String
   /// Operation envelopes are persisted in both the ordered event journal and
@@ -1406,7 +1423,8 @@ public final class WorldRuntime {
     document: WorldDocument = WorldDocument(),
     configuration: RuntimeConfiguration = .defaults,
     inventory: InventoryStore? = nil,
-    treasuryAuthority: TreasuryAuthorityState? = nil
+    treasuryAuthority: TreasuryAuthorityState? = nil,
+    productRoot: URL = MikroKhorosPaths.root
   ) throws {
     try configuration.validate()
     guard document.schemaVersion == WorldDocument.currentSchemaVersion else {
@@ -1435,6 +1453,13 @@ public final class WorldRuntime {
     else {
       throw MikroKhorosError.persistence("world contains history for an unknown agent")
     }
+    guard document.providerContinuations.count <= document.agents.count,
+      document.providerContinuations.keys.allSatisfy({ agentIDs.contains($0) })
+    else {
+      throw MikroKhorosError.persistence(
+        "world contains a provider continuation for an unknown agent"
+      )
+    }
     do {
       let persistenceLimits = RuntimeLimits.persistenceValidation(
         maximumCharacters: configuration.runtime.maximumWorldBytes
@@ -1449,6 +1474,7 @@ public final class WorldRuntime {
     let persistedCredit = document.credit
     let entropy = WorldEntropy()
     self.entropy = entropy
+    self.productRoot = productRoot.resolvingSymlinksInPath().standardizedFileURL
     self.inventoryReferenceOwner = InventoryIdentity.make()
     self.document = document
     self.configuration = configuration
@@ -1537,7 +1563,14 @@ public final class WorldRuntime {
       sessions[agent.hash] = AgentSession(
         harness: harness,
         agent: agent,
-        history: document.histories[agent.hash] ?? []
+        history: document.histories[agent.hash] ?? [],
+        providerContinuation: document.providerContinuations[agent.hash],
+        workingDirectory: Self.providerWorkingDirectory(
+          profile: record.initialProfile,
+          productRoot: self.productRoot,
+          worldID: document.worldID,
+          agentID: agent.hash
+        )
       )
     }
     let locationIndex = try ObjectLocationIndex(
@@ -1683,7 +1716,16 @@ public final class WorldRuntime {
         genesis: genesis
       )
     )
-    sessions[agent.hash] = AgentSession(harness: harness, agent: agent)
+    sessions[agent.hash] = AgentSession(
+      harness: harness,
+      agent: agent,
+      workingDirectory: Self.providerWorkingDirectory(
+        profile: nil,
+        productRoot: productRoot,
+        worldID: document.worldID,
+        agentID: agent.hash
+      )
+    )
     document.credit = creditService.snapshot()
     try appendCreditOperation(
       records: creditRecords(after: creditService.chain, comparedTo: previousChain),
@@ -1733,7 +1775,16 @@ public final class WorldRuntime {
         initialProfile: source.profile
       )
     )
-    sessions[agent.hash] = AgentSession(harness: harness, agent: agent)
+    sessions[agent.hash] = AgentSession(
+      harness: harness,
+      agent: agent,
+      workingDirectory: Self.providerWorkingDirectory(
+        profile: source.profile,
+        productRoot: productRoot,
+        worldID: document.worldID,
+        agentID: agent.hash
+      )
+    )
     document.credit = creditService.snapshot()
     try appendCreditOperation(
       records: creditRecords(after: creditService.chain, comparedTo: previousChain),
@@ -1753,10 +1804,25 @@ public final class WorldRuntime {
       )
     }
     try harness.setMaximumActionsPerResponse(source.maximumActionsPerResponse, for: agent)
+    let priorProfile = agent.aiProfile
     if let profile = source.profile {
       try harness.attachProfile(profile, to: agent)
     } else {
       harness.detachProfile(from: agent)
+    }
+    if let session = sessions[agent.hash] {
+      session.configureProvider(
+        profile: source.profile,
+        workingDirectory: Self.providerWorkingDirectory(
+          profile: source.profile,
+          productRoot: productRoot,
+          worldID: document.worldID,
+          agentID: agent.hash
+        )
+      )
+      if priorProfile != source.profile {
+        document.providerContinuations.removeValue(forKey: agent.hash)
+      }
     }
   }
 
@@ -1792,18 +1858,40 @@ public final class WorldRuntime {
   public func removeAgent(_ agent: Agent) throws {
     let name = agent.name
     try harness.removeAgentFromWorld(agent)
+    sessions[agent.hash]?.invalidateProviderContinuation()
+    document.providerContinuations.removeValue(forKey: agent.hash)
     document.events.append(.removeAgent(agentID: agent.hash))
     try announceThroughAthena("\(name) left the world.")
   }
 
   public func attachProfile(_ profile: AIProfile, to agent: Agent) throws {
     try harness.attachProfile(profile, to: agent)
+    sessions[agent.hash]?.configureProvider(
+      profile: profile,
+      workingDirectory: Self.providerWorkingDirectory(
+        profile: profile,
+        productRoot: productRoot,
+        worldID: document.worldID,
+        agentID: agent.hash
+      )
+    )
+    document.providerContinuations.removeValue(forKey: agent.hash)
     document.events.append(.attachProfile(agentID: agent.hash, profile: profile))
   }
 
   public func detachProfile(from agent: Agent) throws {
     _ = try record(for: agent)
     harness.detachProfile(from: agent)
+    sessions[agent.hash]?.configureProvider(
+      profile: nil,
+      workingDirectory: Self.providerWorkingDirectory(
+        profile: nil,
+        productRoot: productRoot,
+        worldID: document.worldID,
+        agentID: agent.hash
+      )
+    )
+    document.providerContinuations.removeValue(forKey: agent.hash)
     document.events.append(.detachProfile(agentID: agent.hash))
   }
 
@@ -3306,6 +3394,7 @@ public final class WorldRuntime {
     using client: (any AICompleting)? = nil
   ) async throws -> AgentTurn? {
     let session = try session(for: agent)
+    try prepareProviderWorkingDirectory(for: agent, session: session)
     let resolvedClient: any AICompleting =
       client ?? AICompletionClient(limits: configuration.runtime)
     let previousChain = creditService.chain
@@ -3330,6 +3419,7 @@ public final class WorldRuntime {
       )
     } catch {
       _ = entropy.finishRecording()
+      document.providerContinuations.removeValue(forKey: agent.hash)
       throw error
     }
     let generated = entropy.finishRecording()
@@ -3343,6 +3433,7 @@ public final class WorldRuntime {
     // drained broadcasts. A replay must never acknowledge a broadcast whose
     // corresponding history has not been durably captured.
     document.histories[agent.hash] = session.history
+    document.providerContinuations[agent.hash] = session.providerContinuation
     let actionPairs = turn.results.compactMap { result -> (index: UInt64, command: String)? in
       guard let command = result.command, result.index > 0 else { return nil }
       return (index: UInt64(result.index - 1), command: command)
@@ -3397,6 +3488,78 @@ public final class WorldRuntime {
       throw MikroKhorosError.command("agent does not belong to this world")
     }
     return session
+  }
+
+  private static func providerWorkingDirectory(
+    profile: AIProfile?,
+    productRoot: URL,
+    worldID: String,
+    agentID: String
+  ) -> String {
+    if let custom = profile?.workingDirectory {
+      return URL(fileURLWithPath: custom, isDirectory: true)
+        .resolvingSymlinksInPath().standardizedFileURL.path
+    }
+    return
+      productRoot
+      .appendingPathComponent("agent-workspaces", isDirectory: true)
+      .appendingPathComponent(worldID, isDirectory: true)
+      .appendingPathComponent(agentID, isDirectory: true)
+      .standardizedFileURL.path
+  }
+
+  /// Creates only mikrokhoros-owned default workspaces. A user-selected path
+  /// must already exist and is canonicalized before it becomes session state.
+  private func prepareProviderWorkingDirectory(
+    for agent: Agent,
+    session: AgentSession
+  ) throws {
+    guard let profile = agent.aiProfile else { return }
+    let proposed = Self.providerWorkingDirectory(
+      profile: profile,
+      productRoot: productRoot,
+      worldID: document.worldID,
+      agentID: agent.hash
+    )
+    guard profile.transport == .localCLI else {
+      session.configureProvider(profile: profile, workingDirectory: proposed)
+      return
+    }
+
+    let manager = FileManager.default
+    let canonical: String
+    if profile.workingDirectory == nil {
+      let workspaceRoot = productRoot.appendingPathComponent("agent-workspaces", isDirectory: true)
+      let worldRoot = workspaceRoot.appendingPathComponent(document.worldID, isDirectory: true)
+      let agentRoot = worldRoot.appendingPathComponent(agent.hash, isDirectory: true)
+      do {
+        for directory in [workspaceRoot, worldRoot, agentRoot] {
+          try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+          #if !os(Windows)
+            try manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+          #endif
+        }
+      } catch {
+        throw MikroKhorosError.runtime(
+          "ai.working_directory_unavailable",
+          "the private agent working directory could not be prepared"
+        )
+      }
+      canonical = agentRoot.resolvingSymlinksInPath().standardizedFileURL.path
+    } else {
+      let candidate = URL(fileURLWithPath: proposed, isDirectory: true)
+        .resolvingSymlinksInPath().standardizedFileURL
+      var isDirectory: ObjCBool = false
+      guard manager.fileExists(atPath: candidate.path, isDirectory: &isDirectory),
+        isDirectory.boolValue
+      else {
+        throw MikroKhorosError.profile(
+          "the local AI working directory must be an existing absolute directory"
+        )
+      }
+      canonical = candidate.path
+    }
+    session.configureProvider(profile: profile, workingDirectory: canonical)
   }
 
   private func record(for agent: Agent) throws -> WorldAgentRecord {
@@ -6638,6 +6801,33 @@ public enum WorldStore {
     }
   }
 
+  /// Loads a world and durably upgrades schema 7 to schema 8. Callers must
+  /// hold the product lock; the recoverable transaction keeps a failed save
+  /// from leaving a partially migrated world behind.
+  public static func loadMigratingIfNeeded(
+    from url: URL,
+    maximumBytes: Int = RuntimeLimits.defaults.maximumWorldBytes,
+    root: URL = MikroKhorosPaths.root
+  ) throws -> WorldDocument {
+    let storedVersion = try storedSchemaVersion(from: url, maximumBytes: maximumBytes)
+    let document = try load(from: url, maximumBytes: maximumBytes)
+    guard storedVersion == 7 else { return document }
+
+    let transaction = try ProductStateTransaction.begin(
+      targets: [url],
+      affectedWorldIDs: [document.worldID],
+      root: root
+    )
+    do {
+      try save(document, to: url, maximumBytes: maximumBytes)
+      try transaction.commit()
+      return document
+    } catch {
+      try? transaction.rollback()
+      throw error
+    }
+  }
+
   public static func save(
     _ document: WorldDocument,
     to url: URL,
@@ -6666,6 +6856,33 @@ public enum WorldStore {
       throw error
     } catch {
       throw MikroKhorosError.persistence("could not write the world JSON")
+    }
+  }
+
+  private static func storedSchemaVersion(from url: URL, maximumBytes: Int) throws -> Int {
+    guard FileManager.default.fileExists(atPath: url.path) else {
+      throw MikroKhorosError.runtime(
+        "world.not_found",
+        "the selected world document is unavailable"
+      )
+    }
+    do {
+      let values = try url.resourceValues(forKeys: [.fileSizeKey])
+      if let size = values.fileSize, size > maximumBytes {
+        throw MikroKhorosError.persistence("world exceeds the configured byte limit")
+      }
+      let data = try Data(contentsOf: url, options: [.mappedIfSafe])
+      guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+        object.count <= 64,
+        let version = object["schemaVersion"] as? NSNumber
+      else {
+        throw MikroKhorosError.persistence("could not read the world JSON")
+      }
+      return version.intValue
+    } catch let error as MikroKhorosError {
+      throw error
+    } catch {
+      throw MikroKhorosError.persistence("could not read the world JSON")
     }
   }
 }

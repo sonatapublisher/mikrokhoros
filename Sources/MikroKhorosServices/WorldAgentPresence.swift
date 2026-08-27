@@ -205,9 +205,10 @@ public final class WorldAgentPresenceService: @unchecked Sendable {
       maximumBytes: configuration.runtime.maximumWorldBytes
     ).load()
     let worldURL = try layout.worldURL(for: worldRecord.id)
-    let document = try WorldStore.load(
+    let document = try WorldStore.loadMigratingIfNeeded(
       from: worldURL,
-      maximumBytes: configuration.runtime.maximumWorldBytes
+      maximumBytes: configuration.runtime.maximumWorldBytes,
+      root: layout.canonicalRoot
     )
     guard document.worldID == worldRecord.id, document.credit != nil else {
       throw WorldAgentPresenceError.unavailable
@@ -216,7 +217,8 @@ public final class WorldAgentPresenceService: @unchecked Sendable {
       document: document,
       configuration: configuration,
       inventory: inventory,
-      treasuryAuthority: treasury
+      treasuryAuthority: treasury,
+      productRoot: layout.canonicalRoot
     )
     if runtime.harness.findAgent(source.id)?.isInWorld == true {
       throw WorldAgentPresenceError.alreadyPresent

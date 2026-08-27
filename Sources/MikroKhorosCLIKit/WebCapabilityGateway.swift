@@ -812,6 +812,25 @@ public final class CLIWebCapabilityGateway: WebCapabilityServing,
         throw WebCapabilityError.invalidValue("path-or-url")
       }
     }
+    if definition.kind == .agentProfileSet {
+      // Browser requests may select a registered adapter and safe model
+      // options, but host filesystem paths and environment references remain
+      // outside browser authority.
+      guard normalized["working-directory"] == nil,
+        normalized["credential-env"] == nil
+      else {
+        throw WebCapabilityError.invalidValue("working-directory")
+      }
+      if let adapterID = normalized["adapter"]?.last,
+        let adapter = AIAdapterRegistry.loadDefault().definition(id: adapterID),
+        adapter.category == .localCLI
+      {
+        for fieldID in ["endpoint", "temperature", "max-output-tokens"]
+        where normalized[fieldID] != nil {
+          throw WebCapabilityError.invalidValue(fieldID)
+        }
+      }
+    }
     if definition.kind == .inventorySecretSet { normalized["stdin"] = ["true"] }
     let requiredWorld = descriptor.scope == .selectedWorld || descriptor.scope == .explicitWorld
     let worldID = try resolvedWorldID(
@@ -1076,10 +1095,14 @@ public final class CLIWebCapabilityGateway: WebCapabilityServing,
     // browser contract is different: it reveals only that a configuration
     // file is selected, so avoid making that guarantee depend on host-specific
     // URL path rendering.
-    let standardOutput =
-      transcript.exitStatus == 0 && request.definition.kind == .configPath
-      ? "[configuration file]\n"
-      : browserSafeTranscript(transcript.standardOutput, context: context)
+    let standardOutput: String
+    if transcript.exitStatus == 0 && request.definition.kind == .configPath {
+      standardOutput = "[configuration file]\n"
+    } else {
+      let safe = browserSafeTranscript(transcript.standardOutput, context: context)
+      standardOutput =
+        request.definition.kind == .adapters ? browserSafeAdapterTranscript(safe) : safe
+    }
     let bounded = Self.boundedBrowserOutput(
       stdout: standardOutput,
       stderr: browserSafeTranscript(transcript.standardError, context: context),
@@ -1115,6 +1138,24 @@ public final class CLIWebCapabilityGateway: WebCapabilityServing,
     return replacements.reduce(value) { result, replacement in
       result.replacingOccurrences(of: replacement.0, with: replacement.1)
     }
+  }
+
+  /// CLI diagnostics may show a canonical executable path. Web receives only
+  /// its basename; environment references and probe stderr are never printed
+  /// by the canonical adapter diagnostic in the first place.
+  private func browserSafeAdapterTranscript(_ value: String) -> String {
+    value.split(separator: "\n", omittingEmptySubsequences: false).map { line in
+      let source = String(line)
+      let marker = "executable: \""
+      guard let range = source.range(of: marker), source.hasSuffix("\"") else {
+        return source
+      }
+      let pathStart = range.upperBound
+      let pathEnd = source.index(before: source.endIndex)
+      let path = String(source[pathStart..<pathEnd])
+      let basename = URL(fileURLWithPath: path).lastPathComponent
+      return String(source[..<pathStart]) + basename + "\""
+    }.joined(separator: "\n")
   }
 
   static func boundedBrowserOutput(
