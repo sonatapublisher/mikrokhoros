@@ -433,7 +433,7 @@ private final class BlockingWebHost: KhorosWebServing, @unchecked Sendable {
     _: WebLaunchRequest,
     onLaunch: @escaping @Sendable (URL) -> Void
   ) async throws {
-    onLaunch(URL(string: "http://127.0.0.1:49991/#token=test")!)
+    onLaunch(URL(string: "http://127.0.0.1:49991/")!)
     await withCheckedContinuation { continuation in
       lock.withLock {
         if stopped {
@@ -465,7 +465,7 @@ private final class ImmediateWebHost: KhorosWebServing, @unchecked Sendable {
     _: WebLaunchRequest,
     onLaunch: @escaping @Sendable (URL) -> Void
   ) async throws {
-    onLaunch(URL(string: "http://127.0.0.1:49992/#token=test")!)
+    onLaunch(URL(string: "http://127.0.0.1:49992/")!)
   }
 
   func stop() async { lock.withLock { stops += 1 } }
@@ -501,7 +501,7 @@ private final class DelayedStopWebHost: KhorosWebServing, @unchecked Sendable {
     _: WebLaunchRequest,
     onLaunch: @escaping @Sendable (URL) -> Void
   ) async throws {
-    onLaunch(URL(string: "http://127.0.0.1:49994/#token=test")!)
+    onLaunch(URL(string: "http://127.0.0.1:49994/")!)
     await withCheckedContinuation { continuation in
       lock.withLock {
         if stopStarted {
@@ -571,7 +571,7 @@ private final class PreLaunchBlockingWebHost: KhorosWebServing, @unchecked Senda
       }
     }
     guard !lock.withLock({ stopped }) else { return }
-    onLaunch(URL(string: "http://127.0.0.1:49993/#token=test")!)
+    onLaunch(URL(string: "http://127.0.0.1:49993/")!)
   }
 
   func stop() async {

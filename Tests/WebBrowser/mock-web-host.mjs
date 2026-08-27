@@ -13,7 +13,7 @@
 // limitations under the License.
 
 import { createServer } from "node:http";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { extname, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,7 +22,6 @@ const HERE = resolve(fileURLToPath(new URL(".", import.meta.url)));
 const REPOSITORY_ROOT = resolve(HERE, "../..");
 const RESOURCE_ROOT = resolve(REPOSITORY_ROOT, "Sources/MikroKhorosWeb/Resources");
 
-export const BROWSER_SESSION_COOKIE = "khoros_session_browser_test";
 export const WORLD_ID = "0123456789abcdef0123456789abcdef";
 export const AGENT_ID = "fedcba9876543210fedcba9876543210";
 
@@ -41,14 +40,13 @@ const ROUTES = Object.freeze([
   "capabilities",
   "agents",
   "inventory",
-  "packages",
   "templates",
   "settings",
   "worldCommandCompletions",
   "worldCommandExecute",
 ]);
 
-const VALID_VIEW_NAMES = new Set(["agentManager", "inventory", "packages", "templates", "settings"]);
+const VALID_VIEW_NAMES = new Set(["agentManager", "inventory", "templates", "settings"]);
 
 function copy(value) {
   if (value === undefined) return undefined;
@@ -60,33 +58,12 @@ function delay(milliseconds) {
   return new Promise((resolvePromise) => setTimeout(resolvePromise, milliseconds));
 }
 
-function randomToken() {
-  return randomBytes(32).toString("hex");
-}
-
 function requestID(prefix, sequence) {
   return `${prefix}-${sequence}`;
 }
 
 function json(value) {
   return JSON.stringify(value);
-}
-
-function parseCookies(header) {
-  const cookies = new Map();
-  if (typeof header !== "string") return cookies;
-  for (const part of header.split(";")) {
-    const separator = part.indexOf("=");
-    if (separator < 1) continue;
-    const name = part.slice(0, separator).trim();
-    const value = part.slice(separator + 1).trim();
-    if (name && !cookies.has(name)) cookies.set(name, value);
-  }
-  return cookies;
-}
-
-function validToken(value) {
-  return typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
 }
 
 function responseHeaders(plan, requestIDValue) {
@@ -123,7 +100,7 @@ function defaultWorld() {
     primaryAgents: [],
     otherAgents: [],
     objects: [],
-    reports: [],
+    notifications: [],
     currentWorldID: WORLD_ID,
     selectedWorldID: WORLD_ID,
     focusedAgentID: null,
@@ -161,15 +138,6 @@ function defaultInventory() {
   };
 }
 
-function defaultPackages() {
-  return {
-    packages: [],
-    retainedPackages: [],
-    counts: { available: 0, retained: 0 },
-    availability: { state: "ready", issues: [] },
-  };
-}
-
 function defaultTemplates() {
   return {
     templates: [],
@@ -183,7 +151,7 @@ function defaultSettings() {
     groups: [],
     adapters: [],
     status: { state: "ready", hasCurrentWorld: true },
-    counts: { worlds: 1, agents: 0, inventorySources: 0, packages: 0, templates: 0 },
+    counts: { worlds: 1, agents: 0, inventorySources: 0, templates: 0 },
     currentWorld: { id: WORLD_ID, name: "Browser Test World" },
     availability: { state: "ready", issues: [] },
   };
@@ -213,7 +181,6 @@ function createRoutes() {
     capabilities: makeRoute(defaultCapabilities()),
     agents: makeRoute(defaultAgents()),
     inventory: makeRoute(defaultInventory()),
-    packages: makeRoute(defaultPackages()),
     templates: makeRoute(defaultTemplates()),
     settings: makeRoute(defaultSettings()),
     worldCommandCompletions: makeRoute(defaultCompletions()),
@@ -226,7 +193,6 @@ function routeForPath(pathname, method) {
   if (method === "GET" && pathname === "/api/v1/web/capabilities") return "capabilities";
   if (method === "GET" && pathname === "/api/v1/agents") return "agents";
   if (method === "GET" && pathname === "/api/v1/inventory") return "inventory";
-  if (method === "GET" && pathname === "/api/v1/packages") return "packages";
   if (method === "GET" && pathname === "/api/v1/templates") return "templates";
   if (method === "GET" && pathname === "/api/v1/settings") return "settings";
   if (method === "POST" && pathname === "/api/v1/world-command/completions") return "worldCommandCompletions";
@@ -260,11 +226,18 @@ async function requestBody(request) {
 }
 
 async function serveStatic(pathname, response) {
-  const assetName = pathname === "/" ? "index.html" : pathname.slice(1);
+  let assetName = pathname === "/" ? "index.html" : pathname.slice(1);
   if (!assetName || assetName.includes("\\") || assetName.includes("\0")) {
     response.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
     response.end("Not found");
     return;
+  }
+  if (assetName.startsWith("icons/phosphor/") && assetName.endsWith(".svg")) {
+    const iconName = assetName.slice("icons/phosphor/".length);
+    assetName = `icons/phosphor/${iconName.startsWith("ph-") ? iconName : `ph-${iconName}`}`;
+  } else if (assetName.startsWith("identity-shapes/") && assetName.endsWith(".svg")) {
+    const shapeName = assetName.slice("identity-shapes/".length);
+    assetName = `identity-shapes/${shapeName.startsWith("identity-") ? shapeName : `identity-${shapeName}`}`;
   }
   const assetPath = resolve(RESOURCE_ROOT, assetName);
   const relativePath = relative(RESOURCE_ROOT, assetPath);
@@ -302,12 +275,10 @@ function responseBody(body) {
  * and lets tests vary response timing/status without copying production code.
  */
 export async function createMockWebHost({ host: listenHost = "127.0.0.1" } = {}) {
-  const sessions = new Set();
-  const bootstrapTokens = new Set();
   const routes = createRoutes();
   const requests = [];
+  const transportViolations = [];
   let requestSequence = 0;
-  let sessionSequence = 0;
   let closed = false;
   let server;
 
@@ -325,22 +296,11 @@ export async function createMockWebHost({ host: listenHost = "127.0.0.1" } = {})
     return route;
   }
 
-  function installBootstrapToken() {
-    const token = randomToken();
-    bootstrapTokens.add(token);
-    return token;
-  }
-
-  function launchURL(token, query = "") {
-    if (!validToken(token)) throw new Error("launch URL requires a 64-character hexadecimal token");
+  function url(query = "") {
     const suffix = typeof query === "string"
       ? query.replace(/^\?/, "")
       : new URLSearchParams(query).toString();
-    return `${baseURL}/${suffix ? `?${suffix}` : ""}#token=${token}`;
-  }
-
-  function sessionCookie(request) {
-    return parseCookies(request.headers.cookie).get(BROWSER_SESSION_COOKIE) || null;
+    return `${baseURL}/${suffix ? `?${suffix}` : ""}`;
   }
 
   function recordRequest(request, body, routeName) {
@@ -389,54 +349,7 @@ export async function createMockWebHost({ host: listenHost = "127.0.0.1" } = {})
     response.end(body);
   }
 
-  async function routeSession(request, response, entry, body) {
-    let payload;
-    try {
-      payload = JSON.parse(body.toString("utf8"));
-    } catch {
-      payload = null;
-    }
-    const token = payload?.token;
-    const cookie = sessionCookie(request);
-    const existingSession = cookie && sessions.has(cookie) ? cookie : null;
-    const session = existingSession || (validToken(token) && bootstrapTokens.has(token) ? randomToken() : null);
-    const sequence = ++sessionSequence;
-    if (!session) {
-      const plan = {
-        status: 401,
-        body: { error: "request_rejected" },
-        requestID: `launch-${sequence}`,
-        contentType: "application/json; charset=utf-8",
-      };
-      apiResponse(response, plan, entry);
-      return;
-    }
-    if (!existingSession) {
-      bootstrapTokens.delete(token);
-      sessions.add(session);
-    }
-    const plan = {
-      status: 200,
-      body: { ok: true },
-      requestID: null,
-      contentType: "application/json; charset=utf-8",
-    };
-    apiResponse(response, plan, entry, {
-      "set-cookie": `${BROWSER_SESSION_COOKIE}=${session}; Path=/; HttpOnly; SameSite=Strict`,
-    });
-  }
-
   async function routeAPI(request, response, entry, routeName, body) {
-    const cookie = sessionCookie(request);
-    if (!cookie || !sessions.has(cookie)) {
-      const plan = {
-        status: 401,
-        body: { error: "request_rejected" },
-        requestID: `session-${entry.sequence}`,
-      };
-      apiResponse(response, plan, entry);
-      return;
-    }
     const route = routeConfig(routeName);
     const plan = planForRoute(route, entry.sequence);
     if (routeName === "worldCommandCompletions" && body.length) {
@@ -457,14 +370,10 @@ export async function createMockWebHost({ host: listenHost = "127.0.0.1" } = {})
     const method = (request.method || "GET").toUpperCase();
     const body = await requestBody(request);
     requestSequence += 1;
-    const routeName = method === "POST" && parsed.pathname === "/api/v1/session"
-      ? "session"
-      : routeForPath(parsed.pathname, method);
+    const routeName = routeForPath(parsed.pathname, method);
     const entry = recordRequest(request, body, routeName);
-
-    if (routeName === "session") {
-      await routeSession(request, response, entry, body);
-      return;
+    if (request.headers.cookie && parsed.pathname.startsWith("/api/")) {
+      transportViolations.push({ type: "cookie", request: entry });
     }
     if (routeName) {
       await routeAPI(request, response, entry, routeName, body);
@@ -494,11 +403,10 @@ export async function createMockWebHost({ host: listenHost = "127.0.0.1" } = {})
     port,
     repositoryRoot: REPOSITORY_ROOT,
     resourceRoot: RESOURCE_ROOT,
-    installBootstrapToken,
-    launchURL,
+    url,
     setRoute,
-    expireSessions() {
-      sessions.clear();
+    transportViolations() {
+      return transportViolations.map((violation) => ({ ...violation, request: { ...violation.request } }));
     },
     requestCount(pathname, method = "GET") {
       return requests.filter((entry) => entry.path === pathname && entry.method === method).length;

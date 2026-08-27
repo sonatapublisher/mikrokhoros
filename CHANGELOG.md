@@ -5,6 +5,43 @@ runtime and the capabilities available in the current source tree.
 
 ## Unreleased
 
+### Human object surfaces and World Using
+
+- The human object model is now organized as Inventory General plus per-World
+  sources. General holds shared Config; a World duplicate inherits each field until
+  that World overrides it, and **Use from General** resumes inheritance. Using is
+  World-local and is not an Inventory tab. The same Object SDK schema supplies
+  typed fields, autocomplete/current-value choices, actions, views, navigation, and
+  results to both the interactive CLI and Web.
+- `world object list` presents installed root Using surfaces by default. Package
+  children, agent equipment, and concrete Marketplace stock remain exact runtime
+  details rather than additional installed roots. Package records remain internal
+  implementation metadata; `inventory install` accepts an object source.
+- Marketplace starts with an empty Merchant stock. World Using stock entries define
+  price, target stock (the replenishment level), and total cap (the lifetime number
+  of concrete instances). Initial fill and purchase-triggered deficits are bounded
+  by the cap, and cap exhaustion emits one human Notification per exhaustion
+  episode.
+- Fresh `default-khoros@1.1.0` uses the Marketplace 1.1.0 implementation. Persisted
+  `default-khoros@1.0.0` applications keep their exact legacy template and hidden
+  Marketplace artifact; the trusted current Using surface is exposed through a
+  canonical overlay without changing facility IDs or installing a second facility.
+  Missing or altered legacy bytes fail with `world_template.migration_artifact_missing`.
+- The canonical human event vocabulary is `world notifications list|show|follow`.
+  Direct Library, Merchant, Messenger, package, and inventory-restock command
+  spellings are hidden from Help/discovery and retained only as compatibility
+  tombstones or aliases where applicable.
+- Moving an Inventory source now means moving it between General and an exact World.
+  Harmless moves commit atomically. A move that would remove dependent World
+  duplicates previews every affected concrete object and Using record, requires two
+  confirmations separated by an approximately five-second lock, and remains
+  replayable after later moves or deletion. CLI and Web use the same host service.
+- `khoros data reset --delete-data` and Web Settings now share a guarded product
+  reset flow: exact-root preview, first confirmation, approximately five-second
+  delay, and second confirmation. Non-interactive CLI callers must also provide
+  `--confirm-delete-data`; successful reset recreates the empty first-run state and
+  continues without silently creating a default World.
+
 ### AI provider core
 
 - Coding-agent profiles now run through the native `local-cli` transport rather
@@ -71,8 +108,14 @@ runtime and the capabilities available in the current source tree.
 - Exact-port bind diagnostics use a bounded loopback-only `HEAD /` probe. A typed
   address-release race retries the same port and reports `web.port_releasing`
   instead of silently selecting another port.
-- Web session recovery and authenticated operational failures now have distinct
-  documented states, bounded public error categories, and opaque request IDs.
+- Web opens from the plain loopback endpoint printed by `khoros web`; bootstrap tokens,
+  launch fragments, browser sessions, and cookies are not required. The exact Host and
+  same-origin Origin remain enforced, and the trusted-loopback boundary is documented:
+  any local process that can reach the listener is trusted, so the listener must not be
+  proxied, forwarded, or exposed beyond the local machine.
+- Web operational failures retain bounded public categories and opaque request IDs.
+  One-shot confirmation plan IDs and authority/fingerprint checks are replay controls
+  for mutations, not Web access credentials.
 
 ## Pre-release
 
@@ -91,14 +134,16 @@ runtime and the capabilities available in the current source tree.
 - Signed local credit records for resource, property, and custody interactions
   within a world.
 
-### Packages and services
+### Object SDK and services
 
-- Declarative Object Packages, the Object SDK, typed configuration, capability
-  grants, folders, world-bound forks, and host bridges.
-- Independent deployments with captured package content, configuration, state,
-  durability, locks, identities, and replayable lineage.
-- Exact object management, listeners, reports, Marketplace restocking, and
-  explicit copy deletion.
+- Declarative Object SDK implementations, one typed Config/Using schema, capability
+  grants, internal Inventory folders, General/World duplicates and fork provenance,
+  and host bridges. Implementation
+  packages remain internal runtime artifacts.
+- Independent deployments with captured implementation content, configuration,
+  state, durability, locks, identities, and replayable lineage.
+- Exact object management, listeners, human notifications, Marketplace World Using
+  stock, and explicit copy deletion.
 - Replaceable AI profiles with external model-service transports and compatible
   local adapters.
 - Swift Crypto for local Ed25519 signing and SHA-256 integrity mechanisms.
@@ -110,9 +155,9 @@ runtime and the capabilities available in the current source tree.
 - `khoros shell <agent-selector>` for bounded in-world actions that never become
   an operating-system shell.
 - `khoros web`, served by the same native executable, with World, Agent Manager,
-  Inventory, Packages, Templates, Settings, and searchable Help views.
+  Inventory, Templates, Settings, and searchable Help views.
 - Typed browser projections, exact-world routes, contextual actions, private
-  viewers, bounded reports, local pins, and a focused World command dock.
+  viewers, bounded human notifications, local pins, and a focused World command dock.
 - The browser keeps credentials and private runtime material out of rendered
   views and mediates every capability-bearing action through the native gateway.
 

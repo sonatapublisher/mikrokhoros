@@ -80,7 +80,7 @@ public enum InteractiveFieldAliasCatalog {
     case "body":
       return aliases("message body", "Text carried by the message or record.")
     case "capability":
-      return aliases("capability", "Requested package capability to grant or revoke.")
+      return aliases("capability", "Requested object capability to grant or revoke.")
     case "container":
       return aliases("container", "Container used to limit the object listing.")
     case "count":
@@ -102,7 +102,7 @@ public enum InteractiveFieldAliasCatalog {
     case "endpoint":
       return aliases("provider endpoint", "Optional HTTPS endpoint for the selected AI adapter.")
     case "field":
-      return aliases("secret field", "Package-defined secret configuration field.")
+      return aliases("secret field", "Object-defined secret configuration field.")
     case "folder":
       return aliases(
         "Inventory folder", "Inventory folder path, name, complete ID, or unique prefix.")
@@ -112,7 +112,7 @@ public enum InteractiveFieldAliasCatalog {
     case "https-url":
       return aliases("document URL", "HTTPS URL of the document to add to the Library.")
     case "input":
-      return aliases("action input", "Package-defined field=value input for the management action.")
+      return aliases("action input", "Object-defined field=value input for the management action.")
     case "inventory":
       return aliases("Inventory source", "Inventory object name, complete ID, or unique prefix.")
     case "inventory-id":
@@ -137,6 +137,8 @@ public enum InteractiveFieldAliasCatalog {
       return aliases("model", "Model identifier understood by the selected adapter.")
     case "name":
       return aliases("name", "Human-facing name for the new or updated record.")
+    case "notification-id":
+      return aliases("notification", "Human notification complete ID or unique ID prefix.")
     case "object":
       return aliases("world object", "Concrete world-object name, complete ID, or unique prefix.")
     case "package":
@@ -146,7 +148,10 @@ public enum InteractiveFieldAliasCatalog {
     case "path":
       return aliases("path", "Path used by this command.")
     case "path-or-url":
-      return aliases("package source", "Local package path, built-in source, or HTTPS URL.")
+      // Legacy field spelling retained for parser compatibility.  It still
+      // identifies an object source; package storage is not a human-facing
+      // concept on the canonical Inventory surface.
+      return aliases("object source", "Local path, built-in source, or HTTPS URL for the object.")
     case "price":
       return aliases("price", "Credit price assigned to newly stocked copies.")
     case "priority":
@@ -157,12 +162,14 @@ public enum InteractiveFieldAliasCatalog {
       return aliases("reasoning effort", "Reasoning-effort value supported by the selected model.")
     case "service-tier":
       return aliases("service tier", "Optional service tier supported by the selected model.")
+    case "source":
+      return aliases("object source", "Local path, built-in source, or HTTPS URL for the object.")
     case "recursive":
       return flag(
         "contained items", "Choose whether the operation includes nested contents.",
         off: "selected item only", on: "include contents")
     case "report-id":
-      return aliases("report", "Report complete ID or unique ID prefix.")
+      return aliases("notification", "Human notification complete ID or unique ID prefix.")
     case "rule-id":
       return aliases("restock rule", "Restock-rule complete ID or unique ID prefix.")
     case "sender":
@@ -223,6 +230,20 @@ public enum InteractiveFieldAliasCatalog {
     field: CommandField
   ) -> InteractiveFieldAliases? {
     switch (command, field.id) {
+    case (.dataReset, "delete-data"):
+      flag(
+        "data deletion",
+        "Acknowledge that this operation will delete the product data root.",
+        off: "do not delete",
+        on: "delete product data"
+      )
+    case (.dataReset, "confirm-delete-data"):
+      flag(
+        "non-interactive confirmation",
+        "Required when running data reset without the interactive confirmation flow.",
+        off: "require confirmation",
+        on: "confirm deletion"
+      )
     case (.agentCreate, "name"):
       aliases("agent name", "Human-facing name for the new user-owned agent.")
     case (.agentProfileSet, "name"):
@@ -262,7 +283,25 @@ public enum InteractiveFieldAliasCatalog {
       aliases("world-object scope", "Optional concrete copy used to scope the Inventory view.")
     case (.inventoryCopiesDelete, "object"):
       aliases("copy to delete", "Concrete world-object name, complete ID, or unique prefix.")
-    case (.inventoryDeploy, "to"), (.worldObjectMove, "to"):
+    case (.inventoryMove, "to"):
+      aliases(
+        "destination scope",
+        "Choose General or an existing World by name, complete ID, or unique ID prefix.",
+        values: ["general": "General"]
+      )
+    case (.inventoryMove, "confirm-first"):
+      aliases(
+        "first move confirmation",
+        "Explicit non-interactive acknowledgement of the dependent-duplicate cleanup preview.",
+        values: ["false": "require first confirmation", "true": "confirm first step"]
+      )
+    case (.inventoryMove, "confirm-second"):
+      aliases(
+        "second move confirmation",
+        "Explicit non-interactive acknowledgement after the required five-second lock.",
+        values: ["false": "require second confirmation", "true": "confirm second step"]
+      )
+    case (.worldObjectMove, "to"):
       aliases("world destination", "Root world, container, or agent backpack destination.")
     case (.libraryFetch, "title"):
       aliases("document title", "Optional title shown for the fetched Library document.")

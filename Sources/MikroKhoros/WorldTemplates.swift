@@ -162,6 +162,98 @@ public struct WorldTemplateDefinition: Codable, Equatable, Sendable {
   }
 }
 
+/// A trusted upgrade path between two immutable versions of one world
+/// template.  A template application records the exact definition that was
+/// applied, so changing the built-in definition must never make an existing
+/// world appear to be corrupt or cause a second facility to be deployed.
+///
+/// The default-khoros Marketplace upgrade uses a canonical management overlay:
+/// the existing concrete facility and its object IDs stay in place, while the
+/// host exposes the new Marketplace Using surface for the exact legacy package
+/// hash.  The old package hash is part of this descriptor so a random package
+/// claiming the same version cannot enter the compatibility path.
+public enum WorldTemplateMigrationStrategy: String, Codable, Equatable, Sendable {
+  case canonicalManagementOverlay = "canonical_management_overlay"
+}
+
+public struct WorldTemplateMigration: Equatable, Sendable {
+  public let fromDefinition: WorldTemplateDefinition
+  public let toDefinition: WorldTemplateDefinition
+  public let strategy: WorldTemplateMigrationStrategy
+  public let trustedPackageContentHashes: [String: String]
+
+  public init(
+    from fromDefinition: WorldTemplateDefinition,
+    to toDefinition: WorldTemplateDefinition,
+    strategy: WorldTemplateMigrationStrategy = .canonicalManagementOverlay,
+    trustedPackageContentHashes: [String: String] = [:]
+  ) throws {
+    let fromComponents = Dictionary(
+      uniqueKeysWithValues: fromDefinition.components.map { ($0.key, $0) }
+    )
+    let toComponents = Dictionary(
+      uniqueKeysWithValues: toDefinition.components.map { ($0.key, $0) }
+    )
+    guard fromDefinition.id == toDefinition.id,
+      fromDefinition.version != toDefinition.version
+        || fromDefinition.contentHash != toDefinition.contentHash,
+      Set(fromComponents.keys) == Set(toComponents.keys),
+      strategy != .canonicalManagementOverlay
+        || fromComponents.allSatisfy({ key, from in
+          guard let to = toComponents[key] else { return false }
+          // A management overlay may change the package version (the
+          // Marketplace 1.0 -> 1.1 case), but it must not change the physical
+          // facility identity or placement.  This keeps all existing root,
+          // child, and world-template lineage IDs authoritative during an
+          // upgrade and prevents a migration descriptor from becoming a
+          // disguised duplicate deployment.
+          return from.packageID == to.packageID
+            && from.packageSource == to.packageSource
+            && from.inventoryName == to.inventoryName
+            && from.coordinate == to.coordinate
+            && from.ownedObjectKeys == to.ownedObjectKeys
+            && from.pickupLockReason == to.pickupLockReason
+        }),
+      trustedPackageContentHashes.keys.allSatisfy({ packageID in
+        fromDefinition.components.contains(where: { $0.packageID == packageID })
+      }),
+      trustedPackageContentHashes.values.allSatisfy(Self.validSHA256)
+    else {
+      throw MikroKhorosError.runtime(
+        "world_template.migration_invalid",
+        "the world-template migration is not a safe same-template upgrade"
+      )
+    }
+    self.fromDefinition = fromDefinition
+    self.toDefinition = toDefinition
+    self.strategy = strategy
+    self.trustedPackageContentHashes = trustedPackageContentHashes
+  }
+
+  public var templateID: String { fromDefinition.id }
+  public var fromVersion: String { fromDefinition.version }
+  public var fromContentHash: String { fromDefinition.contentHash }
+  public var toVersion: String { toDefinition.version }
+  public var toContentHash: String { toDefinition.contentHash }
+
+  public func matches(
+    templateID: String,
+    version: String,
+    contentHash: String
+  ) -> Bool {
+    templateID == fromDefinition.id
+      && version == fromDefinition.version
+      && contentHash == fromDefinition.contentHash
+  }
+
+  private static func validSHA256(_ value: String) -> Bool {
+    value.utf8.count == 64
+      && value.utf8.allSatisfy {
+        ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102)
+      }
+  }
+}
+
 public struct WorldTemplateComponentRecord: Codable, Equatable, Sendable {
   public let componentKey: String
   public let inventoryObjectID: String
@@ -292,9 +384,15 @@ public struct WorldTemplatePlan: Equatable, Sendable {
   public let components: [WorldTemplatePlannedComponent]
   public let inventoryFingerprint: String
   public let worldFingerprint: String
+  /// Present when the existing application is an explicitly trusted legacy
+  /// definition.  The plan still uses the persisted definition for lineage
+  /// and repair decisions; the runtime may apply this descriptor atomically
+  /// to expose the current management surface without duplicating a facility.
+  public let migration: WorldTemplateMigration?
 
   public var confirmationRequired: Bool {
-    !packagesToInstall.isEmpty || !packagesToReactivate.isEmpty
+    (migration?.strategy != .canonicalManagementOverlay)
+      || !packagesToInstall.isEmpty || !packagesToReactivate.isEmpty
       || !foldersToCreate.isEmpty || !sourcesToCreate.isEmpty
   }
 
@@ -324,19 +422,61 @@ public struct WorldTemplateRuntimeApplyResult: Equatable, Sendable {
 
 public final class WorldTemplateCatalog: @unchecked Sendable {
   public let definitions: [WorldTemplateDefinition]
+  public let compatibilityDefinitions: [WorldTemplateDefinition]
+  public let migrations: [WorldTemplateMigration]
 
-  public init(definitions: [WorldTemplateDefinition]) throws {
+  public init(
+    definitions: [WorldTemplateDefinition],
+    compatibilityDefinitions: [WorldTemplateDefinition] = [],
+    migrations: [WorldTemplateMigration] = []
+  ) throws {
     guard Set(definitions.map(\.id)).count == definitions.count else {
       throw MikroKhorosError.runtime(
         "world_template.component_invalid",
         "the world-template catalog contains duplicate identifiers"
       )
     }
+    guard
+      !compatibilityDefinitions.contains(where: { definition in
+        definitions.contains(where: {
+          $0.id == definition.id
+            && ($0.version == definition.version || $0.contentHash == definition.contentHash)
+        })
+      }),
+      // There can be many historical versions of a template, but never two
+      // different definitions claiming the same id/version.  Otherwise an
+      // exact hash lookup would make the persisted identity ambiguous.
+      Set(compatibilityDefinitions.map { "\($0.id)\u{0}\($0.version)" }).count
+        == compatibilityDefinitions.count,
+      Set(
+        migrations.map {
+          "\($0.fromDefinition.id)\u{0}\($0.fromDefinition.version)\u{0}\($0.toDefinition.version)"
+        }
+      ).count == migrations.count,
+      migrations.allSatisfy({ migration in
+        definitions.contains(where: { $0 == migration.toDefinition })
+          && compatibilityDefinitions.contains(where: { $0 == migration.fromDefinition })
+      })
+    else {
+      throw MikroKhorosError.runtime(
+        "world_template.migration_invalid",
+        "the world-template catalog contains an untrusted compatibility definition"
+      )
+    }
     self.definitions = definitions.sorted { $0.id < $1.id }
+    self.compatibilityDefinitions = compatibilityDefinitions.sorted {
+      if $0.id != $1.id { return $0.id < $1.id }
+      return $0.version < $1.version
+    }
+    self.migrations = migrations
   }
 
   public static func installedCLI() -> WorldTemplateCatalog {
-    try! WorldTemplateCatalog(definitions: [.defaultKhoros])
+    try! WorldTemplateCatalog(
+      definitions: [.defaultKhoros],
+      compatibilityDefinitions: [.defaultKhorosV1],
+      migrations: [WorldTemplateDefinition.defaultKhorosMigrationV1]
+    )
   }
 
   public func resolve(_ id: String) throws -> WorldTemplateDefinition {
@@ -349,6 +489,40 @@ public final class WorldTemplateCatalog: @unchecked Sendable {
       )
     }
     return result
+  }
+
+  /// Resolves only an exact persisted definition.  Version and content hash
+  /// are both required; an unknown old version is a corruption/migration
+  /// error, not an invitation to reinterpret the world as the current one.
+  public func resolvePersisted(
+    templateID: String,
+    version: String,
+    contentHash: String
+  ) throws -> WorldTemplateDefinition {
+    let candidates = (definitions + compatibilityDefinitions).filter {
+      $0.id == templateID && $0.version == version && $0.contentHash == contentHash
+    }
+    guard candidates.count == 1, let result = candidates.first else {
+      throw MikroKhorosError.runtime(
+        "world_template.application_corrupt",
+        "the persisted world-template definition is not a trusted installed version",
+        details: [
+          "template": templateID,
+          "version": version,
+          "content_hash": contentHash,
+        ]
+      )
+    }
+    return result
+  }
+
+  public func migration(
+    from source: WorldTemplateDefinition,
+    to target: WorldTemplateDefinition
+  ) -> WorldTemplateMigration? {
+    migrations.first {
+      $0.fromDefinition == source && $0.toDefinition == target
+    }
   }
 }
 
@@ -374,9 +548,9 @@ public final class WorldTemplateService: @unchecked Sendable {
     runtime: WorldRuntime,
     autoAdapt: Bool = false
   ) throws -> WorldTemplatePlan {
-    let definition = try catalog.resolve(templateID)
+    let requestedDefinition = try catalog.resolve(templateID)
     let matchingApplications = runtime.document.templateApplications.filter {
-      $0.templateID == definition.id
+      $0.templateID == requestedDefinition.id
     }
     guard matchingApplications.count <= 1 else {
       throw MikroKhorosError.runtime(
@@ -384,15 +558,41 @@ public final class WorldTemplateService: @unchecked Sendable {
         "the world contains more than one application of this template"
       )
     }
+    let persistedDefinition: WorldTemplateDefinition?
     if let existing = matchingApplications.first {
-      guard existing.templateVersion == definition.version,
-        existing.templateContentHash == definition.contentHash
-      else {
+      persistedDefinition = try catalog.resolvePersisted(
+        templateID: existing.templateID,
+        version: existing.templateVersion,
+        contentHash: existing.templateContentHash
+      )
+      guard persistedDefinition?.id == requestedDefinition.id else {
         throw MikroKhorosError.runtime(
           "world_template.application_corrupt",
-          "the applied template does not match the installed built-in definition"
+          "the applied template does not match the requested template"
         )
       }
+    } else {
+      persistedDefinition = nil
+    }
+    // A legacy application remains the lineage authority for repair and
+    // duplicate detection.  Its trusted migration is carried on the plan so
+    // the runtime can expose the current management contract atomically.
+    let definition = persistedDefinition ?? requestedDefinition
+    let migration = persistedDefinition.flatMap {
+      catalog.migration(from: $0, to: requestedDefinition)
+    }
+    if let persistedDefinition, persistedDefinition != requestedDefinition,
+      migration == nil
+    {
+      throw MikroKhorosError.runtime(
+        "world_template.migration_unavailable",
+        "the persisted world-template version has no trusted upgrade path",
+        details: [
+          "template": requestedDefinition.id,
+          "from_version": persistedDefinition.version,
+          "to_version": requestedDefinition.version,
+        ]
+      )
     }
     let applicationID = matchingApplications.first?.id ?? InventoryIdentity.make()
 
@@ -407,15 +607,42 @@ public final class WorldTemplateService: @unchecked Sendable {
         let expected = try FirstPartyPackageCatalog.data(
           named: String(component.packageSource.dropFirst("builtin:".count))
         )
-        guard retained.contentHash == SHA256Digest.hex(expected) else {
+        let isCurrentPackage = retained.contentHash == SHA256Digest.hex(expected)
+        let isTrustedMigratedPackage =
+          migration?.trustedPackageContentHashes[
+            component.packageID
+          ] == retained.contentHash
+        guard isCurrentPackage || isTrustedMigratedPackage else {
           throw MikroKhorosError.runtime(
             "world_template.component_invalid",
-            "a retained facility package does not match the trusted built-in package",
-            details: ["package": component.packageID]
+            "a retained facility source does not match the trusted built-in object source",
+            details: ["object_source": component.inventoryName]
           )
         }
-        if !retained.visible { packagesToReactivate.append(component.packageSource) }
+        // A legacy overlay may keep an exact old package hidden.  It remains
+        // usable through its retained content hash, and must not be
+        // "reactivated" by installing the current bytes under a different
+        // version.  Current definitions still use the normal reactivation
+        // path.
+        if !retained.visible, migration == nil {
+          packagesToReactivate.append(component.packageSource)
+        }
       } else {
+        if let migration,
+          migration.trustedPackageContentHashes[component.packageID] != nil
+        {
+          throw MikroKhorosError.runtime(
+            "world_template.migration_artifact_missing",
+            "a trusted legacy object source required by this world-template migration is missing",
+            details: [
+              "object_source": component.inventoryName,
+              "version": component.packageVersion,
+            ],
+            suggestions: [
+              "restore the retained legacy object source before applying the template migration"
+            ]
+          )
+        }
         packagesToInstall.append(component.packageSource)
       }
     }
@@ -441,8 +668,28 @@ public final class WorldTemplateService: @unchecked Sendable {
         else {
           throw MikroKhorosError.runtime(
             "world_template.component_invalid",
-            "a canonical template source has the wrong package identity",
+            "a canonical template source has the wrong internal source identity",
             details: ["component": component.key]
+          )
+        }
+        let expectedPackageHash: String
+        if let trustedLegacyHash = migration?.trustedPackageContentHashes[component.packageID] {
+          expectedPackageHash = trustedLegacyHash
+        } else {
+          let currentBytes = try FirstPartyPackageCatalog.data(
+            named: String(component.packageSource.dropFirst("builtin:".count))
+          )
+          expectedPackageHash = SHA256Digest.hex(currentBytes)
+        }
+        guard source.packageHash == expectedPackageHash else {
+          throw MikroKhorosError.runtime(
+            "world_template.component_invalid",
+            "a canonical template source has package content different from the trusted source",
+            details: [
+              "component": component.key,
+              "expected_hash": expectedPackageHash,
+              "actual_hash": source.packageHash,
+            ]
           )
         }
         let readiness = try inventory.readiness(of: source)
@@ -588,7 +835,8 @@ public final class WorldTemplateService: @unchecked Sendable {
       sourcesToCreate: sourcesToCreate,
       components: planned,
       inventoryFingerprint: try fingerprint(inventory.document),
-      worldFingerprint: try fingerprint(runtime.document)
+      worldFingerprint: try fingerprint(runtime.document),
+      migration: migration
     )
   }
 
@@ -664,7 +912,11 @@ public final class WorldTemplateService: @unchecked Sendable {
             templateID: plan.definition.id,
             templateVersion: plan.definition.version,
             componentKey: component.key
-          )
+          ),
+          expectedPackageHash: plan.migration?.trustedPackageContentHashes[
+            component.packageID
+          ],
+          includeHiddenPackage: plan.migration != nil
         )
         createdSources.append(source.id)
       }
@@ -684,7 +936,8 @@ public final class WorldTemplateService: @unchecked Sendable {
         sourcesToCreate: [],
         components: refreshed.components,
         inventoryFingerprint: refreshed.inventoryFingerprint,
-        worldFingerprint: refreshed.worldFingerprint
+        worldFingerprint: refreshed.worldFingerprint,
+        migration: refreshed.migration
       )
       let runtimeResult = try runtime.applyWorldTemplate(stablePlan)
       return WorldTemplateApplyResult(
@@ -743,9 +996,41 @@ public final class WorldTemplateService: @unchecked Sendable {
 
 extension WorldTemplateDefinition {
   public static var defaultKhoros: WorldTemplateDefinition {
+    makeDefaultKhoros(
+      templateVersion: "1.1.0",
+      marketplacePackageVersion: "1.1.0"
+    )
+  }
+
+  /// The exact definition used before the Marketplace Using surface was
+  /// added.  It is retained solely as a trusted persisted-world compatibility
+  /// definition; fresh applications always use `defaultKhoros` above.
+  public static var defaultKhorosV1: WorldTemplateDefinition {
+    makeDefaultKhoros(
+      templateVersion: "1.0.0",
+      marketplacePackageVersion: "1.0.0"
+    )
+  }
+
+  public static var defaultKhorosMigrationV1: WorldTemplateMigration {
+    try! WorldTemplateMigration(
+      from: .defaultKhorosV1,
+      to: .defaultKhoros,
+      strategy: .canonicalManagementOverlay,
+      trustedPackageContentHashes: [
+        FirstPartyPackageID.marketplace:
+          "7a0109fc0c7a207c113f0edc13693b16fd08f617e55791602c2472d5ef14c8d5"
+      ]
+    )
+  }
+
+  private static func makeDefaultKhoros(
+    templateVersion: String,
+    marketplacePackageVersion: String
+  ) -> WorldTemplateDefinition {
     try! WorldTemplateDefinition(
       id: "default-khoros",
-      version: "1.0.0",
+      version: templateVersion,
       displayName: "Default Khoros",
       summary: "The built-in collaborative facilities for a mikrokhoros world.",
       components: [
@@ -787,7 +1072,7 @@ extension WorldTemplateDefinition {
         try! WorldTemplateComponentDefinition(
           key: DefaultKhorosComponent.marketplace.rawValue,
           packageID: FirstPartyPackageID.marketplace,
-          packageVersion: "1.0.0",
+          packageVersion: marketplacePackageVersion,
           packageSource: "builtin:marketplace",
           inventoryName: "Marketplace",
           coordinate: DefaultKhorosLayout.marketplace,

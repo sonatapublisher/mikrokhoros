@@ -241,10 +241,14 @@ def main() -> int:
                 )
             tab_completion_start = len(output)
             os.write(master, b"\t")
+            # The palette renders the human-facing alias ("ask me first"),
+            # while accepting a completion places its canonical CLI value in
+            # the editing buffer.  The initial frame above verifies the
+            # alias; this frame verifies the value that will be submitted.
             read_until_after(
                 master,
                 output,
-                b"3/3 confirmation behavior [optional] \xe2\x80\xba ask me first",
+                b"3/3 confirmation behavior [optional] \xe2\x80\xba false",
                 tab_completion_start,
                 5,
             )

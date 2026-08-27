@@ -43,11 +43,6 @@
                 <span>Inventory</span>
                 <img class="menu-check" src="/icons/phosphor/check.svg" alt="Current view" hidden>
               </button>
-              <button class="menu-row" type="button" role="menuitemradio" aria-checked="false" data-app-view="packages">
-                <img class="menu-icon" src="/icons/phosphor/package.svg" alt="">
-                <span>Packages</span>
-                <img class="menu-check" src="/icons/phosphor/check.svg" alt="Current view" hidden>
-              </button>
               <button class="menu-row" type="button" role="menuitemradio" aria-checked="false" data-app-view="templates">
                 <img class="menu-icon" src="/icons/phosphor/file-text.svg" alt="">
                 <span>Templates</span>
@@ -150,18 +145,18 @@
           </div>
           <div class="world-header-actions">
             <div class="menu-anchor notification-anchor">
-              <button class="glass-control notification-trigger" id="notificationTrigger" type="button" aria-label="World reports. No reports" aria-haspopup="dialog" aria-expanded="false" aria-controls="notificationPopover">
+              <button class="glass-control notification-trigger" id="notificationTrigger" type="button" aria-label="Notifications. No notifications" aria-haspopup="dialog" aria-expanded="false" aria-controls="notificationPopover">
                 <span class="notification-icon-wrap">
                   <img class="control-icon" src="/icons/phosphor/bell.svg" alt="">
-                  <span class="notification-cue" id="notificationCue" hidden><span class="sr-only">New report available</span></span>
+                  <span class="notification-cue" id="notificationCue" hidden><span class="sr-only">New notification available</span></span>
                 </span>
-                <span class="notification-preview" id="notificationPreview">No reports</span>
+                <span class="notification-preview" id="notificationPreview">No notifications</span>
               </button>
-              <section class="floating-popover notification-popover" id="notificationPopover" role="dialog" aria-label="World reports" hidden>
+              <section class="floating-popover notification-popover" id="notificationPopover" role="dialog" aria-label="Notifications" hidden>
                 <div class="popover-header">
                   <div>
-                    <h2>World reports</h2>
-                    <p>Recent object reports from this exact world</p>
+                    <h2>Notifications</h2>
+                    <p>Recent human notifications from this exact world</p>
                   </div>
                   <span class="quiet-badge" id="reportCount">Showing 0</span>
                 </div>

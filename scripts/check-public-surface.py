@@ -142,6 +142,10 @@ TECHNICAL_ROLE = re.compile(
     r"(?i)(?:\brole\s*:\s*\"(?:system|assistant|user|developer)\"|"
     r"[\"']role[\"']\s*[:=]\s*[\"'](?:system|assistant|user|developer)[\"'])"
 )
+TECHNICAL_TOOL_SCHEMA = re.compile(
+    r"(?i)(?:\bmcp__[A-Za-z0-9_-]+\b|\bexec_command\b|\btool_call\b|"
+    r"\bfunction_call\b|[\"']tools?[\"']\s*:\s*\[)"
+)
 TECHNICAL_LOOPBACK_URL = re.compile(
     r"(?i)https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::(?:[0-9]+|\\\\?\([^)]*\\\\?\)))?(?:[/#?][^\s\"']*)?"
 )
@@ -163,6 +167,17 @@ TEST_SECRET_OBJECT = re.compile(r'(?is)["\']secret["\']\s*:\s*["\'][^"\'\r\n]*["
 TEST_ESCAPED_SECRET_STRING = re.compile(
     r'(?is)"(?:\\\\.|[^"\\\\])*\bsecret\b(?:\\\\.|[^"\\\\])*"'
 )
+
+# These exact implementation files necessarily name provider adapters, wire
+# roles, or provider tool-event keys.  They are runtime protocol code, not
+# shipped prose.  Keep the exemption path-scoped so the same literals remain
+# forbidden everywhere else in the repository.
+TECHNICAL_AI_IMPLEMENTATION_FILES = {
+    "Sources/MikroKhoros/AI.swift",
+    "Sources/MikroKhoros/LocalCLIAdapters.swift",
+    "Sources/MikroKhoros/LocalCLIProviderEngine.swift",
+    "Sources/MikroKhoros/ProviderProtocols.swift",
+}
 
 # Sensitive-content patterns intentionally match values and protocol markers,
 # not ordinary public security guidance such as the words "credential" or
@@ -846,9 +861,10 @@ def forbidden_scan_text(relative_path: str, text: str) -> str | None:
             for line in text.splitlines()
         )
 
-    if relative_path == "Sources/MikroKhoros/AI.swift":
+    if relative_path in TECHNICAL_AI_IMPLEMENTATION_FILES:
         text = TECHNICAL_PROVIDER.sub("technical-provider", text)
         text = TECHNICAL_ROLE.sub("technical-role", text)
+        text = TECHNICAL_TOOL_SCHEMA.sub("technical-tool-schema", text)
         text = TECHNICAL_LOOPBACK_URL.sub("technical-loopback-url", text)
     elif relative_path in {
         "Sources/MikroKhorosWeb/WebServer.swift",

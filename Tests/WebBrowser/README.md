@@ -6,7 +6,10 @@ outside the Swift package targets and is never included in the `khoros` runtime.
 The mock host serves `Sources/MikroKhorosWeb/Resources/index.html`,
 `app.js`, `styles.css`, and their referenced assets directly from the checked-in
 repository. It only supplies the API boundary and does not copy or transform
-the Web client. Each test starts a fresh loopback host and browser session.
+the Web client. Each test starts a fresh loopback host and opens its base URL
+directly. The harness deliberately sends no bootstrap request, token fragment,
+or cookie; reloads, deep links, tabs, and browser profiles exercise the same
+plain loopback endpoint.
 
 Install the pinned development dependency and run the suite from this
 directory:

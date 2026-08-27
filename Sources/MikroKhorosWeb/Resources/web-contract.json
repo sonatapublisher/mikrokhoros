@@ -2,7 +2,7 @@
   "schema_version": 1,
   "contract_version": 1,
   "assets": {
-    "app.js": "1e16f612f1b7ad882cb01bc49b9d5a3a1523e952e8e85a58956f3c6f2b869aa9",
+    "app.js": "61db44afea249719d8e1c0a2632dcbc1d2944df43639b705b4bae6290e0c72e7",
     "google-sans-flex-latin-ext.woff2": "d4cb271638d97c08301098b629bb7dc4e216b09cfe4b8dfae368bfa99412b3e2",
     "google-sans-flex-latin.woff2": "fa677db111b6e8c5db7c0ce6d5aec1f45e3a98fa25fd3fc75b39b4c5987bac58",
     "google-sans-flex-vietnamese.woff2": "88d3e82ce4da4f50d41cb3dceac2e4a5c211874449045cd7e3a114bbebe949a5",
@@ -14,7 +14,7 @@
     "identity-square-fill.svg": "d063bef0cecd080eb8b7f151979237b3063fe4945fc8221042427a2dfba9330b",
     "identity-star-fill.svg": "c9e53f6a01652ab9bf002ef90b3e5002989da05a547bdd1b489f6dac6f20e943",
     "identity-triangle-fill.svg": "544d51d600a12204f4e6126d6f0f421b13e7c23b1a5e02f4abc11ddc5c171a6c",
-    "index.html": "9c2dafdfe55c9706977b859ef792895db7d2821de6a7118deee34d523c5e38f0",
+    "index.html": "798e38ecd0a102040bed8fbec7774f01f25b411b9506a763e84065682620dfa7",
     "ph-archive.svg": "b95aac2d4d29ad5028e7c329cccacd9d648bac19ce59934e400196f04b2cef4e",
     "ph-arrow-elbow-down-left.svg": "5774016920df19d498b24c1c059558c3ac2c0f9fe22f5efef165b87a6a22e8d8",
     "ph-arrow-left.svg": "7ab99b9f1566e343aac25eea75e443094be3e66deb90d7e7797c087210da4574",

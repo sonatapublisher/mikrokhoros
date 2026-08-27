@@ -29,6 +29,11 @@ public enum FirstPartyPackageID {
   public static let warehouse = "org.mikrokhoros.warehouse"
   public static let marketplace = "org.mikrokhoros.marketplace"
 
+  public static let marketplaceConfigureStockOperation =
+    "org.mikrokhoros.marketplace.using.configure-stock"
+  public static let marketplaceStockStatusOperation =
+    "org.mikrokhoros.marketplace.using.stock-status"
+
   public static let all = [
     userWorkspace, pencil, printer, paper, athena, objectiveBoard, library, warehouse,
     marketplace,
@@ -58,8 +63,8 @@ public enum FirstPartyPackageCatalog {
     default:
       throw MikroKhorosError.runtime(
         "object_package.builtin_not_found",
-        "the requested built-in object package does not exist",
-        details: ["package": name]
+        "the requested built-in object source does not exist",
+        details: ["object_source": name]
       )
     }
     let installation = PackageInstallationPolicy(
@@ -377,9 +382,13 @@ public enum FirstPartyPackageCatalog {
         )
       )
     case FirstPartyPackageID.marketplace:
+      let sourceField = try marketplaceSourceField()
+      let priceField = try marketplacePriceField()
+      let targetField = try marketplaceTargetField()
+      let capField = try marketplaceCapField()
       return try ObjectPackageManifest(
         id: id,
-        version: "1.0.0",
+        version: "1.1.0",
         displayName: "Marketplace",
         runtime: .nativeSwift,
         installation: templateInstallation,
@@ -408,7 +417,51 @@ public enum FirstPartyPackageCatalog {
           )
         ],
         management: try ObjectManagementInterface(
-          views: [try ManagementView(id: "stock", source: "state", scope: .world)]
+          actions: [
+            try ManagementAction(
+              id: "stock-add",
+              summary: "Add a world-local stock entry and fill it to the target stock.",
+              inputFields: [sourceField, priceField, targetField, capField],
+              mutating: true,
+              scope: .world,
+              action: try DeclarativeAction(kind: .return),
+              result: marketplaceStockResult
+            ),
+            try ManagementAction(
+              id: "stock-update",
+              summary: "Update a world-local stock entry and refill it immediately if needed.",
+              inputFields: [
+                try marketplaceStockIDField(), priceField, targetField, capField,
+              ],
+              mutating: true,
+              scope: .world,
+              action: try DeclarativeAction(kind: .return),
+              result: marketplaceStockResult
+            ),
+            try ManagementAction(
+              id: "stock-remove",
+              summary: "Remove a world-local stock entry without deleting existing items.",
+              inputFields: [try marketplaceStockIDField()],
+              mutating: true,
+              scope: .world,
+              action: try DeclarativeAction(kind: .return),
+              result: ["removed": .boolean]
+            ),
+          ],
+          views: [
+            try ManagementView(
+              id: "stock",
+              summary: "World-local stock entries and their concrete saleable items.",
+              source: "state",
+              scope: .world,
+              result: [
+                "merchant_id": .text,
+                "shop_id": .text,
+                "saleable_count": .integer,
+                "stock": .text,
+              ]
+            )
+          ]
         )
       )
     default:
@@ -420,6 +473,133 @@ public enum FirstPartyPackageCatalog {
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
     return try encoder.encode(manifest(named: name))
+  }
+
+  /// Exact Marketplace contract shipped by default-khoros 1.0.0.
+  ///
+  /// Persisted deployment snapshots retain this manifest and must remain
+  /// replayable after Marketplace 1.1 adds its Human Using actions.  This is
+  /// deliberately a single, closed compatibility contract—not a request to
+  /// accept arbitrary older manifests by package id or semantic version.
+  static func legacyMarketplaceV1Manifest() throws -> ObjectPackageManifest {
+    try ObjectPackageManifest(
+      id: FirstPartyPackageID.marketplace,
+      version: "1.0.0",
+      displayName: "Marketplace",
+      runtime: .nativeSwift,
+      installation: PackageInstallationPolicy(
+        onInstall: .registerOnly,
+        additionalInventoryObjects: .allow
+      ),
+      object: DeclarativeObjectDefinition(
+        type: "shop.object",
+        name: "Marketplace",
+        summary: "An infinite shop container anchored by a Merchant.",
+        container: true,
+        invocationAccess: .surface
+      ),
+      ownedObjects: [
+        try DeclarativeOwnedObjectDefinition(
+          id: "merchant",
+          coordinate: .origin,
+          object: DeclarativeObjectDefinition(
+            type: "merchant.object",
+            name: "merchant",
+            summary:
+              "Accepts credit from an exact payer wallet and reserves concrete shop objects.",
+            invocationAccess: .surface,
+            functions: [
+              "catalog": try nativeFunction(),
+              "buy": try nativeFunction(parameters: ["item_selector", "payer_wallet_id"]),
+            ]
+          )
+        )
+      ],
+      management: try ObjectManagementInterface(
+        views: [try ManagementView(id: "stock", source: "state", scope: .world)],
+        legacyReportsEncoding: true
+      )
+    )
+  }
+
+  private static func marketplaceSourceField() throws -> ManagementField {
+    try ManagementField(
+      id: "source-object",
+      label: "Object source",
+      summary:
+        "Choose a General object or an existing fork in this world. Continuing with a General object automatically creates and installs its world fork.",
+      kind: .text,
+      control: .autocomplete,
+      required: true,
+      optionSource: .dynamic,
+      completion: try ManagementCompletion(
+        minimumCharacters: 0,
+        maximumSuggestions: 20
+      )
+    )
+  }
+
+  private static func marketplacePriceField() throws -> ManagementField {
+    try ManagementField(
+      id: "price",
+      label: "Price",
+      summary: "Credit price for every concrete item created by this stock entry.",
+      kind: .decimal,
+      control: .decimal,
+      required: true,
+      minimum: 0.01
+    )
+  }
+
+  private static func marketplaceTargetField() throws -> ManagementField {
+    try ManagementField(
+      id: "target-stock",
+      label: "Target stock",
+      summary: "The saleable quantity the merchant refills back to immediately.",
+      kind: .integer,
+      control: .integer,
+      required: true,
+      minimum: 0
+    )
+  }
+
+  private static func marketplaceCapField() throws -> ManagementField {
+    try ManagementField(
+      id: "total-cap",
+      label: "Total cap",
+      summary: "The lifetime total number of concrete instances this entry may create.",
+      kind: .integer,
+      control: .integer,
+      required: true,
+      minimum: 0
+    )
+  }
+
+  private static func marketplaceStockIDField() throws -> ManagementField {
+    try ManagementField(
+      id: "stock-id",
+      label: "Stock entry",
+      summary: "The exact world-local stock entry to change.",
+      kind: .text,
+      control: .autocomplete,
+      required: true,
+      optionSource: .dynamic,
+      completion: try ManagementCompletion(
+        minimumCharacters: 0,
+        maximumSuggestions: 20
+      )
+    )
+  }
+
+  private static var marketplaceStockResult: [String: ManagementFieldKind] {
+    [
+      "rule_id": .text,
+      "source_object_id": .text,
+      "price": .decimal,
+      "target_stock": .integer,
+      "total_cap": .integer,
+      "total_created": .integer,
+    ]
   }
 
   private static func nativeFunction(
@@ -554,16 +734,21 @@ public struct FirstPartyObjectRuntimeAdapter: ObjectRuntimeAdapter {
     encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
     let canonical = try FirstPartyPackageCatalog.manifest(named: manifest.id)
     let received = try encoder.encode(manifest)
-    let expected = try encoder.encode(canonical)
+    var trustedContracts = [try encoder.encode(canonical)]
+    if manifest.id == FirstPartyPackageID.marketplace {
+      trustedContracts.append(
+        try encoder.encode(FirstPartyPackageCatalog.legacyMarketplaceV1Manifest())
+      )
+    }
     guard packageIDs.contains(manifest.id), manifest.runtime == .nativeSwift,
-      received == expected
+      trustedContracts.contains(received)
     else {
       throw MikroKhorosError.runtime(
         "object_package.adapter_mismatch",
-        "the built-in runtime adapter accepts only its exact signed-in package contract",
+        "the built-in runtime adapter accepts only its exact trusted object-source contract",
         details: [
           "received": SHA256Digest.hex(received),
-          "expected": SHA256Digest.hex(expected),
+          "expected": trustedContracts.map { SHA256Digest.hex($0) }.joined(separator: ","),
         ]
       )
     }
@@ -591,7 +776,7 @@ public struct FirstPartyObjectRuntimeAdapter: ObjectRuntimeAdapter {
       FirstPartyPackageID.warehouse, FirstPartyPackageID.marketplace:
       return [:]
     default:
-      throw MikroKhorosError.runtime("object_package.adapter_mismatch", "unsupported package")
+      throw MikroKhorosError.runtime("object_package.adapter_mismatch", "unsupported object source")
     }
   }
 
@@ -604,7 +789,7 @@ public struct FirstPartyObjectRuntimeAdapter: ObjectRuntimeAdapter {
     guard record.packageID == FirstPartyPackageID.userWorkspace else {
       throw MikroKhorosError.runtime(
         "inventory.action_scope_denied",
-        "this first-party package has no Inventory-scoped action"
+        "this first-party object source has no Inventory-scoped action"
       )
     }
     guard record.worldBinding != nil else {
@@ -681,6 +866,22 @@ public struct FirstPartyObjectRuntimeAdapter: ObjectRuntimeAdapter {
     record: InventoryObjectRecord,
     limits: RuntimeLimits
   ) throws -> [String: JSONValue] {
+    if record.packageID == FirstPartyPackageID.printer {
+      // Inventory configuration is the source of truth for a new concrete
+      // deployment.  `managementState` is intentionally a separate runtime
+      // snapshot and can still contain the package default (0,-1) when a
+      // General source was edited or a fork inherited that edit.  Capture the
+      // effective configuration so every ordinary/restock deployment starts
+      // with the values the user actually configured.
+      var state = record.managementState
+      if let outputX = record.configuration["output_x"] {
+        state["output_x"] = outputX
+      }
+      if let outputY = record.configuration["output_y"] {
+        state["output_y"] = outputY
+      }
+      return state
+    }
     guard record.packageID == FirstPartyPackageID.userWorkspace else {
       return record.managementState
     }
@@ -765,7 +966,7 @@ public struct FirstPartyObjectRuntimeAdapter: ObjectRuntimeAdapter {
       try marketplace.container!.place(merchant, at: child.coordinate)
       return marketplace
     default:
-      throw MikroKhorosError.runtime("object_package.adapter_mismatch", "unsupported package")
+      throw MikroKhorosError.runtime("object_package.adapter_mismatch", "unsupported object source")
     }
   }
 
@@ -776,6 +977,15 @@ public struct FirstPartyObjectRuntimeAdapter: ObjectRuntimeAdapter {
     limits: RuntimeLimits
   ) throws -> JSONValue {
     let object = context.object
+    if ["stock-add", "stock-update", "stock-remove"].contains(action.id),
+      object.lineage?.packageID == FirstPartyPackageID.marketplace
+    {
+      return try Self.runMarketplaceUsingAction(
+        action,
+        inputs: inputs,
+        context: context
+      )
+    }
     switch (object, action.id) {
     case (let workspace as UserWorkspaceObject, "mount-add"),
       (let workspace as UserWorkspaceObject, "mount-update"),
@@ -811,6 +1021,9 @@ public struct FirstPartyObjectRuntimeAdapter: ObjectRuntimeAdapter {
     limits: RuntimeLimits
   ) throws -> JSONValue {
     let object = context.object
+    if view.id == "stock", object.lineage?.packageID == FirstPartyPackageID.marketplace {
+      return try Self.renderMarketplaceStock(context: context)
+    }
     switch object {
     case let workspace as UserWorkspaceObject:
       if view.id == "mounts" { return .array(workspace.mounts.map(\.humanJSON)) }
@@ -858,6 +1071,188 @@ public struct FirstPartyObjectRuntimeAdapter: ObjectRuntimeAdapter {
     default:
       throw MikroKhorosError.runtime("object.management_view_unknown", "unknown object view")
     }
+  }
+
+  /// Runs Marketplace Using through the host's generic operation boundary.
+  /// The adapter never opens Inventory or World persistence itself. The host
+  /// owns the atomic General -> world fork/install step and the durable stock
+  /// mutation, so a failed stock mutation cannot leave an orphan fork behind.
+  private static func runMarketplaceUsingAction(
+    _ action: ManagementAction,
+    inputs: [String],
+    context: WorldObjectManagementContext
+  ) throws -> JSONValue {
+    guard let host = context.humanHost else {
+      throw MikroKhorosError.runtime(
+        "object.human_using_unavailable",
+        "Marketplace Using requires a host that supports world Using operations",
+        suggestions: ["open Marketplace from the CLI or Web host"]
+      )
+    }
+    let merchant = try marketplaceMerchant(from: context.object)
+    let payload: [String: JSONValue]
+    switch action.id {
+    case "stock-add":
+      guard inputs.count == 4, !inputs[0].isEmpty,
+        let target = Int(inputs[2]), let cap = Int(inputs[3]),
+        target >= 0, cap >= target,
+        let price = Decimal(string: inputs[1]), price > 0
+      else {
+        throw MikroKhorosError.runtime(
+          "object.management_input_invalid",
+          "stock-add requires an object source, positive price, non-negative target stock, and total cap"
+        )
+      }
+      let sourceScope = try marketplaceSourceScope(inputs[0], host: host)
+      payload = [
+        "action": .string(action.id),
+        "marketplace_object_id": .string(context.objectID),
+        "merchant_id": .string(merchant.hash),
+        "source_object_id": .string(inputs[0]),
+        "source_scope": .string(sourceScope),
+        "price": .string(inputs[1]),
+        "target_stock": exactIntegerJSON(target),
+        "total_cap": exactIntegerJSON(cap),
+      ]
+    case "stock-update":
+      guard inputs.count == 4, !inputs[0].isEmpty,
+        let target = Int(inputs[2]), let cap = Int(inputs[3]),
+        target >= 0, cap >= target,
+        let price = Decimal(string: inputs[1]), price > 0
+      else {
+        throw MikroKhorosError.runtime(
+          "object.management_input_invalid",
+          "stock-update requires a stock entry, positive price, non-negative target stock, and total cap"
+        )
+      }
+      payload = [
+        "action": .string(action.id),
+        "marketplace_object_id": .string(context.objectID),
+        "merchant_id": .string(merchant.hash),
+        "stock_id": .string(inputs[0]),
+        "price": .string(inputs[1]),
+        "target_stock": exactIntegerJSON(target),
+        "total_cap": exactIntegerJSON(cap),
+      ]
+    case "stock-remove":
+      guard inputs.count == 1, !inputs[0].isEmpty else {
+        throw MikroKhorosError.runtime(
+          "object.management_input_invalid",
+          "stock-remove requires an exact stock entry"
+        )
+      }
+      payload = [
+        "action": .string(action.id),
+        "marketplace_object_id": .string(context.objectID),
+        "merchant_id": .string(merchant.hash),
+        "stock_id": .string(inputs[0]),
+      ]
+    default:
+      throw MikroKhorosError.runtime(
+        "object.management_action_unknown",
+        "Marketplace does not declare this Using action"
+      )
+    }
+    return try host.performUsingOperation(
+      operationID: FirstPartyPackageID.marketplaceConfigureStockOperation,
+      worldID: context.worldID,
+      payload: .object(payload)
+    )
+  }
+
+  /// General sources are forked by the host inside the same atomic Using
+  /// operation. A non-General id is explicitly treated as a candidate
+  /// world-bound fork; the host performs the authoritative world-binding
+  /// check before it persists anything.
+  private static func marketplaceSourceScope(
+    _ sourceID: String,
+    host: ObjectHumanHostService
+  ) throws -> String {
+    let isGeneral = try host.listGeneralObjects().contains { $0.id == sourceID }
+    return isGeneral ? "general" : "world_bound_fork"
+  }
+
+  private static func renderMarketplaceStock(
+    context: WorldObjectManagementContext
+  ) throws -> JSONValue {
+    let merchant = try marketplaceMerchant(from: context.object)
+    if let host = context.humanHost {
+      return try host.performUsingOperation(
+        operationID: FirstPartyPackageID.marketplaceStockStatusOperation,
+        worldID: context.worldID,
+        payload: .object([
+          "marketplace_object_id": .string(context.objectID),
+          "merchant_id": .string(merchant.hash),
+        ])
+      )
+    }
+
+    // A host without the optional status operation can still display the
+    // concrete catalogue. Target/cap/rule metadata remains host-owned and is
+    // intentionally not guessed from the number of concrete objects.
+    let shop = context.harness.findObject(merchant.shopHash)
+    let items =
+      shop?.container?.items.compactMap {
+        entry -> JSONValue? in
+        let object = entry.object
+        guard let shop,
+          object.parentSpace === shop.container,
+          let price = merchant.prices[object.hash]
+        else { return nil }
+        let state: String
+        if MerchantObject.isSaleableItem(object, in: shop, merchantID: merchant.hash) {
+          state = "available"
+        } else if MerchantObject.isReservedItem(object, in: shop, merchantID: merchant.hash) {
+          state = "reserved"
+        } else {
+          state = "sold"
+        }
+        return .object([
+          "object_id": .string(object.hash),
+          "name": .string(object.name),
+          "price": .number(NSDecimalNumber(decimal: price).doubleValue),
+          "state": .string(state),
+          "coordinate": .string(entry.coordinate.description),
+        ])
+      } ?? []
+    let saleableCount = items.reduce(into: 0) { count, item in
+      guard item.objectValue?["state"] == .string("available") else { return }
+      count += 1
+    }
+    return .object([
+      "merchant_id": .string(merchant.hash),
+      "shop_id": .string(merchant.shopHash),
+      "saleable_count": .number(Double(saleableCount)),
+      "stock": .array(items),
+    ])
+  }
+
+  private static func marketplaceMerchant(from object: MikroObject) throws -> MerchantObject {
+    guard object.typeName == "shop.object",
+      object.origin == .package,
+      object.lineage?.packageID == FirstPartyPackageID.marketplace,
+      let space = object.container,
+      let merchant = space.object(at: .origin) as? MerchantObject,
+      merchant.origin == .package,
+      merchant.parentSpace === space,
+      merchant.shopHash == object.hash,
+      merchant.lineage == object.lineage
+    else {
+      throw MikroKhorosError.runtime(
+        "object.management_unavailable",
+        "the selected Marketplace object is not an exact world Using root"
+      )
+    }
+    return merchant
+  }
+
+  /// JSONValue's numeric case is backed by Double. Use it for exactly
+  /// representable values so existing clients keep their numeric shape, and
+  /// use a decimal string for larger integers. The generic host accepts both
+  /// forms and therefore cannot round a lifetime cap above 2^53.
+  private static func exactIntegerJSON(_ value: Int) -> JSONValue {
+    let numeric = Double(value)
+    return Int(exactly: numeric) == value ? .number(numeric) : .string(String(value))
   }
 
   private static func facilityContainer(

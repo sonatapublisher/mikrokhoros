@@ -107,6 +107,10 @@ public final class WebProjectionService: @unchecked Sendable {
   private static let maximumUnreadNotifications = 64
   private static let maximumMetadataCharacters = 512
   private static let maximumDefaultCharacters = 512
+  /// Current values are user data rather than package metadata. Keep them
+  /// bounded for the browser contract while allowing the full 4,096-character
+  /// path/profile limit (and ordinary long text) to survive a reopen.
+  private static let maximumCurrentCharacters = 256 * 1_024
   private static let maximumReportTitleCharacters = 8_192
   private static let maximumReportBodyCharacters = 1_048_576
   private static let maximumReportPayloadBytes = 1_048_576
@@ -219,6 +223,7 @@ public final class WebProjectionService: @unchecked Sendable {
         name: source.name,
         maximumActionsPerResponse: source.maximumActionsPerResponse,
         hasProfile: source.profile != nil,
+        profileValues: safeProfileValues(source.profile),
         worldAssignment: source.worldAssignment.map {
           NativeAgentAssignment(
             worldID: $0.worldID,
@@ -256,6 +261,12 @@ public final class WebProjectionService: @unchecked Sendable {
     let inventory = try context.inventoryStore()
     let allSources = inventory.allInventoryObjects()
     let sources = Array(allSources.prefix(maximumSources))
+    var issues: [WebProjectionIssue] = []
+    let worldRows = inventoryWorldRows(
+      sources: allSources,
+      context: context,
+      issues: &issues
+    )
     let sourceCounts = Dictionary(grouping: allSources, by: \.folderID)
       .mapValues(\.count)
     let folders = inventory.allInventoryFolders().prefix(maximumSources).map {
@@ -266,7 +277,6 @@ public final class WebProjectionService: @unchecked Sendable {
         sourceCount: sourceCounts[$0.id, default: 0]
       )
     }
-    var issues: [WebProjectionIssue] = []
     var readinessByID: [String: InventoryReadiness] = [:]
     for source in allSources {
       do {
@@ -301,9 +311,30 @@ public final class WebProjectionService: @unchecked Sendable {
         )
       }
       if readiness.ready, package == nil { readySourceCount = max(0, readySourceCount - 1) }
+      let effectiveConfiguration = inventory.effectiveConfiguration(of: source)
+      let effectiveCredentialHandles = inventory.effectiveCredentialHandles(of: source)
+      let credentialSources =
+        package.map {
+          credentialSourceMap(
+            for: source,
+            fields: $0.management.fields,
+            effectiveHandles: effectiveCredentialHandles
+          )
+        } ?? [:]
       let management =
-        package.map { managementContract(for: $0.management) }
-        ?? NativeManagementContract(fields: [], actions: [], views: [], reports: [])
+        package.map {
+          managementContract(
+            for: $0.management,
+            configuration: effectiveConfiguration,
+            credentialHandles: effectiveCredentialHandles,
+            credentialSources: credentialSources,
+            localConfiguration: source.isFork
+              ? source.configurationOverrides
+              : source.configuration,
+            inheritsFromGeneral: source.isFork
+          )
+        }
+        ?? NativeManagementContract(fields: [], actions: [], views: [], notifications: [])
       return NativeInventorySourceRow(
         id: source.id,
         name: source.name,
@@ -312,10 +343,13 @@ public final class WebProjectionService: @unchecked Sendable {
         packageVersion: source.packageVersion,
         packageHash: source.packageHash,
         revision: source.revision,
-        configurationFieldIDs: source.configuration.keys.sorted().prefix(maximumFields).map {
+        configurationFieldIDs: effectiveConfiguration.keys.sorted().prefix(maximumFields).map {
           $0
         },
-        credentialFieldIDs: source.credentialHandles.keys.sorted().prefix(maximumFields).map {
+        // This is an effective-presence list, never a handle list. A secret
+        // inherited from General therefore remains visible as configured to
+        // the human form while its opaque credential ID stays host-side.
+        credentialFieldIDs: effectiveCredentialHandles.keys.sorted().prefix(maximumFields).map {
           $0
         },
         requestedCapabilityIDs: source.requestedCapabilities.map(\.rawValue).sorted(),
@@ -345,12 +379,18 @@ public final class WebProjectionService: @unchecked Sendable {
         },
         visual: (try? StableVisualIdentity.snapshot(for: source.id))
           ?? WorldVisualIdentitySnapshot(shapeIndex: 0, colorIndex: 0),
-        updatedAt: source.updatedAt
+        updatedAt: source.updatedAt,
+        scope: source.scope.isGeneral ? "general" : "world",
+        origin: inventoryOrigin(for: source),
+        worldID: source.scope.worldID,
+        parentSourceID: source.origin.parentInventoryObjectID,
+        inheritsFromGeneral: source.inheritsConfigurationFromGeneral
       )
     }
     return NativeInventorySnapshot(
       folders: Array(folders),
       sources: rows,
+      worlds: worldRows,
       counts: NativeInventoryCounts(
         folders: inventory.allInventoryFolders().count,
         sources: allSources.count,
@@ -358,6 +398,79 @@ public final class WebProjectionService: @unchecked Sendable {
       ),
       availability: WebProjectionAvailability(issues: issues)
     )
+  }
+
+  /// Builds the explicit Inventory navigation groups from the world catalog
+  /// and the durable world binding on each source.  The catalog remains the
+  /// authority for which Worlds exist; source bindings are only used for
+  /// counts and to surface a bounded degraded row when a stale binding is
+  /// encountered.
+  private func inventoryWorldRows(
+    sources: [InventoryObjectRecord],
+    context: ProductReadContext,
+    issues: inout [WebProjectionIssue]
+  ) -> [NativeInventoryWorldRow] {
+    var sourceCounts: [String: Int] = [:]
+    for source in sources {
+      guard let worldID = source.scope.worldID, InventoryIdentity.isValid(worldID) else {
+        continue
+      }
+      sourceCounts[worldID, default: 0] += 1
+    }
+
+    var rows: [NativeInventoryWorldRow] = []
+    var knownWorldIDs = Set<String>()
+    do {
+      for world in try context.catalog().allWorlds().prefix(maximumSources) {
+        knownWorldIDs.insert(world.id)
+        rows.append(
+          NativeInventoryWorldRow(
+            id: world.id,
+            name: world.name,
+            sourceCount: sourceCounts[world.id, default: 0]
+          )
+        )
+      }
+    } catch {
+      issues.append(
+        WebProjectionIssue(code: "world_catalog_unavailable", scope: "inventory_worlds")
+      )
+    }
+
+    // A source can outlive a removed/unreadable catalog entry. Keep that
+    // exact identity visible rather than silently dropping an installed
+    // source; the degraded issue makes the missing world explicit.
+    let staleWorldIDs = sourceCounts.keys
+      .filter { !knownWorldIDs.contains($0) }
+      .sorted()
+    for worldID in staleWorldIDs.prefix(max(0, maximumSources - rows.count)) {
+      rows.append(
+        NativeInventoryWorldRow(
+          id: worldID,
+          name: worldID,
+          sourceCount: sourceCounts[worldID, default: 0]
+        )
+      )
+      issues.append(
+        WebProjectionIssue(
+          code: "inventory_world_unavailable",
+          scope: "inventory_world",
+          subjectID: worldID
+        )
+      )
+    }
+    return rows
+  }
+
+  private func inventoryOrigin(for source: InventoryObjectRecord) -> String {
+    switch source.origin {
+    case .general:
+      return "general"
+    case .worldDirect:
+      return "world_direct"
+    case .forkedFromGeneral:
+      return "forked_from_general"
+    }
   }
 
   public func packages() throws -> NativePackagesSnapshot {
@@ -734,20 +847,46 @@ public final class WebProjectionService: @unchecked Sendable {
   /// Produces the bounded, host-safe representation of a declared management
   /// interface. World-object projections share this exact contract so an
   /// browser surface never serializes declarative action implementations,
-  /// source configuration, or unbounded package metadata.
+  /// raw source configuration, credentials, or unbounded package metadata.
   func managementContract(
-    for management: ObjectManagementInterface
+    for management: ObjectManagementInterface,
+    configuration: [String: JSONValue] = [:],
+    credentialHandles: [String: String] = [:],
+    credentialSources: [String: String] = [:],
+    localConfiguration: [String: JSONValue]? = nil,
+    inheritsFromGeneral: Bool = false
   ) -> NativeManagementContract {
     NativeManagementContract(
       fields: management.fields.prefix(maximumFields).map {
-        NativeManagementField(
+        let current = resolvedManagementValue(
+          for: $0,
+          configuration: configuration,
+          credentialHandles: credentialHandles,
+          credentialSource: credentialSources[$0.id],
+          localConfiguration: localConfiguration,
+          inheritsFromGeneral: inheritsFromGeneral
+        )
+        return NativeManagementField(
           id: $0.id,
           label: boundedMetadata($0.label),
           summary: boundedMetadata($0.summary),
           kind: $0.kind.rawValue,
+          control: $0.control.rawValue,
           required: $0.required,
           deployable: $0.deployable,
-          defaultValue: safeDefault($0.defaultValue, kind: $0.kind),
+          defaultValue: safeDefault(
+            $0.defaultValue,
+            kind: $0.kind,
+            control: $0.control,
+            maximumCharacters: Self.maximumDefaultCharacters
+          ),
+          currentValue: current.current,
+          effectiveValue: current.effective,
+          valueSource: current.source,
+          credentialSource: current.credentialSource,
+          valueShape: $0.valueShape.rawValue,
+          optionSource: $0.optionSource.rawValue,
+          completion: boundedCompletion($0.completion),
           choices: boundedChoices($0.choices),
           minimum: $0.minimum,
           maximum: $0.maximum,
@@ -757,10 +896,43 @@ public final class WebProjectionService: @unchecked Sendable {
       },
       actions: management.actions.prefix(maximumFields).map {
         let parameters = Array($0.parameters.prefix(Self.maximumManagementParameters))
+        let fieldsByID = Dictionary(uniqueKeysWithValues: $0.inputFields.map { ($0.id, $0) })
+        let inputFields = parameters.compactMap { parameter -> NativeManagementField? in
+          guard let field = fieldsByID[parameter] else { return nil }
+          let defaultValue = safeDefault(
+            field.defaultValue,
+            kind: field.kind,
+            control: field.control,
+            maximumCharacters: Self.maximumDefaultCharacters
+          )
+          return NativeManagementField(
+            id: field.id,
+            label: boundedMetadata(field.label),
+            summary: boundedMetadata(field.summary),
+            kind: field.kind.rawValue,
+            control: field.control.rawValue,
+            required: field.required,
+            deployable: field.deployable,
+            defaultValue: defaultValue,
+            currentValue: nil,
+            effectiveValue: defaultValue,
+            valueSource: defaultValue == nil ? "absent" : "default",
+            credentialSource: nil,
+            valueShape: field.valueShape.rawValue,
+            optionSource: field.optionSource.rawValue,
+            completion: boundedCompletion(field.completion),
+            choices: boundedChoices(field.choices),
+            minimum: field.minimum,
+            maximum: field.maximum,
+            minimumCharacters: field.minimumCharacters,
+            maximumCharacters: field.maximumCharacters
+          )
+        }
         return NativeManagementAction(
           id: $0.id,
           summary: boundedMetadata($0.summary),
           parameters: parameters,
+          inputFields: inputFields,
           inputTypes: boundedKinds(
             parameters: parameters,
             kinds: $0.inputTypes
@@ -793,7 +965,7 @@ public final class WebProjectionService: @unchecked Sendable {
           result: boundedKinds($0.result)
         )
       },
-      reports: management.reports.prefix(maximumFields).map {
+      notifications: management.notifications.prefix(maximumFields).map {
         NativeManagementReport(
           type: $0.type,
           summary: boundedMetadata($0.summary),
@@ -815,27 +987,195 @@ public final class WebProjectionService: @unchecked Sendable {
   }
 
   /// Metadata defaults are declaration data, not source configuration. The
-  /// UI may use only simple bounded defaults that cannot reveal a filesystem
-  /// path or a secret. Actual configuration and credential contents are never
-  /// projected.
+  /// UI may use only simple bounded defaults. Actual raw credential contents
+  /// are never projected; local Web may show ordinary path configuration so
+  /// the user can reopen and edit the saved value.
   private func safeDefault(
     _ value: JSONValue?,
-    kind: ManagementFieldKind
+    kind: ManagementFieldKind,
+    control: ManagementFieldControl? = nil,
+    maximumCharacters: Int = 512
   ) -> JSONValue? {
-    guard kind != .secret, kind != .path, let value else { return nil }
+    guard kind != .secret, let value else { return nil }
     switch value {
     case .string(let text):
-      guard text.count <= Self.maximumDefaultCharacters else { return nil }
+      guard text.count <= maximumCharacters else { return nil }
       return .string(text)
     case .number(let number) where number.isFinite:
       return .number(number)
     case .bool(let flag):
       return .bool(flag)
+    case .array(let values) where control == .list:
+      guard values.count <= Self.maximumManagementChoices else { return nil }
+      let safeValues = values.compactMap {
+        safeDefault(
+          $0,
+          kind: kind,
+          maximumCharacters: maximumCharacters
+        )
+      }
+      guard safeValues.count == values.count else { return nil }
+      return .array(safeValues)
     case .array, .object, .null:
       return nil
     default:
       return nil
     }
+  }
+
+  /// Resolves a management field for a human form without conflating a
+  /// package declaration default with the value stored on this exact source.
+  /// The source's credential handles are presence markers only: their values
+  /// are never allowed to cross the Web boundary.
+  private func resolvedManagementValue(
+    for field: ManagementField,
+    configuration: [String: JSONValue],
+    credentialHandles: [String: String],
+    credentialSource: String? = nil,
+    localConfiguration: [String: JSONValue]?,
+    inheritsFromGeneral: Bool
+  ) -> (
+    current: JSONValue?,
+    effective: JSONValue?,
+    source: String,
+    credentialSource: String?
+  ) {
+    let hasCredential = credentialHandles[field.id] != nil
+    // Callers that only have one configuration map are legacy/direct-object
+    // callers; that map is the current local value. Inventory forks pass an
+    // explicit override map so untouched fields can be marked inherited.
+    let local = localConfiguration ?? configuration
+    let hasLocalValue = local.keys.contains(field.id)
+    let localValue = local[field.id]
+    let inheritedValue =
+      inheritsFromGeneral && !hasLocalValue
+      ? configuration[field.id]
+      : nil
+    let isRestricted = field.kind == .secret
+    if isRestricted {
+      let safeCredentialSource =
+        credentialSource
+        ?? (hasCredential ? "local" : "absent")
+      let valueSource: String
+      switch safeCredentialSource {
+      case "general": valueSource = "inherited_from_general"
+      case "local": valueSource = "redacted"
+      default: valueSource = "absent"
+      }
+      return (
+        nil,
+        nil,
+        valueSource,
+        safeCredentialSource
+      )
+    }
+    let resolved = field.resolved(
+      storedValue: localValue,
+      inheritedValue: inheritedValue,
+      hasStoredValue: hasLocalValue
+    )
+    let current = resolved.currentValue.flatMap {
+      safeDefault(
+        $0,
+        kind: field.kind,
+        control: field.control,
+        maximumCharacters: Self.maximumCurrentCharacters
+      )
+    }
+    let effective = resolved.effectiveValue.flatMap {
+      safeDefault(
+        $0,
+        kind: field.kind,
+        control: field.control,
+        maximumCharacters: Self.maximumCurrentCharacters
+      )
+    }
+    return (
+      current,
+      effective,
+      resolved.source.rawValue,
+      nil
+    )
+  }
+
+  /// Returns only safe, human-readable credential origin metadata. This map
+  /// reports the persisted mode even when General is presently empty (so a
+  /// client can distinguish “inherit, but not configured yet” from “cleared”);
+  /// the effective handle map is intentionally not serialized and the opaque
+  /// handles themselves never enter a Web DTO.
+  private func credentialSourceMap(
+    for source: InventoryObjectRecord,
+    fields: [ManagementField],
+    effectiveHandles: [String: String]
+  ) -> [String: String] {
+    var result: [String: String] = [:]
+    for field in fields where field.kind == .secret {
+      let sourceValue: String
+      if source.credentialHandles[field.id] != nil {
+        sourceValue = "local"
+      } else if source.isFork {
+        switch source.credentialInheritance[field.id] {
+        case .inherited:
+          sourceValue = "general"
+        case .cleared:
+          sourceValue = "cleared"
+        case nil:
+          // An absent mode is the legacy isolated-fork representation. Do
+          // not imply that it can use the current General secret.
+          sourceValue = "absent"
+        }
+      } else if effectiveHandles[field.id] != nil {
+        sourceValue = "local"
+      } else {
+        sourceValue = "absent"
+      }
+      result[field.id] = sourceValue
+    }
+    return result
+  }
+
+  /// A browser-safe subset of a persisted AI profile used to reopen the
+  /// profile form. Raw credentials are never included. A working directory
+  /// and credential environment-variable name are ordinary non-secret
+  /// metadata and are included with their independent bounds; endpoint text
+  /// is safe only after the profile validator's URL/user-info constraints are
+  /// applied again here.
+  private func safeProfileValues(_ profile: AIProfile?) -> [String: String]? {
+    guard let profile else { return nil }
+    var values: [String: String] = [
+      "adapter": boundedMetadata(profile.adapterID),
+      "model": boundedMetadata(profile.model),
+      "name": boundedMetadata(profile.name),
+    ]
+    if let workingDirectory = profile.workingDirectory {
+      values["working-directory"] = String(workingDirectory.prefix(4_096))
+    }
+    if let credentialEnvironmentVariable = profile.credentialEnvironmentVariable {
+      values["credential-env"] = boundedMetadata(credentialEnvironmentVariable, limit: 128)
+    }
+    if let endpoint = profile.endpoint,
+      endpoint.count <= 2_048,
+      let url = URL(string: endpoint),
+      let scheme = url.scheme?.lowercased(),
+      ["http", "https"].contains(scheme),
+      let host = url.host, !host.isEmpty,
+      url.user == nil, url.password == nil, url.fragment == nil
+    {
+      values["endpoint"] = endpoint
+    }
+    if let temperature = profile.temperature, temperature.isFinite {
+      values["temperature"] = String(temperature)
+    }
+    if let maximum = profile.maximumOutputTokens {
+      values["max-output-tokens"] = String(maximum)
+    }
+    if let reasoning = profile.reasoningEffort {
+      values["reasoning"] = boundedMetadata(reasoning)
+    }
+    if let tier = profile.serviceTier {
+      values["service-tier"] = boundedMetadata(tier)
+    }
+    return values
   }
 
   private func safeInputDefaults(
@@ -869,6 +1209,17 @@ public final class WebProjectionService: @unchecked Sendable {
     values.prefix(Self.maximumManagementChoices).map {
       boundedMetadata($0, limit: 256)
     }
+  }
+
+  private func boundedCompletion(
+    _ completion: ManagementCompletion?
+  ) -> NativeManagementCompletion? {
+    guard let completion else { return nil }
+    return NativeManagementCompletion(
+      minimumCharacters: min(max(0, completion.minimumCharacters), Self.maximumCurrentCharacters),
+      maximumSuggestions: min(max(1, completion.maximumSuggestions), Self.maximumManagementChoices),
+      caseSensitive: completion.caseSensitive
+    )
   }
 
   private func boundedKinds(
@@ -1099,6 +1450,7 @@ public struct NativeAgentManagerSnapshot: Codable, Equatable, Sendable {
         forKey: .availability
       ) ?? .ready
   }
+
 }
 
 public struct NativeAgentRow: Codable, Equatable, Sendable {
@@ -1106,6 +1458,9 @@ public struct NativeAgentRow: Codable, Equatable, Sendable {
   public let name: String
   public let maximumActionsPerResponse: Int
   public let hasProfile: Bool
+  /// Safe, persisted profile values used to reopen the profile editor. This
+  /// is absent when no profile is attached and never contains raw credentials.
+  public let profileValues: [String: String]?
   public let worldAssignment: NativeAgentAssignment?
   public let activePresence: NativeAgentPresence?
   /// Safe queue state for an explicit `agentRetry` control. This does not
@@ -1177,35 +1532,69 @@ public struct NativeAgentHoldingSlot: Codable, Equatable, Sendable {
 public struct NativeInventorySnapshot: Codable, Equatable, Sendable {
   public let folders: [NativeInventoryFolderRow]
   public let sources: [NativeInventorySourceRow]
+  /// World navigation groups. General sources are deliberately not repeated
+  /// here; each row represents one exact world and its direct/forked sources.
+  public let worlds: [NativeInventoryWorldRow]
   public let counts: NativeInventoryCounts
   public let availability: WebProjectionAvailability
 
   private enum CodingKeys: String, CodingKey {
-    case folders, sources, counts, availability
+    case folders, sources, worlds, counts, availability
   }
 
   public init(
     folders: [NativeInventoryFolderRow],
     sources: [NativeInventorySourceRow],
+    worlds: [NativeInventoryWorldRow] = [],
     counts: NativeInventoryCounts,
     availability: WebProjectionAvailability = .ready
   ) {
     self.folders = folders
     self.sources = sources
+    self.worlds = worlds
     self.counts = counts
     self.availability = availability
   }
 
   public init(from decoder: Decoder) throws {
     let container = try decoder.container(keyedBy: CodingKeys.self)
-    folders = try container.decode([NativeInventoryFolderRow].self, forKey: .folders)
+    // Older snapshots carried an explicit folder tree.  It is no longer a
+    // human-facing Web surface, but accepting it here keeps a cached legacy
+    // response readable while the canonical encoder omits it.
+    folders = try container.decodeIfPresent([NativeInventoryFolderRow].self, forKey: .folders) ?? []
     sources = try container.decode([NativeInventorySourceRow].self, forKey: .sources)
+    worlds = try container.decodeIfPresent([NativeInventoryWorldRow].self, forKey: .worlds) ?? []
     counts = try container.decode(NativeInventoryCounts.self, forKey: .counts)
     availability =
       try container.decodeIfPresent(
         WebProjectionAvailability.self,
         forKey: .availability
       ) ?? .ready
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    // General and World are the canonical Inventory navigation groups.  The
+    // former folder tree remains decode-only compatibility data.
+    try container.encode(sources, forKey: .sources)
+    try container.encode(worlds, forKey: .worlds)
+    try container.encode(counts, forKey: .counts)
+    try container.encode(availability, forKey: .availability)
+  }
+}
+
+/// One world-level navigation group in Inventory. The world itself is not an
+/// Inventory object; this row is only the stable grouping key used by the Web
+/// sidebar to show direct installations and forks together.
+public struct NativeInventoryWorldRow: Codable, Equatable, Sendable {
+  public let id: String
+  public let name: String
+  public let sourceCount: Int
+
+  public init(id: String, name: String, sourceCount: Int) {
+    self.id = id
+    self.name = name
+    self.sourceCount = max(0, sourceCount)
   }
 }
 
@@ -1230,6 +1619,15 @@ public struct NativeInventorySourceRow: Codable, Equatable, Sendable {
   public let grantedCapabilityIDs: [String]
   public let readiness: NativeInventoryReadiness
   public let management: NativeManagementContract
+  /// Explicit Inventory navigation scope (`general` or `world`).
+  public let scope: String
+  /// Explicit source origin (`general`, `world_direct`, or
+  /// `forked_from_general`). This is a projection of durable lineage, not a
+  /// label inferred from package metadata.
+  public let origin: String
+  public let worldID: String?
+  public let parentSourceID: String?
+  public let inheritsFromGeneral: Bool
   public let worldBindingID: String?
   /// Immutable source fork lineage. Source configuration, credentials, and
   /// management state are intentionally excluded.
@@ -1237,6 +1635,160 @@ public struct NativeInventorySourceRow: Codable, Equatable, Sendable {
   public let templateSource: NativeTemplateSourceReference?
   public let visual: WorldVisualIdentitySnapshot
   public let updatedAt: Date
+
+  /// Canonical Inventory wire keys. Package identity is retained only in the
+  /// compatibility storage below; it is deliberately absent from this DTO's
+  /// encoded Web contract.
+  private enum CodingKeys: String, CodingKey {
+    case id, name, folderID, revision
+    case configurationFieldIDs, credentialFieldIDs, requestedCapabilityIDs
+    case grantedCapabilityIDs, readiness, management, scope, origin, worldID
+    case parentSourceID, inheritsFromGeneral, worldBindingID, forkProvenance
+    case templateSource, visual, updatedAt
+  }
+
+  /// Older cached snapshots included package identity. Accept those keys on
+  /// decode so a client can upgrade without losing the rest of its snapshot,
+  /// but never emit them again.
+  private enum LegacyCodingKeys: String, CodingKey {
+    case id, name, folderID, packageID, packageVersion, packageHash, revision
+    case configurationFieldIDs, credentialFieldIDs, requestedCapabilityIDs
+    case grantedCapabilityIDs, readiness, management, scope, origin, worldID
+    case parentSourceID, inheritsFromGeneral, worldBindingID, forkProvenance
+    case templateSource, visual, updatedAt
+  }
+
+  public init(
+    id: String,
+    name: String,
+    folderID: String,
+    packageID: String,
+    packageVersion: String,
+    packageHash: String,
+    revision: Int,
+    configurationFieldIDs: [String],
+    credentialFieldIDs: [String],
+    requestedCapabilityIDs: [String],
+    grantedCapabilityIDs: [String],
+    readiness: NativeInventoryReadiness,
+    management: NativeManagementContract,
+    worldBindingID: String? = nil,
+    forkProvenance: NativeInventoryForkProvenance? = nil,
+    templateSource: NativeTemplateSourceReference? = nil,
+    visual: WorldVisualIdentitySnapshot,
+    updatedAt: Date,
+    scope: String = "general",
+    origin: String = "general",
+    worldID: String? = nil,
+    parentSourceID: String? = nil,
+    inheritsFromGeneral: Bool = false
+  ) {
+    self.id = id
+    self.name = name
+    self.folderID = folderID
+    self.packageID = packageID
+    self.packageVersion = packageVersion
+    self.packageHash = packageHash
+    self.revision = revision
+    self.configurationFieldIDs = configurationFieldIDs
+    self.credentialFieldIDs = credentialFieldIDs
+    self.requestedCapabilityIDs = requestedCapabilityIDs
+    self.grantedCapabilityIDs = grantedCapabilityIDs
+    self.readiness = readiness
+    self.management = management
+    self.scope = scope
+    self.origin = origin
+    self.worldID = worldID ?? worldBindingID
+    self.parentSourceID = parentSourceID ?? forkProvenance?.parentSourceID
+    self.inheritsFromGeneral = inheritsFromGeneral
+    self.worldBindingID = worldBindingID
+    self.forkProvenance = forkProvenance
+    self.templateSource = templateSource
+    self.visual = visual
+    self.updatedAt = updatedAt
+  }
+
+  public init(from decoder: Decoder) throws {
+    let values = try decoder.container(keyedBy: LegacyCodingKeys.self)
+    let worldBindingID = try values.decodeIfPresent(String.self, forKey: .worldBindingID)
+    let forkProvenance = try values.decodeIfPresent(
+      NativeInventoryForkProvenance.self,
+      forKey: .forkProvenance
+    )
+    let inferredScope = worldBindingID == nil ? "general" : "world"
+    let inferredOrigin: String
+    if forkProvenance != nil {
+      inferredOrigin = "forked_from_general"
+    } else if worldBindingID != nil {
+      inferredOrigin = "world_direct"
+    } else {
+      inferredOrigin = "general"
+    }
+    self.init(
+      id: try values.decode(String.self, forKey: .id),
+      name: try values.decode(String.self, forKey: .name),
+      folderID: try values.decodeIfPresent(String.self, forKey: .folderID)
+        ?? InventoryFolderIdentity.rootID,
+      // Package identity was part of the old Inventory wire shape.  Keep it
+      // available to compatibility decoders and internal callers, but allow
+      // the canonical object-oriented wire shape to omit implementation
+      // metadata entirely.
+      packageID: try values.decodeIfPresent(String.self, forKey: .packageID) ?? "",
+      packageVersion: try values.decodeIfPresent(String.self, forKey: .packageVersion) ?? "",
+      packageHash: try values.decodeIfPresent(String.self, forKey: .packageHash) ?? "",
+      revision: try values.decode(Int.self, forKey: .revision),
+      configurationFieldIDs: try values.decode([String].self, forKey: .configurationFieldIDs),
+      credentialFieldIDs: try values.decode([String].self, forKey: .credentialFieldIDs),
+      requestedCapabilityIDs: try values.decode([String].self, forKey: .requestedCapabilityIDs),
+      grantedCapabilityIDs: try values.decode([String].self, forKey: .grantedCapabilityIDs),
+      readiness: try values.decode(NativeInventoryReadiness.self, forKey: .readiness),
+      management: try values.decode(NativeManagementContract.self, forKey: .management),
+      worldBindingID: worldBindingID,
+      forkProvenance: forkProvenance,
+      templateSource: try values.decodeIfPresent(
+        NativeTemplateSourceReference.self,
+        forKey: .templateSource
+      ),
+      visual: try values.decode(WorldVisualIdentitySnapshot.self, forKey: .visual),
+      updatedAt: try values.decode(Date.self, forKey: .updatedAt),
+      scope: try values.decodeIfPresent(String.self, forKey: .scope) ?? inferredScope,
+      origin: try values.decodeIfPresent(String.self, forKey: .origin) ?? inferredOrigin,
+      worldID: try values.decodeIfPresent(String.self, forKey: .worldID) ?? worldBindingID,
+      parentSourceID: try values.decodeIfPresent(String.self, forKey: .parentSourceID)
+        ?? forkProvenance?.parentSourceID,
+      inheritsFromGeneral: try values.decodeIfPresent(Bool.self, forKey: .inheritsFromGeneral)
+        ?? false
+    )
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var values = encoder.container(keyedBy: CodingKeys.self)
+    try values.encode(id, forKey: .id)
+    try values.encode(name, forKey: .name)
+    // Folder identity is retained in memory for legacy callers, but the
+    // canonical Inventory projection is organized by General/World scope.
+    // Do not serialize the implementation-only folder field.
+    // Do not expose package lineage in the canonical Inventory projection.
+    // The stored values remain available above solely so old clients can
+    // decode their snapshots and internal readiness checks remain intact.
+    try values.encode(revision, forKey: .revision)
+    try values.encode(configurationFieldIDs, forKey: .configurationFieldIDs)
+    try values.encode(credentialFieldIDs, forKey: .credentialFieldIDs)
+    try values.encode(requestedCapabilityIDs, forKey: .requestedCapabilityIDs)
+    try values.encode(grantedCapabilityIDs, forKey: .grantedCapabilityIDs)
+    try values.encode(readiness, forKey: .readiness)
+    try values.encode(management, forKey: .management)
+    try values.encode(scope, forKey: .scope)
+    try values.encode(origin, forKey: .origin)
+    try values.encodeIfPresent(worldID, forKey: .worldID)
+    try values.encodeIfPresent(parentSourceID, forKey: .parentSourceID)
+    try values.encode(inheritsFromGeneral, forKey: .inheritsFromGeneral)
+    try values.encodeIfPresent(worldBindingID, forKey: .worldBindingID)
+    try values.encodeIfPresent(forkProvenance, forKey: .forkProvenance)
+    try values.encodeIfPresent(templateSource, forKey: .templateSource)
+    try values.encode(visual, forKey: .visual)
+    try values.encode(updatedAt, forKey: .updatedAt)
+  }
 }
 
 /// Canonical provenance for a world-bound Inventory fork. The parent remains
@@ -1265,13 +1817,80 @@ public struct NativeInventoryCounts: Codable, Equatable, Sendable {
   public let folders: Int
   public let sources: Int
   public let readySources: Int
+
+  private enum CodingKeys: String, CodingKey {
+    case folders, sources, readySources
+  }
+
+  public init(folders: Int, sources: Int, readySources: Int) {
+    self.folders = max(0, folders)
+    self.sources = max(0, sources)
+    self.readySources = max(0, readySources)
+  }
+
+  public init(from decoder: Decoder) throws {
+    let values = try decoder.container(keyedBy: CodingKeys.self)
+    // `folders` is a legacy decode-only field.  Canonical responses use only
+    // source counts and scope groups.
+    folders = try values.decodeIfPresent(Int.self, forKey: .folders) ?? 0
+    sources = try values.decode(Int.self, forKey: .sources)
+    readySources = try values.decode(Int.self, forKey: .readySources)
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var values = encoder.container(keyedBy: CodingKeys.self)
+    try values.encode(sources, forKey: .sources)
+    try values.encode(readySources, forKey: .readySources)
+  }
 }
 
 public struct NativeManagementContract: Codable, Equatable, Sendable {
   public let fields: [NativeManagementField]
   public let actions: [NativeManagementAction]
   public let views: [NativeManagementView]
-  public let reports: [NativeManagementReport]
+  /// Canonical human-facing notifications. The old `reports` spelling is
+  /// accepted only while decoding older Web snapshots.
+  public let notifications: [NativeManagementReport]
+
+  @available(*, deprecated, renamed: "notifications")
+  public var reports: [NativeManagementReport] { notifications }
+
+  private enum CodingKeys: String, CodingKey {
+    case fields, actions, views, notifications, reports
+  }
+
+  public init(
+    fields: [NativeManagementField],
+    actions: [NativeManagementAction],
+    views: [NativeManagementView],
+    notifications: [NativeManagementReport] = [],
+    reports: [NativeManagementReport] = []
+  ) {
+    self.fields = fields
+    self.actions = actions
+    self.views = views
+    self.notifications = notifications.isEmpty ? reports : notifications
+  }
+
+  public init(from decoder: Decoder) throws {
+    let values = try decoder.container(keyedBy: CodingKeys.self)
+    fields = try values.decode([NativeManagementField].self, forKey: .fields)
+    actions = try values.decode([NativeManagementAction].self, forKey: .actions)
+    views = try values.decode([NativeManagementView].self, forKey: .views)
+    notifications =
+      try values.decodeIfPresent(
+        [NativeManagementReport].self,
+        forKey: .notifications
+      ) ?? (try values.decodeIfPresent([NativeManagementReport].self, forKey: .reports) ?? [])
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var values = encoder.container(keyedBy: CodingKeys.self)
+    try values.encode(fields, forKey: .fields)
+    try values.encode(actions, forKey: .actions)
+    try values.encode(views, forKey: .views)
+    try values.encode(notifications, forKey: .notifications)
+  }
 }
 
 public struct NativeManagementField: Codable, Equatable, Sendable {
@@ -1279,16 +1898,54 @@ public struct NativeManagementField: Codable, Equatable, Sendable {
   public let label: String
   public let summary: String
   public let kind: String
+  /// Explicit human control from the Object SDK. The Web host must not infer
+  /// a picker, long-text editor, list, or navigation control from labels/IDs.
+  public let control: String?
   public let required: Bool
   public let deployable: Bool
   /// A bounded package-declared default. This is never the inventory source's
-  /// configured value and is omitted for secret and path fields.
+  /// configured value and is omitted for secret fields.
   public let defaultValue: JSONValue?
+  /// The persisted value on this exact Inventory source, when safe to expose.
+  /// It is deliberately separate from ``defaultValue``.
+  public let currentValue: JSONValue?
+  /// The value a fresh form should use after applying current source state.
+  /// This may be a declaration default when no source value is stored.
+  public let effectiveValue: JSONValue?
+  /// `stored`, `default`, `redacted`, or `absent`.
+  public let valueSource: String?
+  /// Safe origin metadata for secret fields. Values are `local`, `general`,
+  /// `cleared`, or `absent`; no credential handle or secret content is ever
+  /// included. Non-secret fields leave this nil and use `valueSource`.
+  public let credentialSource: String?
+  /// The declared scalar/repeated value shape. This remains optional on the
+  /// Web DTO so older snapshots without typed control metadata still decode.
+  public let valueShape: String?
+  /// `static` or `dynamic`; hosts must not infer this from labels or ids.
+  public let optionSource: String?
+  /// Bounded completion metadata for an autocomplete control.
+  public let completion: NativeManagementCompletion?
   public let choices: [String]
   public let minimum: Double?
   public let maximum: Double?
   public let minimumCharacters: Int?
   public let maximumCharacters: Int?
+}
+
+public struct NativeManagementCompletion: Codable, Equatable, Sendable {
+  public let minimumCharacters: Int
+  public let maximumSuggestions: Int
+  public let caseSensitive: Bool
+
+  public init(
+    minimumCharacters: Int,
+    maximumSuggestions: Int,
+    caseSensitive: Bool
+  ) {
+    self.minimumCharacters = minimumCharacters
+    self.maximumSuggestions = maximumSuggestions
+    self.caseSensitive = caseSensitive
+  }
 }
 
 public struct NativeManagementAction: Codable, Equatable, Sendable {
@@ -1297,6 +1954,9 @@ public struct NativeManagementAction: Codable, Equatable, Sendable {
   /// Declaration order is preserved so hosts can render a predictable typed
   /// form without interpreting a command string.
   public let parameters: [String]
+  /// Canonical typed input declarations. The legacy dictionaries below remain
+  /// on the wire for old Web clients, but new hosts should render this list.
+  public let inputFields: [NativeManagementField]
   public let inputTypes: [String: String]
   /// Safe package-declared defaults only. Source configuration is excluded.
   public let inputDefaults: [String: JSONValue]
@@ -1305,6 +1965,68 @@ public struct NativeManagementAction: Codable, Equatable, Sendable {
   public let requiredCapabilityIDs: [String]
   public let scope: String
   public let result: [String: String]
+
+  private enum CodingKeys: String, CodingKey {
+    case id, summary, parameters, inputFields, inputTypes, inputDefaults, inputChoices
+    case mutating, requiredCapabilityIDs, scope, result
+  }
+
+  public init(
+    id: String,
+    summary: String,
+    parameters: [String],
+    inputFields: [NativeManagementField] = [],
+    inputTypes: [String: String],
+    inputDefaults: [String: JSONValue],
+    inputChoices: [String: [String]],
+    mutating: Bool,
+    requiredCapabilityIDs: [String],
+    scope: String,
+    result: [String: String]
+  ) {
+    self.id = id
+    self.summary = summary
+    self.parameters = parameters
+    self.inputFields = inputFields
+    self.inputTypes = inputTypes
+    self.inputDefaults = inputDefaults
+    self.inputChoices = inputChoices
+    self.mutating = mutating
+    self.requiredCapabilityIDs = requiredCapabilityIDs
+    self.scope = scope
+    self.result = result
+  }
+
+  public init(from decoder: Decoder) throws {
+    let values = try decoder.container(keyedBy: CodingKeys.self)
+    id = try values.decode(String.self, forKey: .id)
+    summary = try values.decode(String.self, forKey: .summary)
+    parameters = try values.decode([String].self, forKey: .parameters)
+    inputFields =
+      try values.decodeIfPresent([NativeManagementField].self, forKey: .inputFields) ?? []
+    inputTypes = try values.decode([String: String].self, forKey: .inputTypes)
+    inputDefaults = try values.decode([String: JSONValue].self, forKey: .inputDefaults)
+    inputChoices = try values.decode([String: [String]].self, forKey: .inputChoices)
+    mutating = try values.decode(Bool.self, forKey: .mutating)
+    requiredCapabilityIDs = try values.decode([String].self, forKey: .requiredCapabilityIDs)
+    scope = try values.decode(String.self, forKey: .scope)
+    result = try values.decode([String: String].self, forKey: .result)
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var values = encoder.container(keyedBy: CodingKeys.self)
+    try values.encode(id, forKey: .id)
+    try values.encode(summary, forKey: .summary)
+    try values.encode(parameters, forKey: .parameters)
+    try values.encode(inputFields, forKey: .inputFields)
+    try values.encode(inputTypes, forKey: .inputTypes)
+    try values.encode(inputDefaults, forKey: .inputDefaults)
+    try values.encode(inputChoices, forKey: .inputChoices)
+    try values.encode(mutating, forKey: .mutating)
+    try values.encode(requiredCapabilityIDs, forKey: .requiredCapabilityIDs)
+    try values.encode(scope, forKey: .scope)
+    try values.encode(result, forKey: .result)
+  }
 }
 
 public struct NativeManagementView: Codable, Equatable, Sendable {
@@ -1323,6 +2045,10 @@ public struct NativeManagementReport: Codable, Equatable, Sendable {
   public let maximumPayloadBytes: Int?
   public let payload: [String: String]
 }
+
+/// Canonical spelling for the human-facing management declaration. The old
+/// report type remains a source-compatibility alias for existing hosts.
+public typealias NativeManagementNotification = NativeManagementReport
 
 public struct NativePackagesSnapshot: Codable, Equatable, Sendable {
   public let packages: [NativeAvailablePackageRow]
@@ -1447,6 +2173,56 @@ public struct NativeTemplateComponentRow: Codable, Equatable, Sendable {
   public let inventoryName: String
   public let requestedCoordinate: WorldCoordinateSnapshot
   public let ownedObjectKeys: [String]
+
+  /// Canonical template component keys identify the Inventory object directly;
+  /// package identity is not part of the Web DTO.
+  private enum CodingKeys: String, CodingKey {
+    case key, inventoryName, requestedCoordinate, ownedObjectKeys
+  }
+
+  /// Decode-only compatibility keys for snapshots written before Inventory
+  /// became the human-facing object surface.
+  private enum LegacyCodingKeys: String, CodingKey {
+    case key, packageID, packageVersion, inventoryName, requestedCoordinate, ownedObjectKeys
+  }
+
+  public init(
+    key: String,
+    packageID: String,
+    packageVersion: String,
+    inventoryName: String,
+    requestedCoordinate: WorldCoordinateSnapshot,
+    ownedObjectKeys: [String]
+  ) {
+    self.key = key
+    self.packageID = packageID
+    self.packageVersion = packageVersion
+    self.inventoryName = inventoryName
+    self.requestedCoordinate = requestedCoordinate
+    self.ownedObjectKeys = ownedObjectKeys
+  }
+
+  public init(from decoder: Decoder) throws {
+    let values = try decoder.container(keyedBy: LegacyCodingKeys.self)
+    key = try values.decode(String.self, forKey: .key)
+    // Package columns belonged to the pre-Inventory template projection.
+    // Decode them when an older cached response is supplied, but permit the
+    // canonical response to identify a component by its Inventory name/key.
+    packageID = try values.decodeIfPresent(String.self, forKey: .packageID) ?? ""
+    packageVersion = try values.decodeIfPresent(String.self, forKey: .packageVersion) ?? ""
+    inventoryName = try values.decode(String.self, forKey: .inventoryName)
+    requestedCoordinate = try values.decode(
+      WorldCoordinateSnapshot.self, forKey: .requestedCoordinate)
+    ownedObjectKeys = try values.decode([String].self, forKey: .ownedObjectKeys)
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var values = encoder.container(keyedBy: CodingKeys.self)
+    try values.encode(key, forKey: .key)
+    try values.encode(inventoryName, forKey: .inventoryName)
+    try values.encode(requestedCoordinate, forKey: .requestedCoordinate)
+    try values.encode(ownedObjectKeys, forKey: .ownedObjectKeys)
+  }
 }
 
 public struct NativeTemplatePlacementRow: Codable, Equatable, Sendable {
@@ -1531,6 +2307,41 @@ public struct NativeProductCounts: Codable, Equatable, Sendable {
   public let inventorySources: Int
   public let packages: Int
   public let templates: Int
+
+  private enum CodingKeys: String, CodingKey {
+    case worlds, agents, inventorySources, packages, templates
+  }
+
+  public init(
+    worlds: Int,
+    agents: Int,
+    inventorySources: Int,
+    packages: Int = 0,
+    templates: Int
+  ) {
+    self.worlds = worlds
+    self.agents = agents
+    self.inventorySources = inventorySources
+    self.packages = packages
+    self.templates = templates
+  }
+
+  public init(from decoder: Decoder) throws {
+    let values = try decoder.container(keyedBy: CodingKeys.self)
+    worlds = try values.decode(Int.self, forKey: .worlds)
+    agents = try values.decode(Int.self, forKey: .agents)
+    inventorySources = try values.decode(Int.self, forKey: .inventorySources)
+    packages = try values.decodeIfPresent(Int.self, forKey: .packages) ?? 0
+    templates = try values.decode(Int.self, forKey: .templates)
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var values = encoder.container(keyedBy: CodingKeys.self)
+    try values.encode(worlds, forKey: .worlds)
+    try values.encode(agents, forKey: .agents)
+    try values.encode(inventorySources, forKey: .inventorySources)
+    try values.encode(templates, forKey: .templates)
+  }
 }
 
 public struct NativeAdapterRow: Codable, Equatable, Sendable {

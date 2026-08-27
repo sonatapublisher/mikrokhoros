@@ -155,35 +155,151 @@ public struct WorldObjectSnapshot: Codable, Equatable, Sendable {
   }
 }
 
-public struct WorldReportSnapshot: Codable, Equatable, Sendable {
+/// The origin of a human-facing notification.
+///
+/// `object` is the compatibility name for notifications emitted by an
+/// installed ObjectSDK object.  `restock` is emitted by the host for a
+/// world-local merchant Using rule when its lifetime supply cap prevents a
+/// refill.  Keeping the origin in the common envelope lets CLI, Web, and
+/// other clients consume one ordered stream without guessing from titles or
+/// payload keys.
+public enum WorldNotificationSource: String, Codable, Equatable, Sendable {
+  case object
+  case restock
+}
+
+/// A human-facing notification retained by a world and exposed to
+/// presentation clients.  ObjectSDK reports and host-owned restock notices
+/// intentionally share this envelope.  The old `WorldReportSnapshot` name
+/// remains a decoding/source-compatibility alias below; new wire payloads use
+/// the `notifications` key.
+public struct WorldNotificationSnapshot: Codable, Equatable, Sendable {
   public let id: String
   public let timestamp: Date
   public let worldID: String
+  public let source: WorldNotificationSource
   public let objectID: String
   public let inventoryObjectID: String
   public let inventoryRevision: Int
-  public let packageID: String
-  public let packageVersion: String
   public let type: String
   public let title: String
   public let body: String
   public let payload: JSONValue
+  /// Source-specific fields are carried without changing the common
+  /// notification envelope.  Object notifications use `.null`; restock
+  /// notifications expose the rule, merchant, target, cap, and current
+  /// saleable count here.  The event's original `payload` remains intact.
+  public let sourceMetadata: JSONValue
 
-  public init(_ report: ObjectReport) {
-    id = report.id
-    timestamp = report.timestamp
-    worldID = report.worldID
-    objectID = report.objectID
-    inventoryObjectID = report.inventoryObjectID
-    inventoryRevision = report.inventoryRevision
-    packageID = report.packageID
-    packageVersion = report.packageVersion
-    type = report.type
-    title = report.title
-    body = report.body
-    payload = report.payload
+  private enum CodingKeys: String, CodingKey {
+    case id, timestamp, worldID, source, objectID, inventoryObjectID
+    case inventoryRevision, type, title, body, payload
+    case sourceMetadata
+  }
+
+  /// Full public envelope initializer.  Package lineage deliberately is not
+  /// part of the human notification domain: it belongs to the legacy
+  /// ``ObjectReport`` persistence/validation layer.  New callers normally use
+  /// one of the typed ObjectReport/RestockNotification initializers below.
+  public init(
+    id: String,
+    timestamp: Date,
+    worldID: String,
+    objectID: String,
+    inventoryObjectID: String,
+    inventoryRevision: Int,
+    type: String,
+    title: String,
+    body: String,
+    payload: JSONValue,
+    source: WorldNotificationSource = .object,
+    sourceMetadata: JSONValue = .null
+  ) {
+    self.id = id
+    self.timestamp = timestamp
+    self.worldID = worldID
+    self.source = source
+    self.objectID = objectID
+    self.inventoryObjectID = inventoryObjectID
+    self.inventoryRevision = inventoryRevision
+    self.type = type
+    self.title = title
+    self.body = body
+    self.payload = payload
+    self.sourceMetadata = sourceMetadata
+  }
+
+  /// A short compatibility spelling for clients that call the source-specific
+  /// envelope data simply `metadata`.
+  public var metadata: JSONValue { sourceMetadata }
+
+  public init(_ notification: ObjectReport) {
+    id = notification.id
+    timestamp = notification.timestamp
+    worldID = notification.worldID
+    source = .object
+    objectID = notification.objectID
+    inventoryObjectID = notification.inventoryObjectID
+    inventoryRevision = notification.inventoryRevision
+    type = notification.type
+    title = notification.title
+    body = notification.body
+    payload = notification.payload
+    sourceMetadata = .null
+  }
+
+  public init(_ notification: RestockNotification) {
+    id = notification.id
+    timestamp = notification.timestamp
+    worldID = notification.worldID
+    source = .restock
+    // A restock notice is scoped to its merchant object.  This keeps the
+    // common `--object` filter useful while the complete rule identity stays
+    // in sourceMetadata.
+    objectID = notification.merchantID
+    inventoryObjectID = notification.inventoryObjectID
+    // Host-owned stock has no ObjectSDK revision.  Zero is an explicit,
+    // stable sentinel rather than pretending that a package revision exists.
+    inventoryRevision = 0
+    type = "merchant-restock-exhausted"
+    title = notification.title
+    body = notification.body
+    payload = notification.payload
+    sourceMetadata = .object([
+      "restock_rule_id": .string(notification.restockRuleID),
+      "merchant_id": .string(notification.merchantID),
+      "target_stock": .number(Double(notification.targetStock)),
+      "total_cap": .number(Double(notification.totalCap)),
+      "total_created": .number(Double(notification.totalCreated)),
+      "saleable_stock": .number(Double(notification.saleableStock)),
+    ])
+  }
+
+  /// Backwards-compatible decoding for snapshots written before the unified
+  /// notification envelope.  Those rows are ObjectSDK notifications because
+  /// restock notices did not yet participate in the projection.
+  public init(from decoder: Decoder) throws {
+    let values = try decoder.container(keyedBy: CodingKeys.self)
+    id = try values.decode(String.self, forKey: .id)
+    timestamp = try values.decode(Date.self, forKey: .timestamp)
+    worldID = try values.decode(String.self, forKey: .worldID)
+    source = try values.decodeIfPresent(WorldNotificationSource.self, forKey: .source) ?? .object
+    objectID = try values.decode(String.self, forKey: .objectID)
+    inventoryObjectID = try values.decode(String.self, forKey: .inventoryObjectID)
+    inventoryRevision = try values.decode(Int.self, forKey: .inventoryRevision)
+    type = try values.decode(String.self, forKey: .type)
+    title = try values.decode(String.self, forKey: .title)
+    body = try values.decode(String.self, forKey: .body)
+    payload = try values.decode(JSONValue.self, forKey: .payload)
+    sourceMetadata = try values.decodeIfPresent(JSONValue.self, forKey: .sourceMetadata) ?? .null
   }
 }
+
+/// Compatibility name for clients compiled against the pre-notification
+/// projection.  Encoding is identical because this is a type alias, while
+/// `WorldPageSnapshot` below controls the canonical top-level wire key.
+@available(*, deprecated, renamed: "WorldNotificationSnapshot")
+public typealias WorldReportSnapshot = WorldNotificationSnapshot
 
 /// The bounded, read-only world projection returned to the browser.
 public struct WorldPageSnapshot: Codable, Equatable, Sendable {
@@ -197,8 +313,19 @@ public struct WorldPageSnapshot: Codable, Equatable, Sendable {
   public let focusedAgentID: String?
   public let primaryAgents: [WorldAgentSnapshot]
   public let otherAgents: [WorldAgentSnapshot]
+  /// Installed Human-facing object roots in this World. This is intentionally
+  /// separate from ``objects``: the latter is the physical occupancy of the
+  /// selected map container, while this collection is the navigation surface
+  /// for objects installed at the World level.
+  public let usingObjects: [WorldObjectSnapshot]
   public let objects: [WorldObjectSnapshot]
-  public let reports: [WorldReportSnapshot]
+  public let notifications: [WorldNotificationSnapshot]
+
+  /// Compatibility accessor for older clients.  It is intentionally derived
+  /// from the canonical collection so a snapshot can never contain two copies
+  /// of the same notification merely because a caller uses the old spelling.
+  @available(*, deprecated, renamed: "notifications")
+  public var reports: [WorldNotificationSnapshot] { notifications }
   public let inventoryObjectCount: Int
   /// Additive read completeness metadata. Older clients may omit it and
   /// decode the snapshot as ready.
@@ -206,7 +333,8 @@ public struct WorldPageSnapshot: Codable, Equatable, Sendable {
 
   private enum CodingKeys: String, CodingKey {
     case state, message, worlds, currentWorldID, selectedWorldID, worldName
-    case container, focusedAgentID, primaryAgents, otherAgents, objects, reports
+    case container, focusedAgentID, primaryAgents, otherAgents, usingObjects, objects
+    case notifications, reports
     case inventoryObjectCount, availability
   }
 
@@ -221,8 +349,10 @@ public struct WorldPageSnapshot: Codable, Equatable, Sendable {
     focusedAgentID: String? = nil,
     primaryAgents: [WorldAgentSnapshot] = [],
     otherAgents: [WorldAgentSnapshot] = [],
+    usingObjects: [WorldObjectSnapshot] = [],
     objects: [WorldObjectSnapshot] = [],
-    reports: [WorldReportSnapshot] = [],
+    notifications: [WorldNotificationSnapshot] = [],
+    reports: [WorldNotificationSnapshot] = [],
     inventoryObjectCount: Int = 0,
     availability: WebProjectionAvailability = .ready
   ) {
@@ -236,8 +366,13 @@ public struct WorldPageSnapshot: Codable, Equatable, Sendable {
     self.focusedAgentID = focusedAgentID
     self.primaryAgents = primaryAgents
     self.otherAgents = otherAgents
+    self.usingObjects = usingObjects
     self.objects = objects
-    self.reports = reports
+    // New callers use `notifications`; old callers can still pass `reports`.
+    // Prefer the canonical argument whenever it has content and otherwise
+    // fall back to the legacy argument.  This keeps the common compatibility
+    // initializer source-compatible without ever concatenating duplicates.
+    self.notifications = notifications.isEmpty ? reports : notifications
     self.inventoryObjectCount = inventoryObjectCount
     self.availability = availability
   }
@@ -254,14 +389,52 @@ public struct WorldPageSnapshot: Codable, Equatable, Sendable {
     focusedAgentID = try values.decodeIfPresent(String.self, forKey: .focusedAgentID)
     primaryAgents = try values.decode([WorldAgentSnapshot].self, forKey: .primaryAgents)
     otherAgents = try values.decode([WorldAgentSnapshot].self, forKey: .otherAgents)
+    // The World Using root projection was added after the first wire shape.
+    // An older persisted/browser response simply has no installed-root list.
+    usingObjects =
+      try values.decodeIfPresent(
+        [WorldObjectSnapshot].self,
+        forKey: .usingObjects
+      ) ?? []
     objects = try values.decode([WorldObjectSnapshot].self, forKey: .objects)
-    reports = try values.decode([WorldReportSnapshot].self, forKey: .reports)
+    let hasCanonicalNotifications = values.contains(.notifications)
+    notifications =
+      hasCanonicalNotifications
+      ? (try values.decodeIfPresent(
+        [WorldNotificationSnapshot].self,
+        forKey: .notifications
+      ) ?? [])
+      : (try values.decodeIfPresent(
+        [WorldNotificationSnapshot].self,
+        forKey: .reports
+      ) ?? [])
     inventoryObjectCount = try values.decode(Int.self, forKey: .inventoryObjectCount)
     availability =
       try values.decodeIfPresent(
         WebProjectionAvailability.self,
         forKey: .availability
       ) ?? .ready
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var values = encoder.container(keyedBy: CodingKeys.self)
+    try values.encode(state, forKey: .state)
+    try values.encodeIfPresent(message, forKey: .message)
+    try values.encode(worlds, forKey: .worlds)
+    try values.encodeIfPresent(currentWorldID, forKey: .currentWorldID)
+    try values.encodeIfPresent(selectedWorldID, forKey: .selectedWorldID)
+    try values.encodeIfPresent(worldName, forKey: .worldName)
+    try values.encodeIfPresent(container, forKey: .container)
+    try values.encodeIfPresent(focusedAgentID, forKey: .focusedAgentID)
+    try values.encode(primaryAgents, forKey: .primaryAgents)
+    try values.encode(otherAgents, forKey: .otherAgents)
+    try values.encode(usingObjects, forKey: .usingObjects)
+    try values.encode(objects, forKey: .objects)
+    // Encode only the canonical key.  `reports` is accepted solely when
+    // decoding legacy snapshots.
+    try values.encode(notifications, forKey: .notifications)
+    try values.encode(inventoryObjectCount, forKey: .inventoryObjectCount)
+    try values.encode(availability, forKey: .availability)
   }
 
   public static let emptyMessage = "No world is selected."
@@ -317,6 +490,123 @@ public enum WorldProjectionError: Error, Equatable, Sendable {
   case unavailable
 }
 
+/// The single canonical human-notification stream used by every presentation
+/// surface.  A WorldRuntime retains ObjectSDK notifications and host-owned
+/// restock notifications in separate durable collections for authority and
+/// replay, but humans must not have to know that storage detail.
+public enum WorldNotificationProjection {
+  public static let defaultLimit = 100
+  public static let maximumLimit = 128
+  public static let maximumBytes = 256 * 1024
+
+  /// Returns the retained rows in deterministic newest-first order before a
+  /// presentation-specific limit is applied.  The ID tie-breaker makes equal
+  /// timestamps stable across reloads and clients.
+  public static func orderedSnapshots(from runtime: WorldRuntime) -> [WorldNotificationSnapshot] {
+    let objectNotifications = runtime.reports.map { WorldNotificationSnapshot($0) }
+    let restockNotifications = runtime.restockNotifications.map { WorldNotificationSnapshot($0) }
+    let sorted = (objectNotifications + restockNotifications).sorted {
+      if $0.timestamp == $1.timestamp { return $0.id > $1.id }
+      return $0.timestamp > $1.timestamp
+    }
+    var seenIDs = Set<String>()
+    return sorted.filter { seenIDs.insert($0.id).inserted }
+  }
+
+  /// Projects the one bounded stream exposed to a human client.  Invalid
+  /// optional rows are omitted so one damaged report cannot hide healthy
+  /// notifications from the same world.
+  public static func snapshots(
+    from runtime: WorldRuntime,
+    limit: Int = 100,
+    maximumBytes: Int = 256 * 1024
+  ) -> [WorldNotificationSnapshot] {
+    let valid = orderedSnapshots(from: runtime).filter { isRenderable($0) }
+    return (try? bounded(valid, limit: limit, maximumBytes: maximumBytes)) ?? []
+  }
+
+  /// Resolves an exact ID, unique prefix, or (when a caller supplies one) a
+  /// human-facing name through the same merged collection used by list/follow.
+  public static func resolve(
+    _ query: String,
+    from runtime: WorldRuntime,
+    listCommand: String = "khoros world notifications list"
+  ) throws -> WorldNotificationSnapshot {
+    try HumanSelectorResolver.resolve(
+      query,
+      among: orderedSnapshots(from: runtime).filter { isRenderable($0) },
+      id: \.id,
+      kind: "human notification",
+      listCommand: listCommand
+    ).value
+  }
+
+  /// Applies both the row count and aggregate wire-size limits to the common
+  /// envelope.  Rows remain newest-first and the first oversized row ends the
+  /// prefix so the result cannot contain a later, older row out of order.
+  public static func bounded(
+    _ notifications: [WorldNotificationSnapshot],
+    limit: Int,
+    maximumBytes: Int = 256 * 1024
+  ) throws -> [WorldNotificationSnapshot] {
+    guard limit > 0, maximumBytes > 0 else { return [] }
+    let encoder = JSONEncoder()
+    encoder.dateEncodingStrategy = .iso8601
+    var projected: [WorldNotificationSnapshot] = []
+    var usedBytes = 2
+    let candidates =
+      notifications
+      .sorted {
+        if $0.timestamp == $1.timestamp { return $0.id > $1.id }
+        return $0.timestamp > $1.timestamp
+      }
+      .prefix(min(limit, maximumLimit))
+    for notification in candidates {
+      let encodedBytes = try encoder.encode(notification).count
+      let separatorBytes = projected.isEmpty ? 0 : 1
+      guard encodedBytes <= maximumBytes - usedBytes - separatorBytes else { break }
+      projected.append(notification)
+      usedBytes += encodedBytes + separatorBytes
+    }
+    return projected
+  }
+
+  /// Validation is deliberately source-aware.  Package lineage is not a
+  /// human-notification field; it remains validated on the retained legacy
+  /// ObjectReport before this projection is built.
+  public static func isRenderable(_ notification: WorldNotificationSnapshot) -> Bool {
+    guard InventoryIdentity.isValid(notification.id),
+      InventoryIdentity.isValid(notification.worldID),
+      InventoryIdentity.isValid(notification.objectID),
+      InventoryIdentity.isValid(notification.inventoryObjectID),
+      !notification.type.isEmpty
+    else { return false }
+
+    if notification.source == .restock {
+      // Host-owned rows must carry their rule context explicitly.  This keeps
+      // a hand-crafted or damaged `restock` envelope from being mistaken for
+      // a complete exhaustion notice merely because its common fields look
+      // valid.
+      guard case .object(let metadata) = notification.sourceMetadata,
+        [
+          "restock_rule_id", "merchant_id", "target_stock", "total_cap", "total_created",
+          "saleable_stock",
+        ].allSatisfy({ metadata[$0] != nil }),
+        case .string(let ruleID)? = metadata["restock_rule_id"], !ruleID.isEmpty,
+        case .string(let merchantID)? = metadata["merchant_id"], !merchantID.isEmpty,
+        case .number(let targetStock)? = metadata["target_stock"], targetStock.isFinite,
+        case .number(let totalCap)? = metadata["total_cap"], totalCap.isFinite,
+        case .number(let totalCreated)? = metadata["total_created"], totalCreated.isFinite,
+        case .number(let saleableStock)? = metadata["saleable_stock"], saleableStock.isFinite
+      else { return false }
+    }
+
+    let encoder = JSONEncoder()
+    encoder.dateEncodingStrategy = .iso8601
+    return (try? encoder.encode(notification)) != nil
+  }
+}
+
 /// A pure projection service. It creates a fresh runtime from persisted data
 /// for each call and never persists, synchronizes, bootstraps, or accesses
 /// credential and treasury material.
@@ -328,10 +618,15 @@ public final class WorldProjectionService: @unchecked Sendable {
   static let maximumOtherAgentEntries = 128
   static let maximumObjectEntries = 256
 
-  /// The World response carries retained, package-originated reports. Keep
-  /// their aggregate encoded size finite independently of the stored report
-  /// and World-document limits.
-  static let maximumProjectedReportBytes = 256 * 1024
+  /// The World response carries the merged object and host notifications.
+  /// Keep their aggregate encoded size finite independently of the stored
+  /// notification and World-document limits.
+  static let maximumProjectedNotificationBytes = 256 * 1024
+
+  /// Compatibility spelling for tests and hosts compiled against the old
+  /// report projection.  The value is shared so the two names cannot drift.
+  @available(*, deprecated, renamed: "maximumProjectedNotificationBytes")
+  static let maximumProjectedReportBytes = maximumProjectedNotificationBytes
   /// Keep issue accumulation bounded before it reaches the shared public
   /// availability value.  This prevents a damaged world containing many bad
   /// rows from allocating an issue for every row in the document.
@@ -339,7 +634,7 @@ public final class WorldProjectionService: @unchecked Sendable {
 
   public let layout: ProductLayout
   public let defaultWorldSelector: String?
-  private let reportLimit: Int
+  private let notificationLimit: Int
   private let readLockTimeout: TimeInterval?
   private let propagateOperationalFailures: Bool
 
@@ -352,9 +647,28 @@ public final class WorldProjectionService: @unchecked Sendable {
   ) {
     self.layout = layout
     self.defaultWorldSelector = defaultWorldSelector
-    self.reportLimit = max(1, min(reportLimit, 128))
+    self.notificationLimit = max(1, min(reportLimit, 128))
     self.readLockTimeout = readLockTimeout
     self.propagateOperationalFailures = propagateOperationalFailures
+  }
+
+  /// Canonical spelling for callers configuring the notification projection
+  /// limit.  The `reportLimit` initializer above remains source-compatible
+  /// with older hosts.
+  public convenience init(
+    layout: ProductLayout,
+    defaultWorldSelector: String? = nil,
+    notificationLimit: Int,
+    readLockTimeout: TimeInterval? = nil,
+    propagateOperationalFailures: Bool = false
+  ) {
+    self.init(
+      layout: layout,
+      defaultWorldSelector: defaultWorldSelector,
+      reportLimit: notificationLimit,
+      readLockTimeout: readLockTimeout,
+      propagateOperationalFailures: propagateOperationalFailures
+    )
   }
 
   /// Resolves the optional selector using the human catalog rules. The web
@@ -919,7 +1233,20 @@ public final class WorldProjectionService: @unchecked Sendable {
         return nil
       }
     }
-    let reports = projectedReports(runtime.reports, recordIssue: recordIssue)
+    // Human-facing Using roots are a world-level navigation surface, not a
+    // second interpretation of the selected map cell. Keep this projection
+    // independent from the physical occupancy list so a container's children
+    // and merchant stock cannot appear as installed applications.
+    let usingObjectDTO = runtime.worldUsingObjects().prefix(Self.maximumObjectEntries).compactMap {
+      object -> WorldObjectSnapshot? in
+      do {
+        return try makeUsingObjectSnapshot(object, runtime: runtime)
+      } catch {
+        recordIssue(code: "using_object_unavailable", scope: "world_using", subjectID: object.hash)
+        return nil
+      }
+    }
+    let notifications = projectedNotifications(runtime, recordIssue: recordIssue)
     return WorldPageSnapshot(
       state: .available,
       worlds: worlds,
@@ -930,90 +1257,82 @@ public final class WorldProjectionService: @unchecked Sendable {
       focusedAgentID: primaryDTO.first(where: \.isFocused)?.id,
       primaryAgents: primaryDTO,
       otherAgents: Self.boundedOtherAgentEntries(otherDTO),
+      usingObjects: Array(usingObjectDTO),
       objects: Self.boundedObjectEntries(objectDTO),
-      reports: reports,
+      notifications: notifications,
       inventoryObjectCount: inventoryObjectCount,
       availability: WebProjectionAvailability(issues: issues)
     )
   }
 
-  /// Projects retained reports independently.  One malformed optional report
-  /// must not discard a valid report prefix or make the whole World page
+  /// Projects retained notifications independently.  One malformed optional
+  /// notification must not discard a valid notification prefix or make the whole World page
   /// unavailable.  The callback keeps the same bounded issue accumulator as
   /// agents and world objects.
-  private func projectedReports(
-    _ reports: [ObjectReport],
+  private func projectedNotifications(
+    _ runtime: WorldRuntime,
     recordIssue: (String, String, String?) -> Void
-  ) -> [WorldReportSnapshot] {
+  ) -> [WorldNotificationSnapshot] {
     let encoder = JSONEncoder()
     encoder.dateEncodingStrategy = .iso8601
-    let candidates =
-      reports
-      .sorted {
-        if $0.timestamp == $1.timestamp { return $0.id > $1.id }
-        return $0.timestamp > $1.timestamp
-      }
-      .prefix(reportLimit)
-    var valid: [ObjectReport] = []
+    // Validate the merged stream before applying the row limit.  Otherwise a
+    // malformed newest row could hide an older valid row even though the
+    // projection contract promises that optional damaged records do not make
+    // the whole human feed disappear.
+    let candidates = WorldNotificationProjection.orderedSnapshots(from: runtime)
+    var valid: [WorldNotificationSnapshot] = []
     valid.reserveCapacity(candidates.count)
-    for report in candidates {
+    for notification in candidates {
       do {
         // Validate both serialization and the public identity contract before
         // passing a row to the bounded aggregate helper.  JSONEncoder also
         // rejects non-finite JSONValue numbers here.
-        guard InventoryIdentity.isValid(report.id),
-          InventoryIdentity.isValid(report.worldID),
-          InventoryIdentity.isValid(report.objectID),
-          InventoryIdentity.isValid(report.inventoryObjectID),
-          !report.packageID.isEmpty,
-          !report.packageVersion.isEmpty,
-          !report.type.isEmpty
-        else { throw WorldProjectionError.unavailable }
-        _ = try encoder.encode(WorldReportSnapshot(report))
-        valid.append(report)
+        guard WorldNotificationProjection.isRenderable(notification) else {
+          throw WorldProjectionError.unavailable
+        }
+        _ = try encoder.encode(notification)
+        valid.append(notification)
       } catch {
-        recordIssue("report_unavailable", "report", report.id)
+        recordIssue("notification_unavailable", "notification", notification.id)
       }
     }
     do {
-      return try Self.boundedReports(valid, limit: reportLimit)
+      return try WorldNotificationProjection.bounded(
+        valid,
+        limit: notificationLimit,
+        maximumBytes: Self.maximumProjectedNotificationBytes
+      )
     } catch {
-      recordIssue("report_unavailable", "reports", nil)
+      recordIssue("notification_unavailable", "notifications", nil)
       return []
     }
   }
 
-  /// Projects the newest report prefix that fits within a single bounded
+  /// Projects the newest notification prefix that fits within a single bounded
   /// browser response segment. The result remains newest-first; an oversized
-  /// report ends the prefix rather than allowing a retained payload to exceed
+  /// notification ends the prefix rather than allowing a retained payload to exceed
   /// the transport budget.
+  static func boundedNotifications(
+    _ notifications: [ObjectReport],
+    limit: Int,
+    maximumBytes: Int = maximumProjectedNotificationBytes
+  ) throws -> [WorldNotificationSnapshot] {
+    try WorldNotificationProjection.bounded(
+      notifications.map { WorldNotificationSnapshot($0) },
+      limit: limit,
+      maximumBytes: maximumBytes
+    )
+  }
+
+  /// Compatibility spelling for callers using the old report terminology.
+  /// New projection code should call ``boundedNotifications``.
+  @available(*, deprecated, renamed: "boundedNotifications")
   static func boundedReports(
     _ reports: [ObjectReport],
     limit: Int,
-    maximumBytes: Int = maximumProjectedReportBytes
-  ) throws -> [WorldReportSnapshot] {
-    guard limit > 0, maximumBytes > 0 else { return [] }
-
-    let encoder = JSONEncoder()
-    encoder.dateEncodingStrategy = .iso8601
-    var projected: [WorldReportSnapshot] = []
-    var usedBytes = 2  // The enclosing JSON array delimiters.
-    let candidates =
-      reports
-      .sorted {
-        if $0.timestamp == $1.timestamp { return $0.id > $1.id }
-        return $0.timestamp > $1.timestamp
-      }
-      .prefix(limit)
-    for report in candidates {
-      let snapshot = WorldReportSnapshot(report)
-      let encodedBytes = try encoder.encode(snapshot).count
-      let separatorBytes = projected.isEmpty ? 0 : 1
-      guard encodedBytes <= maximumBytes - usedBytes - separatorBytes else { break }
-      projected.append(snapshot)
-      usedBytes += encodedBytes + separatorBytes
-    }
-    return projected
+    maximumBytes: Int = maximumProjectedNotificationBytes
+  ) throws -> [WorldNotificationSnapshot] {
+    try boundedNotifications(reports, limit: limit, maximumBytes: maximumBytes)
   }
 
   static func boundedWorldPickerEntries(
@@ -1069,6 +1388,23 @@ public final class WorldProjectionService: @unchecked Sendable {
       hasContainer: object.container != nil,
       canMove: !(object is AnchoredWorldObject),
       path: objectPath(object, parent: parent, coordinate: coordinate, runtime: runtime),
+      visual: try StableVisualIdentity.snapshot(for: object.hash)
+    )
+  }
+
+  private func makeUsingObjectSnapshot(
+    _ object: MikroObject,
+    runtime: WorldRuntime
+  ) throws -> WorldObjectSnapshot {
+    WorldObjectSnapshot(
+      id: object.hash,
+      name: object.name,
+      type: object.typeName,
+      summary: object.summary,
+      coordinate: object.coordinate.map(WorldCoordinateSnapshot.init),
+      hasContainer: object.container != nil,
+      canMove: !(object is AnchoredWorldObject),
+      path: objectPath(object, runtime: runtime),
       visual: try StableVisualIdentity.snapshot(for: object.hash)
     )
   }
@@ -1146,7 +1482,16 @@ public final class WorldProjectionService: @unchecked Sendable {
       for: management
     )
     let contractData = try JSONEncoder().encode(contract)
-    let contractJSON = try JSONDecoder().decode(JSONValue.self, from: contractData)
+    let encodedContract = try JSONDecoder().decode(JSONValue.self, from: contractData)
+    guard case .object(var contractValues) = encodedContract else {
+      throw WorldProjectionError.unavailable
+    }
+    // Top-level management fields are the object's reusable Inventory Config.
+    // A concrete World object exposes only its Using surface: typed action
+    // inputs, views, and human notifications.  Omitting the key entirely also
+    // prevents Web clients from manufacturing an empty Config tab in World.
+    contractValues.removeValue(forKey: "fields")
+    let contractJSON = JSONValue.object(contractValues)
     return .object([
       "base": makeSafeObjectBaseInterface(object, location: location),
       "object": contractJSON,
@@ -1176,8 +1521,6 @@ public final class WorldProjectionService: @unchecked Sendable {
     let lineage: JSONValue
     if let objectLineage = object.lineage {
       lineage = .object([
-        "package_id": .string(String(objectLineage.packageID.prefix(256))),
-        "package_version": .string(String(objectLineage.packageVersion.prefix(128))),
         "inventory_object_id": .string(objectLineage.inventoryObjectID),
         "inventory_revision": .number(Double(objectLineage.inventoryRevision)),
         "deployment_id": .string(objectLineage.deploymentID),

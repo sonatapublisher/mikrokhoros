@@ -482,9 +482,16 @@ public struct WorldPurchaseMutation: Codable, Equatable, Sendable {
   public let itemID: String
   public let nominalAmount: CreditBalance
   public let appliedAmount: CreditBalance
-  public let replacement: WorldPurchaseRestockMutation?
+  /// All concrete objects created by the immediate refill for this purchase.
+  /// Older journals carried one `replacement` value; decoding still accepts
+  /// that shape and normalizes it into this array.
+  public let replacements: [WorldPurchaseRestockMutation]
   public let receiptID: String
   public let unreadEventID: String
+
+  /// Compatibility view for clients which only display the first replacement.
+  /// New code must use `replacements` because one purchase can refill a batch.
+  public var replacement: WorldPurchaseRestockMutation? { replacements.first }
 
   public init(
     recordID: String,
@@ -495,6 +502,7 @@ public struct WorldPurchaseMutation: Codable, Equatable, Sendable {
     nominalAmount: CreditBalance,
     appliedAmount: CreditBalance,
     replacement: WorldPurchaseRestockMutation? = nil,
+    replacements: [WorldPurchaseRestockMutation]? = nil,
     receiptID: String,
     unreadEventID: String
   ) {
@@ -505,14 +513,14 @@ public struct WorldPurchaseMutation: Codable, Equatable, Sendable {
     self.itemID = itemID
     self.nominalAmount = nominalAmount
     self.appliedAmount = appliedAmount
-    self.replacement = replacement
+    self.replacements = replacements ?? replacement.map { [$0] } ?? []
     self.receiptID = receiptID
     self.unreadEventID = unreadEventID
   }
 
   private enum CodingKeys: String, CodingKey, CaseIterable {
     case recordID, payerWalletID, buyerAgentID, merchantID, itemID
-    case nominalAmount, appliedAmount, replacement, receiptID, unreadEventID
+    case nominalAmount, appliedAmount, replacement, replacements, receiptID, unreadEventID
   }
 
   public init(from decoder: Decoder) throws {
@@ -529,10 +537,20 @@ public struct WorldPurchaseMutation: Codable, Equatable, Sendable {
     itemID = try container.decode(String.self, forKey: .itemID)
     nominalAmount = try container.decode(CreditBalance.self, forKey: .nominalAmount)
     appliedAmount = try container.decode(CreditBalance.self, forKey: .appliedAmount)
-    replacement = try container.decodeIfPresent(
+    let decodedReplacements = try container.decodeIfPresent(
+      [WorldPurchaseRestockMutation].self,
+      forKey: .replacements
+    )
+    let decodedLegacyReplacement = try container.decodeIfPresent(
       WorldPurchaseRestockMutation.self,
       forKey: .replacement
     )
+    guard decodedReplacements == nil || decodedLegacyReplacement == nil else {
+      throw MikroKhorosError.persistence(
+        "world purchase mutation contains both batch and legacy replacement fields"
+      )
+    }
+    replacements = decodedReplacements ?? decodedLegacyReplacement.map { [$0] } ?? []
     receiptID = try container.decode(String.self, forKey: .receiptID)
     unreadEventID = try container.decode(String.self, forKey: .unreadEventID)
   }
@@ -546,7 +564,9 @@ public struct WorldPurchaseMutation: Codable, Equatable, Sendable {
     try container.encode(itemID, forKey: .itemID)
     try container.encode(nominalAmount, forKey: .nominalAmount)
     try container.encode(appliedAmount, forKey: .appliedAmount)
-    try container.encodeIfPresent(replacement, forKey: .replacement)
+    if !replacements.isEmpty {
+      try container.encode(replacements, forKey: .replacements)
+    }
     try container.encode(receiptID, forKey: .receiptID)
     try container.encode(unreadEventID, forKey: .unreadEventID)
   }
@@ -832,12 +852,13 @@ public struct WorldOperationEnvelope: Codable, Equatable, Sendable {
       try validateWorldEnvelopeText(purchase.unreadEventID, label: "purchase unread event")
       guard purchase.nominalAmount.minorUnits > 0,
         purchase.appliedAmount.minorUnits >= 0,
+        purchase.replacements.count <= 10_000,
         let record = signedCreditRecords.first(where: { $0.recordID == purchase.recordID }),
         record.unsigned.sourceWalletID == purchase.payerWalletID,
         record.unsigned.sourceWalletOwner == purchase.buyerAgentID,
         record.unsigned.causalFunctionIDs
           == (["merchant.buy"]
-          + (purchase.replacement.map { [$0.signedCausalFunctionID] } ?? [])).sorted(),
+          + purchase.replacements.map(\.signedCausalFunctionID)).sorted(),
         record.unsigned.causalMerchantIDs == [purchase.merchantID],
         record.unsigned.causalItemIDs == [purchase.itemID],
         record.unsigned.nominalPurchaseAmount == purchase.nominalAmount,
@@ -854,13 +875,18 @@ public struct WorldOperationEnvelope: Codable, Equatable, Sendable {
       }
       let expectedCausalObjects =
         [purchase.payerWalletID, purchase.itemID]
-        + (purchase.replacement.map { [$0.objectID] } ?? [])
+        + purchase.replacements.map(\.objectID)
       guard record.unsigned.causalObjectIDs == expectedCausalObjects.sorted() else {
         throw MikroKhorosError.persistence(
           "operation envelope purchase replacement is not signed by its credit record"
         )
       }
-      if let replacement = purchase.replacement {
+      guard Set(purchase.replacements.map(\.objectID)).count == purchase.replacements.count else {
+        throw MikroKhorosError.persistence(
+          "operation envelope purchase replacements contain duplicate identities"
+        )
+      }
+      for replacement in purchase.replacements {
         try validateWorldEnvelopeText(
           replacement.objectID,
           label: "purchase replacement object"
@@ -1033,6 +1059,477 @@ public protocol NativeObjectManagementProvider: AnyObject {
 
 public typealias TrustedNativeObjectManagementProvider = NativeObjectManagementProvider
 
+/// The exact world-local material and Human Using state removed when a
+/// world-bound Inventory fork is deleted as part of an Inventory scope move.
+///
+/// This record is intentionally a complete identity set rather than a broad
+/// "delete everything matching this source" instruction.  Replay compares the
+/// persisted set with the graph that exists at that point in the event
+/// journal, so a tampered event cannot silently delete a newly introduced
+/// object, listener, rule, notification, or report.
+public struct WorldInventoryUsingCleanupSourceIdentity: Codable, Equatable, Sendable {
+  public let packageID: String
+  public let packageVersion: String
+  public let packageHash: String
+  public let inventoryRevision: Int
+  public let forkParentInventoryObjectID: String?
+  /// The exact parent revision observed at the cleanup boundary.  The parent
+  /// ID alone is not sufficient proof: a forged event could name an unrelated
+  /// fork parent and still pass the post-move binding checks.
+  public let forkParentRevision: Int?
+  /// The source's binding and deletion state at the cleanup boundary.  The
+  /// current Inventory record may legitimately have a different binding after
+  /// the enclosing scope move, so replay compares this historical value with
+  /// the explicit move context rather than treating nil as a wildcard.
+  public let worldID: String?
+  public let sourceDeleted: Bool
+
+  public init(
+    packageID: String,
+    packageVersion: String,
+    packageHash: String,
+    inventoryRevision: Int,
+    forkParentInventoryObjectID: String? = nil,
+    forkParentRevision: Int? = nil,
+    worldID: String? = nil,
+    sourceDeleted: Bool = false
+  ) {
+    self.packageID = packageID
+    self.packageVersion = packageVersion
+    self.packageHash = packageHash
+    self.inventoryRevision = inventoryRevision
+    self.forkParentInventoryObjectID = forkParentInventoryObjectID
+    self.forkParentRevision = forkParentRevision
+    self.worldID = worldID
+    self.sourceDeleted = sourceDeleted
+  }
+
+  private enum CodingKeys: String, CodingKey {
+    case packageID
+    case packageVersion
+    case packageHash
+    case inventoryRevision
+    case forkParentInventoryObjectID
+    case forkParentRevision
+    case worldID
+    case sourceDeleted
+  }
+
+  public init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    self.init(
+      packageID: try container.decode(String.self, forKey: .packageID),
+      packageVersion: try container.decode(String.self, forKey: .packageVersion),
+      packageHash: try container.decode(String.self, forKey: .packageHash),
+      inventoryRevision: try container.decode(Int.self, forKey: .inventoryRevision),
+      forkParentInventoryObjectID: try container.decodeIfPresent(
+        String.self,
+        forKey: .forkParentInventoryObjectID
+      ),
+      forkParentRevision: try container.decodeIfPresent(
+        Int.self,
+        forKey: .forkParentRevision
+      ),
+      worldID: try container.decodeIfPresent(String.self, forKey: .worldID),
+      sourceDeleted: try container.decodeIfPresent(Bool.self, forKey: .sourceDeleted) ?? false
+    )
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    try container.encode(packageID, forKey: .packageID)
+    try container.encode(packageVersion, forKey: .packageVersion)
+    try container.encode(packageHash, forKey: .packageHash)
+    try container.encode(inventoryRevision, forKey: .inventoryRevision)
+    try container.encodeIfPresent(forkParentInventoryObjectID, forKey: .forkParentInventoryObjectID)
+    try container.encodeIfPresent(forkParentRevision, forKey: .forkParentRevision)
+    try container.encodeIfPresent(worldID, forKey: .worldID)
+    try container.encode(sourceDeleted, forKey: .sourceDeleted)
+  }
+}
+
+/// Describes why a world-local Using projection is being removed and the
+/// exact Inventory state that must exist after the encompassing operation.
+///
+/// A cleanup event is replayed after the Inventory document has already been
+/// moved or a dependent fork has been tombstoned.  The event therefore cannot
+/// infer its authority from a missing parent or a nil world binding.  It
+/// carries both sides of the move and the source's post-operation disposition
+/// so replay can authenticate the historical cleanup against the current
+/// Inventory record without accepting an arbitrary source with the same
+/// package hash.
+public enum WorldInventoryUsingCleanupDisposition: String, Codable, Equatable, Sendable {
+  case moved
+  case deletedFork
+  case removed
+}
+
+public struct WorldInventoryUsingCleanupContext: Codable, Equatable, Sendable {
+  public let moveFromScope: InventoryObjectScope
+  public let moveToScope: InventoryObjectScope
+  public let sourceBeforeScope: InventoryObjectScope
+  public let sourceAfterScope: InventoryObjectScope
+  public let sourceAfterDeleted: Bool
+  public let disposition: WorldInventoryUsingCleanupDisposition
+  /// Revision of the source whose scope transition caused this cleanup. For
+  /// a dependent-fork cleanup this is the moved General source's revision;
+  /// for the source's own cleanup it is that source's pre-move revision.
+  /// It binds the world event to one exact Inventory scope audit.
+  public let moveSourceRevision: Int?
+
+  public init(
+    moveFromScope: InventoryObjectScope,
+    moveToScope: InventoryObjectScope,
+    sourceBeforeScope: InventoryObjectScope,
+    sourceAfterScope: InventoryObjectScope,
+    sourceAfterDeleted: Bool,
+    disposition: WorldInventoryUsingCleanupDisposition,
+    moveSourceRevision: Int? = nil
+  ) {
+    self.moveFromScope = moveFromScope
+    self.moveToScope = moveToScope
+    self.sourceBeforeScope = sourceBeforeScope
+    self.sourceAfterScope = sourceAfterScope
+    self.sourceAfterDeleted = sourceAfterDeleted
+    self.disposition = disposition
+    self.moveSourceRevision = moveSourceRevision
+  }
+}
+
+public struct WorldInventoryUsingCleanupRecord: Codable, Equatable, Sendable {
+  public let cleanupID: String
+  public let worldID: String
+  public let inventoryObjectID: String
+  /// Captures the source before a world-bound move clears its binding or
+  /// fork provenance.  Replay uses this exact package/revision/lineage tuple
+  /// instead of trusting the source's post-move scope.
+  public let sourceIdentity: WorldInventoryUsingCleanupSourceIdentity?
+  /// Exact move identity and post-operation source disposition.  This is
+  /// optional only for legacy pre-scope-move journal entries; every new
+  /// cleanup emitted by WorldRuntime includes it.
+  public let moveContext: WorldInventoryUsingCleanupContext?
+  public let rootObjectIDs: [String]
+  public let concreteObjectIDs: [String]
+  public let listenerObjectIDs: [String]
+  public let restockRuleIDs: [String]
+  public let restockNotificationIDs: [String]
+  public let reportIDs: [String]
+
+  public init(
+    cleanupID: String = InventoryIdentity.make(),
+    worldID: String,
+    inventoryObjectID: String,
+    sourceIdentity: WorldInventoryUsingCleanupSourceIdentity? = nil,
+    moveContext: WorldInventoryUsingCleanupContext? = nil,
+    rootObjectIDs: [String] = [],
+    concreteObjectIDs: [String] = [],
+    listenerObjectIDs: [String] = [],
+    restockRuleIDs: [String] = [],
+    restockNotificationIDs: [String] = [],
+    reportIDs: [String] = []
+  ) {
+    self.cleanupID = cleanupID
+    self.worldID = worldID
+    self.inventoryObjectID = inventoryObjectID
+    self.sourceIdentity = sourceIdentity
+    self.moveContext = moveContext
+    self.rootObjectIDs = rootObjectIDs.sorted()
+    self.concreteObjectIDs = concreteObjectIDs.sorted()
+    self.listenerObjectIDs = listenerObjectIDs.sorted()
+    self.restockRuleIDs = restockRuleIDs.sorted()
+    self.restockNotificationIDs = restockNotificationIDs.sorted()
+    self.reportIDs = reportIDs.sorted()
+    self.legacyEncoding = false
+  }
+
+  private enum CodingKeys: String, CodingKey {
+    case cleanupID
+    case worldID
+    case inventoryObjectID
+    case sourceIdentity
+    case moveContext
+    case rootObjectIDs
+    case concreteObjectIDs
+    case listenerObjectIDs
+    case restockRuleIDs
+    case restockNotificationIDs
+    case reportIDs
+  }
+
+  public init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    let worldID = try container.decode(String.self, forKey: .worldID)
+    let inventoryObjectID = try container.decode(String.self, forKey: .inventoryObjectID)
+    let sourceIdentity = try container.decodeIfPresent(
+      WorldInventoryUsingCleanupSourceIdentity.self,
+      forKey: .sourceIdentity
+    )
+    let moveContext = try container.decodeIfPresent(
+      WorldInventoryUsingCleanupContext.self,
+      forKey: .moveContext
+    )
+    let rootObjectIDs = try container.decodeIfPresent([String].self, forKey: .rootObjectIDs) ?? []
+    let concreteObjectIDs =
+      try container.decodeIfPresent(
+        [String].self,
+        forKey: .concreteObjectIDs
+      ) ?? []
+    let listenerObjectIDs =
+      try container.decodeIfPresent(
+        [String].self,
+        forKey: .listenerObjectIDs
+      ) ?? []
+    let restockRuleIDs =
+      try container.decodeIfPresent(
+        [String].self,
+        forKey: .restockRuleIDs
+      ) ?? []
+    let restockNotificationIDs =
+      try container.decodeIfPresent(
+        [String].self,
+        forKey: .restockNotificationIDs
+      ) ?? []
+    let reportIDs = try container.decodeIfPresent([String].self, forKey: .reportIDs) ?? []
+    guard Self.isCanonicalCleanupIDsForDecode(rootObjectIDs),
+      Self.isCanonicalCleanupIDsForDecode(concreteObjectIDs),
+      Self.isCanonicalCleanupIDsForDecode(listenerObjectIDs),
+      Self.isCanonicalCleanupIDsForDecode(restockRuleIDs),
+      Self.isCanonicalCleanupIDsForDecode(restockNotificationIDs),
+      Self.isCanonicalCleanupIDsForDecode(reportIDs)
+    else {
+      throw DecodingError.dataCorruptedError(
+        forKey: .rootObjectIDs,
+        in: container,
+        debugDescription: "Inventory Using cleanup identities must be sorted and unique"
+      )
+    }
+    let encodedCleanupID = try container.decodeIfPresent(String.self, forKey: .cleanupID)
+    let cleanupID =
+      encodedCleanupID
+      ?? Self.legacyCleanupID(
+        worldID: worldID,
+        inventoryObjectID: inventoryObjectID,
+        rootObjectIDs: rootObjectIDs,
+        concreteObjectIDs: concreteObjectIDs,
+        listenerObjectIDs: listenerObjectIDs,
+        restockRuleIDs: restockRuleIDs,
+        restockNotificationIDs: restockNotificationIDs,
+        reportIDs: reportIDs
+      )
+    self.cleanupID = cleanupID
+    self.worldID = worldID
+    self.inventoryObjectID = inventoryObjectID
+    self.sourceIdentity = sourceIdentity
+    self.moveContext = moveContext
+    self.rootObjectIDs = rootObjectIDs
+    self.concreteObjectIDs = concreteObjectIDs
+    self.listenerObjectIDs = listenerObjectIDs
+    self.restockRuleIDs = restockRuleIDs
+    self.restockNotificationIDs = restockNotificationIDs
+    self.reportIDs = reportIDs
+    self.legacyEncoding = encodedCleanupID == nil && sourceIdentity == nil && moveContext == nil
+  }
+
+  /// True only when the decoder saw the pre-scope-move event shape.  It is
+  /// deliberately not encoded: once a new event has an explicit identity it
+  /// must never be downgraded into the legacy wildcard path.
+  private let legacyEncoding: Bool
+
+  public var isLegacyEncoding: Bool { legacyEncoding }
+
+  /// Stable operation identity for hosts that call cleanup events
+  /// "operations".  It aliases the persisted event identity so callers do
+  /// not need a second, unsynchronised identifier.
+  public var operationID: String { cleanupID }
+
+  public static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.cleanupID == rhs.cleanupID
+      && lhs.worldID == rhs.worldID
+      && lhs.inventoryObjectID == rhs.inventoryObjectID
+      && lhs.sourceIdentity == rhs.sourceIdentity
+      && lhs.moveContext == rhs.moveContext
+      && lhs.rootObjectIDs == rhs.rootObjectIDs
+      && lhs.concreteObjectIDs == rhs.concreteObjectIDs
+      && lhs.listenerObjectIDs == rhs.listenerObjectIDs
+      && lhs.restockRuleIDs == rhs.restockRuleIDs
+      && lhs.restockNotificationIDs == rhs.restockNotificationIDs
+      && lhs.reportIDs == rhs.reportIDs
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    try container.encode(worldID, forKey: .worldID)
+    try container.encode(inventoryObjectID, forKey: .inventoryObjectID)
+    if !legacyEncoding {
+      try container.encode(cleanupID, forKey: .cleanupID)
+      try container.encodeIfPresent(sourceIdentity, forKey: .sourceIdentity)
+      try container.encodeIfPresent(moveContext, forKey: .moveContext)
+    }
+    try container.encode(rootObjectIDs, forKey: .rootObjectIDs)
+    try container.encode(concreteObjectIDs, forKey: .concreteObjectIDs)
+    try container.encode(listenerObjectIDs, forKey: .listenerObjectIDs)
+    try container.encode(restockRuleIDs, forKey: .restockRuleIDs)
+    try container.encode(restockNotificationIDs, forKey: .restockNotificationIDs)
+    try container.encode(reportIDs, forKey: .reportIDs)
+  }
+
+  /// Compares the durable graph projection while deliberately ignoring the
+  /// event identity.  A new cleanup cycle for the same source may have a new
+  /// ID, while replay of one event must still match exactly the state it was
+  /// recorded against.
+  public func hasSameProjection(as other: Self) -> Bool {
+    worldID == other.worldID
+      && inventoryObjectID == other.inventoryObjectID
+      && sourceIdentityProjectionMatches(other)
+      && (other.legacyEncoding || moveContext == other.moveContext)
+      && rootObjectIDs == other.rootObjectIDs
+      && concreteObjectIDs == other.concreteObjectIDs
+      && listenerObjectIDs == other.listenerObjectIDs
+      && restockRuleIDs == other.restockRuleIDs
+      && restockNotificationIDs == other.restockNotificationIDs
+      && reportIDs == other.reportIDs
+  }
+
+  private func sourceIdentityProjectionMatches(_ other: Self) -> Bool {
+    if other.legacyEncoding {
+      // Old events had no historical source identity or move context.  They
+      // remain decodable only through the strict legacy path in
+      // validateInventoryUsingCleanupRecord, which requires the source to be
+      // currently bound to this world and still active.
+      return true
+    }
+    guard let otherIdentity = other.sourceIdentity else { return false }
+    guard let identity = sourceIdentity else { return false }
+    guard identity.packageID == otherIdentity.packageID,
+      identity.packageVersion == otherIdentity.packageVersion,
+      identity.packageHash == otherIdentity.packageHash,
+      identity.inventoryRevision >= otherIdentity.inventoryRevision
+    else { return false }
+    if identity.forkParentInventoryObjectID == otherIdentity.forkParentInventoryObjectID {
+      return identity.forkParentRevision == otherIdentity.forkParentRevision
+    }
+    // Moving a fork back to General deliberately clears its parent
+    // provenance.  This transition is accepted only when the event carries
+    // an explicit move context; the historical validator then authenticates
+    // the exact transition through Inventory.scopeMoveHistory.  Do not tie
+    // this projection comparison to the event's *final* scope: the source
+    // may have moved again (or been tombstoned) before an older world is
+    // reloaded.  A nil parent by itself is never evidence of a historical
+    // move. Deleted dependent forks keep their immutable parent provenance,
+    // so no deleted-fork exception is necessary here.
+    return other.moveContext?.disposition == .moved
+      && identity.forkParentInventoryObjectID == nil
+      && otherIdentity.forkParentInventoryObjectID != nil
+      && otherIdentity.forkParentRevision != nil
+  }
+
+  private static func legacyCleanupID(
+    worldID: String,
+    inventoryObjectID: String,
+    rootObjectIDs: [String],
+    concreteObjectIDs: [String],
+    listenerObjectIDs: [String],
+    restockRuleIDs: [String],
+    restockNotificationIDs: [String],
+    reportIDs: [String]
+  ) -> String {
+    let seed = [
+      worldID,
+      inventoryObjectID,
+      rootObjectIDs.joined(separator: ","),
+      concreteObjectIDs.joined(separator: ","),
+      listenerObjectIDs.joined(separator: ","),
+      restockRuleIDs.joined(separator: ","),
+      restockNotificationIDs.joined(separator: ","),
+      reportIDs.joined(separator: ","),
+    ].joined(separator: "\u{1}")
+    return String(SHA256Digest.hex(Data(seed.utf8)).prefix(32))
+  }
+
+  private static func isCanonicalCleanupIDsForDecode(_ ids: [String]) -> Bool {
+    Set(ids).count == ids.count
+      && ids == ids.sorted()
+      && ids.allSatisfy(InventoryIdentity.isValid)
+  }
+
+  public var isEmpty: Bool {
+    rootObjectIDs.isEmpty
+      && concreteObjectIDs.isEmpty
+      && listenerObjectIDs.isEmpty
+      && restockRuleIDs.isEmpty
+      && restockNotificationIDs.isEmpty
+      && reportIDs.isEmpty
+  }
+}
+
+/// Side-effect-free information used by the product scope-move confirmation
+/// surface.  The concrete IDs and every world-local Using ID are included so
+/// the human can see the precise consequences before confirming.
+public struct WorldInventoryUsingCleanupPreview: Codable, Equatable, Sendable {
+  public let worldID: String
+  public let inventoryObjectID: String
+  public let sourceIdentity: WorldInventoryUsingCleanupSourceIdentity?
+  public let moveContext: WorldInventoryUsingCleanupContext?
+  public let rootObjectIDs: [String]
+  public let concreteObjectIDs: [String]
+  public let listenerObjectIDs: [String]
+  public let restockRuleIDs: [String]
+  public let restockNotificationIDs: [String]
+  public let reportIDs: [String]
+
+  public init(
+    worldID: String,
+    inventoryObjectID: String,
+    sourceIdentity: WorldInventoryUsingCleanupSourceIdentity? = nil,
+    moveContext: WorldInventoryUsingCleanupContext? = nil,
+    rootObjectIDs: [String] = [],
+    concreteObjectIDs: [String] = [],
+    listenerObjectIDs: [String] = [],
+    restockRuleIDs: [String] = [],
+    restockNotificationIDs: [String] = [],
+    reportIDs: [String] = []
+  ) {
+    self.worldID = worldID
+    self.inventoryObjectID = inventoryObjectID
+    self.sourceIdentity = sourceIdentity
+    self.moveContext = moveContext
+    self.rootObjectIDs = rootObjectIDs.sorted()
+    self.concreteObjectIDs = concreteObjectIDs.sorted()
+    self.listenerObjectIDs = listenerObjectIDs.sorted()
+    self.restockRuleIDs = restockRuleIDs.sorted()
+    self.restockNotificationIDs = restockNotificationIDs.sorted()
+    self.reportIDs = reportIDs.sorted()
+  }
+
+  public var record: WorldInventoryUsingCleanupRecord {
+    WorldInventoryUsingCleanupRecord(
+      worldID: worldID,
+      inventoryObjectID: inventoryObjectID,
+      sourceIdentity: sourceIdentity,
+      moveContext: moveContext,
+      rootObjectIDs: rootObjectIDs,
+      concreteObjectIDs: concreteObjectIDs,
+      listenerObjectIDs: listenerObjectIDs,
+      restockRuleIDs: restockRuleIDs,
+      restockNotificationIDs: restockNotificationIDs,
+      reportIDs: reportIDs
+    )
+  }
+
+  /// True when a source has no concrete world projection or world-local
+  /// Using records.  Empty cleanup records are still journaled when a source
+  /// is explicitly removed, but the runtime uses a per-source marker to
+  /// reject replaying the same empty event twice.
+  public var isEmpty: Bool {
+    rootObjectIDs.isEmpty
+      && concreteObjectIDs.isEmpty
+      && listenerObjectIDs.isEmpty
+      && restockRuleIDs.isEmpty
+      && restockNotificationIDs.isEmpty
+      && reportIDs.isEmpty
+  }
+}
+
 public enum WorldEvent: Codable, Equatable, Sendable {
   case addAgent(agentID: String, coordinate: Coordinate, autoAdapt: Bool)
   case removeAgent(agentID: String)
@@ -1126,9 +1623,15 @@ public enum WorldEvent: Codable, Equatable, Sendable {
   case objectsDeleted(objectIDs: [String])
   case listenerChanged(objectID: String, enabled: Bool)
   case objectReportDelivered(report: ObjectReport)
+  /// Host-owned notification for a merchant supply exhaustion episode.  It is
+  /// intentionally distinct from package object reports/notifications: the
+  /// stock rule itself is the authoritative source and remains available to
+  /// the human even when no concrete object is listening.
+  case restockNotificationDelivered(notification: RestockNotification)
   case restockRuleCreated(rule: RestockRule)
   case restockRuleUpdated(rule: RestockRule)
   case restockRuleDeleted(ruleID: String)
+  case inventoryUsingDataRemoved(record: WorldInventoryUsingCleanupRecord)
   case operationEnvelope(WorldOperationEnvelope)
 }
 
@@ -1391,6 +1894,7 @@ private struct ObjectiveAcknowledgementKey: Hashable {
 }
 
 public final class WorldRuntime {
+  private static let maximumRestockBatchCount = 10_000
   public private(set) var document: WorldDocument
   public let configuration: RuntimeConfiguration
   public let harness: Harness
@@ -1398,6 +1902,15 @@ public final class WorldRuntime {
   public let inventory: InventoryStore?
   public private(set) var listeners: Set<String> = []
   public private(set) var reports: [ObjectReport] = []
+  /// Host-owned human notices emitted by world-local merchant Using rules.
+  /// Object-package notifications remain exposed through `reports` until the
+  /// compatibility projection is renamed by the SDK host.
+  public private(set) var restockNotifications: [RestockNotification] = []
+  /// Holds a notice produced inside an agent action until the action's own
+  /// journal event is written.  Purchase claims happen before the restock
+  /// callback, while the action event is the replay boundary; ordering the
+  /// notice after it lets replay validate the post-purchase stock exactly.
+  private var pendingRestockNotifications: [RestockNotification] = []
   public private(set) var restockRules: [String: RestockRule] = [:]
   public private(set) var activity: [ActivityRecord] = []
   private var sessions: [String: AgentSession] = [:]
@@ -1418,13 +1931,35 @@ public final class WorldRuntime {
   private var pendingReplayCustodyTransitions: [ReplayCustodyTransition] = []
   private var replayedObjectiveAcknowledgements: Set<String> = []
   private var replayedMessengerAcknowledgements: Set<String> = []
+  /// Notification identities are retained for the whole replay, not only in
+  /// the bounded human-facing projection. Otherwise an old event could be
+  /// duplicated after the visible notification list evicts it.
+  private var replayedRestockNotificationIDs: Set<String> = []
+  /// Restock events may precede the source-cleanup event that explains a
+  /// later world-binding change.  These IDs are deferred only while replay is
+  /// active; the matching cleanup event must consume them before the journal
+  /// can be accepted.
+  private var deferredRestockRuleBindingChecks: Set<String> = []
+  /// Cleanup events carry an identity independent of their source.  This
+  /// allows a source to leave and later re-enter the same world while making
+  /// an exact duplicate (including an all-empty event) impossible to replay.
+  private var appliedInventoryUsingCleanupIDs: Set<String> = []
+  /// During journal replay, historical restock-rule events must be checked
+  /// against the event prefix that existed at that point.  Looking at the
+  /// final journal would make an earlier `restockRuleCreated` event appear to
+  /// contain future purchase/restock deployments and would reject a valid
+  /// world as soon as the rule was used more than once.
+  private var replayEventIndex: Int?
+  private let retainInventoryReferencesEnabled: Bool
+  private var inventoryReferencesReleased = false
 
   public init(
     document: WorldDocument = WorldDocument(),
     configuration: RuntimeConfiguration = .defaults,
     inventory: InventoryStore? = nil,
     treasuryAuthority: TreasuryAuthorityState? = nil,
-    productRoot: URL = MikroKhorosPaths.root
+    productRoot: URL = MikroKhorosPaths.root,
+    retainInventoryReferences: Bool = true
   ) throws {
     try configuration.validate()
     guard document.schemaVersion == WorldDocument.currentSchemaVersion else {
@@ -1479,6 +2014,7 @@ public final class WorldRuntime {
     self.document = document
     self.configuration = configuration
     self.inventory = inventory
+    self.retainInventoryReferencesEnabled = retainInventoryReferences
     let world = try createWorld(name: document.worldName, hash: document.worldID)
     self.harness = try Harness(
       world: world,
@@ -1612,14 +2148,26 @@ public final class WorldRuntime {
     harness.setWorldReplayMode(true)
     try validatePersistedAgentActionBindings()
     for (index, event) in document.events.enumerated() {
+      replayEventIndex = index
       do { try replay(event) } catch {
         throw MikroKhorosError.persistence(
           "world event \(index + 1) could not be replayed: \(safeReason(error))"
         )
       }
     }
+    replayEventIndex = nil
     harness.setWorldReplayMode(false)
     try validatePersistedOperationJournal(expectedCredit: persistedCredit)
+    // Restock events are replayed before a later source-cleanup event in the
+    // journal.  Validate the complete source binding after the journal has
+    // finished instead of allowing a future cleanup record to act as a
+    // wildcard for an earlier malformed rule.
+    guard deferredRestockRuleBindingChecks.isEmpty else {
+      throw MikroKhorosError.persistence(
+        "the world journal leaves restock source bindings unresolved"
+      )
+    }
+    try validateInventoryArtifacts()
     try validateLoadedWorldState()
     harness.setHumanReportHandler { [weak self] object, draft in
       try self?.deliverReport(from: object, draft: draft)
@@ -1681,7 +2229,13 @@ public final class WorldRuntime {
     harness.setInventoryRestockHandler { [weak self] item, merchant in
       try self?.prepareAutomaticRestock(for: item, merchant: merchant)
     }
-    retainActiveInventoryReferences()
+    if retainInventoryReferencesEnabled {
+      retainActiveInventoryReferences()
+    }
+  }
+
+  deinit {
+    releaseInventoryReferences()
   }
 
   @discardableResult
@@ -1928,6 +2482,7 @@ public final class WorldRuntime {
         )
       )
     }
+    flushPendingRestockNotifications()
     document.credit = creditService.snapshot()
     try appendCreditOperation(
       records: creditRecords(after: creditService.chain, comparedTo: previousChain),
@@ -2256,25 +2811,58 @@ public final class WorldRuntime {
     at requestedCoordinate: Coordinate = .origin,
     autoAdapt: Bool = false,
     restockRuleID: String? = nil,
-    pickupLock: ObjectLock? = nil
+    pickupLock: ObjectLock? = nil,
+    persistInventorySource: Bool = false
   ) throws -> ObjectDeploymentRecord {
-    let prepared = try prepareDeployment(
-      inventoryID,
-      destinationQuery: destinationQuery,
-      requestedCoordinate: requestedCoordinate,
-      autoAdapt: autoAdapt,
-      restockRuleID: restockRuleID,
-      pickupLock: pickupLock
-    )
-    try harness.place(
-      prepared.object,
-      at: prepared.record.actualCoordinate,
-      in: prepared.space
-    )
-    let record = prepared.record
-    document.events.append(.objectDeployed(record: record))
-    retainActiveInventoryReferences()
-    return record
+    // A General source can be installed into the selected world in one
+    // ordinary operation. Resolve it to the one exact world-bound fork
+    // before taking the deployment snapshot; callers that intentionally want
+    // a variant must select a separately duplicated Inventory identity.
+    let sourceResolution: (id: String, createdForkID: String?)
+    if restockRuleID == nil,
+      destinationQuery == "world" || destinationQuery == harness.world.hash
+    {
+      sourceResolution = try resolveOrdinaryWorldSourceID(
+        inventoryID,
+        persistFork: persistInventorySource
+      )
+    } else {
+      sourceResolution = (inventoryID, nil)
+    }
+    do {
+      let prepared = try prepareDeployment(
+        sourceResolution.id,
+        destinationQuery: destinationQuery,
+        requestedCoordinate: requestedCoordinate,
+        autoAdapt: autoAdapt,
+        restockRuleID: restockRuleID,
+        pickupLock: pickupLock
+      )
+      try harness.place(
+        prepared.object,
+        at: prepared.record.actualCoordinate,
+        in: prepared.space
+      )
+      let record = prepared.record
+      document.events.append(.objectDeployed(record: record))
+      retainActiveInventoryReferences()
+      return record
+    } catch {
+      if let createdForkID = sourceResolution.createdForkID, let inventory {
+        do {
+          _ = try inventory.discardUncommittedFork(
+            id: createdForkID,
+            worldID: harness.world.hash,
+            persist: persistInventorySource
+          )
+        } catch {
+          throw MikroKhorosError.persistence(
+            "the failed Inventory installation could not roll back its world fork"
+          )
+        }
+      }
+      throw error
+    }
   }
 
   @discardableResult
@@ -2311,6 +2899,13 @@ public final class WorldRuntime {
           "the stored template application does not match the registered template"
         )
       }
+    }
+    if let migration = plan.migration {
+      try validateWorldTemplateManagementOverlay(
+        migration,
+        plan: plan,
+        existingApplication: existingApplication
+      )
     }
 
     var prepared: [(record: ObjectDeploymentRecord, object: MikroObject, space: Space)] = []
@@ -2370,8 +2965,26 @@ public final class WorldRuntime {
         placed.append(deployment.object)
       }
     } catch {
-      for object in placed.reversed() { try? harness.removeObject(object) }
-      throw error
+      let operationError = error
+      var rollbackFailures: [String] = []
+      for object in placed.reversed() {
+        do {
+          try harness.removeObject(object)
+        } catch {
+          rollbackFailures.append("\(object.hash): \(error)")
+        }
+      }
+      guard rollbackFailures.isEmpty else {
+        throw MikroKhorosError.runtime(
+          "world_template.rollback_failed",
+          "the template operation failed and its rollback is incomplete",
+          details: ["failures": rollbackFailures.joined(separator: "; ")],
+          suggestions: [
+            "stop using the affected world until its persisted transaction is recovered"
+          ]
+        )
+      }
+      throw operationError
     }
 
     let newDeployments = prepared.map(\.record)
@@ -2423,6 +3036,42 @@ public final class WorldRuntime {
     )
   }
 
+  /// Validates the only currently supported template migration. The overlay
+  /// is intentionally derived rather than persisted: the legacy application,
+  /// deployment snapshots, concrete IDs, and package hash remain canonical,
+  /// while `effectiveWorldManagementInterface` exposes the trusted current
+  /// Human contract on every load and replay.
+  private func validateWorldTemplateManagementOverlay(
+    _ migration: WorldTemplateMigration,
+    plan: WorldTemplatePlan,
+    existingApplication: WorldTemplateApplicationRecord?
+  ) throws {
+    guard migration.strategy == .canonicalManagementOverlay,
+      plan.definition == migration.fromDefinition,
+      let existingApplication,
+      existingApplication.templateID == migration.fromDefinition.id,
+      existingApplication.templateVersion == migration.fromDefinition.version,
+      existingApplication.templateContentHash == migration.fromDefinition.contentHash,
+      let trustedMarketplaceHash = migration.trustedPackageContentHashes[
+        FirstPartyPackageID.marketplace
+      ],
+      let inventory,
+      let retained = inventory.document.packages.first(where: {
+        $0.contentHash == trustedMarketplaceHash
+          && $0.manifest.id == FirstPartyPackageID.marketplace
+          && $0.manifest.version == "1.0.0"
+      })
+    else {
+      throw MikroKhorosError.runtime(
+        "world_template.migration_artifact_missing",
+        "the exact trusted Marketplace artifact required by this migration is unavailable"
+      )
+    }
+    try inventory.runtimeRegistry.adapter(for: retained.manifest).validate(
+      manifest: retained.manifest
+    )
+  }
+
   public var activeInventoryArtifactReferences: WorldArtifactReferences {
     let objects = harness.objects.filter { $0.lineage != nil }
     return WorldArtifactReferences(
@@ -2434,12 +3083,12 @@ public final class WorldRuntime {
   public func validateInventoryArtifacts() throws {
     let packagedObjects = harness.objects.filter { $0.lineage != nil }
     guard packagedObjects.isEmpty || inventory != nil else {
-      throw MikroKhorosError.persistence("world package artifacts require an Inventory store")
+      throw MikroKhorosError.persistence("world object-source artifacts require an Inventory store")
     }
     if let inventory {
       for object in packagedObjects {
         guard let lineage = object.lineage else { continue }
-        let package = try inventory.package(contentHash: lineage.packageHash)
+        let package = try inventory.validatedPackage(contentHash: lineage.packageHash)
         guard package.manifest.id == lineage.packageID,
           package.manifest.version == lineage.packageVersion,
           object.deploymentCredentialHandles.values.allSatisfy(
@@ -2447,21 +3096,12 @@ public final class WorldRuntime {
           )
         else {
           throw MikroKhorosError.persistence(
-            "a deployed object has unavailable package or credential artifacts"
+            "a deployed object has unavailable source or credential artifacts"
           )
         }
       }
       for rule in restockRules.values {
-        _ = try inventory.resolve(rule.inventoryObjectID)
-        guard (try? MerchantObject.creditAmount(for: rule.price)) != nil,
-          harness.findObject(rule.merchantID) is MerchantObject,
-          rule.createdObjects.allSatisfy({
-            InventoryIdentity.isValid($0.objectID)
-              && (try? MerchantObject.creditAmount(for: $0.price)) != nil
-          })
-        else {
-          throw MikroKhorosError.persistence("world contains an invalid restock rule")
-        }
+        try validatePersistedRestockRule(rule)
       }
     }
   }
@@ -2555,15 +3195,11 @@ public final class WorldRuntime {
             "a world-template application event is inconsistent"
           )
         }
-        let definition = try catalog.resolve(record.templateID)
-        guard definition.version == record.templateVersion,
-          definition.contentHash == record.templateContentHash
-        else {
-          throw MikroKhorosError.runtime(
-            "world_template.application_corrupt",
-            "an applied world template does not match the trusted catalog"
-          )
-        }
+        let definition = try catalog.resolvePersisted(
+          templateID: record.templateID,
+          version: record.templateVersion,
+          contentHash: record.templateContentHash
+        )
         try validateDeployments(
           record.deployments,
           applicationID: record.id,
@@ -2578,7 +3214,11 @@ public final class WorldRuntime {
             "a world-template repair precedes its application"
           )
         }
-        let definition = try catalog.resolve(stored.templateID)
+        let definition = try catalog.resolvePersisted(
+          templateID: stored.templateID,
+          version: stored.templateVersion,
+          contentHash: stored.templateContentHash
+        )
         try validateDeployments(
           record.deployments,
           applicationID: record.applicationID,
@@ -2617,11 +3257,13 @@ public final class WorldRuntime {
     }
 
     for application in document.templateApplications {
-      let definition = try catalog.resolve(application.templateID)
+      let definition = try catalog.resolvePersisted(
+        templateID: application.templateID,
+        version: application.templateVersion,
+        contentHash: application.templateContentHash
+      )
       let knownRoots = Set(application.deployments.map(\.snapshot.objectID))
-      guard application.templateVersion == definition.version,
-        application.templateContentHash == definition.contentHash,
-        (application.inactiveRootObjectIDs ?? []).isSubset(of: knownRoots),
+      guard (application.inactiveRootObjectIDs ?? []).isSubset(of: knownRoots),
         (application.inactiveRootObjectIDs ?? []).allSatisfy({
           harness.findObject($0) == nil
         }),
@@ -2734,12 +3376,6 @@ public final class WorldRuntime {
       "world_binding": object.worldBinding.map { .string($0.worldID) } ?? .null,
       "fork": fork,
     ])
-    let packageIdentity: JSONValue = .object([
-      "id": .string(package.manifest.id),
-      "version": .string(package.manifest.version),
-      "content_hash": .string(package.contentHash),
-      "runtime": .string(package.manifest.runtime.rawValue),
-    ])
     let readinessValue: JSONValue = .object([
       "ready": .bool(readiness.ready),
       "missing_configuration": .array(readiness.missingConfiguration.map(JSONValue.string)),
@@ -2764,7 +3400,7 @@ public final class WorldRuntime {
       "world_objects": .array(copies.map { .string($0.hash) }),
       "restock_rules": .array(rules.map { .string($0.id) }),
       "listeners": .array(listened.map { .string($0.hash) }),
-      "recent_reports": .array(recentReportValues),
+      "recent_notifications": .array(recentReportValues),
     ])
     let controls: JSONValue = .array([
       .object(["id": .string("configure"), "mutating": .bool(true)]),
@@ -2774,7 +3410,6 @@ public final class WorldRuntime {
     ])
     let base: JSONValue = .object([
       "identity": identity,
-      "package": packageIdentity,
       "readiness": readinessValue,
       "selected_world": selectedWorld,
       "controls": controls,
@@ -2835,20 +3470,56 @@ public final class WorldRuntime {
   public func worldManagementInterface(for objectID: String) throws -> JSONValue {
     let object = try exactWorldObject(objectID)
     if let native = try nativeManagementInterface(for: object) {
-      let encoded = try JSONEncoder().encode(native)
-      let contract = try JSONDecoder().decode(JSONValue.self, from: encoded)
+      let contract = try worldUsingInterfaceJSON(native)
       return .object(["base": worldObjectBaseInterface(object), "object": contract])
     }
     guard let lineage = object.lineage, let inventory else {
       return .object([
         "base": worldObjectBaseInterface(object),
-        "object": .object(["actions": .array([]), "views": .array([])]),
+        "object": .object([
+          "actions": .array([]),
+          "views": .array([]),
+          "notifications": .array([]),
+        ]),
       ])
     }
     let package = try inventory.package(contentHash: lineage.packageHash)
-    let encoded = try JSONEncoder().encode(package.manifest.management)
-    let contract = try JSONDecoder().decode(JSONValue.self, from: encoded)
+    let management = try effectiveWorldManagementInterface(
+      for: object,
+      retainedPackage: package
+    )
+    let contract = try worldUsingInterfaceJSON(management)
     return .object(["base": worldObjectBaseInterface(object), "object": contract])
+  }
+
+  /// The world surface is the Human Using surface of an already materialized
+  /// object. Inventory Config fields belong to the source and must never be
+  /// presented as editable world fields. Keep only world-scoped actions and
+  /// views while preserving the canonical notification contract for both
+  /// native and package-provided interfaces (including the trusted legacy
+  /// Marketplace overlay).
+  private func worldUsingInterfaceJSON(
+    _ interface: ObjectManagementInterface
+  ) throws -> JSONValue {
+    let actions = interface.actions.filter { $0.scope.acceptsWorld }
+    let views = interface.views.filter { $0.scope.acceptsWorld }
+    let encodedActions = try JSONDecoder().decode(
+      [JSONValue].self,
+      from: JSONEncoder().encode(actions)
+    )
+    let encodedViews = try JSONDecoder().decode(
+      [JSONValue].self,
+      from: JSONEncoder().encode(views)
+    )
+    let encodedNotifications = try JSONDecoder().decode(
+      [JSONValue].self,
+      from: JSONEncoder().encode(interface.notifications)
+    )
+    return .object([
+      "actions": .array(encodedActions),
+      "views": .array(encodedViews),
+      "notifications": .array(encodedNotifications),
+    ])
   }
 
   @discardableResult
@@ -2857,28 +3528,211 @@ public final class WorldRuntime {
     actionID: String,
     inputs: [String]
   ) throws -> JSONValue {
-    let object = try exactWorldObject(objectID)
-    if let result = try runNativeManagementAction(actionID, inputs: inputs, on: object) {
-      return result
-    }
-    guard let lineage = object.lineage, let inventory else {
-      throw MikroKhorosError.runtime(
-        "object.management_unavailable",
-        "the selected object has no package-defined management interface"
+    try runWorldManagementAction(
+      objectID: objectID,
+      actionID: actionID,
+      inputs: inputs,
+      mutationAuthorization: nil
+    )
+  }
+
+  /// Runs one mutating Human Using action while the caller holds the exact
+  /// product lock, and commits the Inventory and World documents as one
+  /// recoverable unit. This is the only public mutation entry point for a
+  /// world management action; the ordinary method remains available for
+  /// read-only actions and rejects every mutating descriptor.
+  @discardableResult
+  public func runWorldManagementActionAtomically(
+    objectID: String,
+    actionID: String,
+    inputs: [String],
+    whileHolding productLock: ProductStateLock
+  ) throws -> JSONValue {
+    try productLock.validate(protecting: productRoot)
+    let resolved = try resolveWorldManagementAction(objectID: objectID, actionID: actionID)
+    guard resolved.action.mutating else {
+      return try runWorldManagementAction(
+        objectID: objectID,
+        actionID: actionID,
+        inputs: inputs,
+        mutationAuthorization: nil
       )
     }
-    let package = try inventory.package(contentHash: lineage.packageHash)
-    guard let action = package.manifest.management.actions.first(where: { $0.id == actionID })
-    else {
+
+    let worldID = harness.world.hash
+    guard InventoryIdentity.isValid(worldID), document.worldID == worldID else {
+      throw MikroKhorosError.runtime(
+        "object.management_world_identity_invalid",
+        "the runtime cannot prove the exact world document for this mutation"
+      )
+    }
+    let worldURL =
+      productRoot
+      .appendingPathComponent("worlds", isDirectory: true)
+      .appendingPathComponent("\(worldID).json", isDirectory: false)
+      .standardizedFileURL
+    guard FileManager.default.fileExists(atPath: worldURL.path) else {
+      throw MikroKhorosError.runtime(
+        "world.not_found",
+        "the selected world must be saved before a world Using mutation can run",
+        details: ["world": worldID]
+      )
+    }
+
+    var targets = [worldURL]
+    let priorInventory = inventory?.document
+    if let inventory {
+      let expectedInventoryURL =
+        productRoot
+        .appendingPathComponent("inventory.json", isDirectory: false)
+        .standardizedFileURL
+      let actualInventoryURL = inventory.url.resolvingSymlinksInPath().standardizedFileURL
+      guard actualInventoryURL == expectedInventoryURL else {
+        throw MikroKhorosError.runtime(
+          "object.management_storage_mismatch",
+          "the runtime Inventory does not belong to the locked product root",
+          details: [
+            "inventory": actualInventoryURL.path,
+            "product_root": productRoot.path,
+          ]
+        )
+      }
+      targets.insert(actualInventoryURL, at: 0)
+    }
+
+    let transaction = try ProductStateTransaction.begin(
+      targets: targets,
+      affectedWorldIDs: [worldID],
+      root: productRoot
+    )
+    do {
+      let result = try runWorldManagementAction(
+        objectID: objectID,
+        actionID: actionID,
+        inputs: inputs,
+        mutationAuthorization: .issue()
+      )
+      if let inventory {
+        let references = activeInventoryArtifactReferences
+        try inventory.synchronizeWorldReferences(
+          worldID: worldID,
+          credentialHandles: references.credentialHandles,
+          packageHashes: references.packageHashes,
+          persist: false
+        )
+        try inventory.save(garbageCollectCredentials: false)
+      }
+      try WorldStore.save(
+        document,
+        to: worldURL,
+        maximumBytes: configuration.runtime.maximumWorldBytes
+      )
+      try transaction.commit()
+      return result
+    } catch {
+      var rollbackFailures: [String] = []
+      if let inventory, let priorInventory {
+        do {
+          try inventory.restoreDocument(priorInventory, persist: false)
+        } catch {
+          rollbackFailures.append("inventory_memory")
+        }
+      }
+      do {
+        try transaction.rollback()
+      } catch {
+        rollbackFailures.append("durable_documents")
+      }
+      guard rollbackFailures.isEmpty else {
+        let originalCode = (error as? MikroKhorosError)?.issue.code ?? "unexpected_error"
+        throw MikroKhorosError.runtime(
+          "object.management_recovery_required",
+          "the failed world Using transaction could not restore every product document",
+          details: [
+            "failed_restores": rollbackFailures.joined(separator: ","),
+            "original_error": originalCode,
+            "world": worldID,
+          ],
+          suggestions: [
+            "stop writing product state and restart mikrokhoros so transaction recovery can run"
+          ]
+        )
+      }
+      throw error
+    }
+  }
+
+  private func resolveWorldManagementAction(
+    objectID: String,
+    actionID: String
+  ) throws -> (object: MikroObject, action: ManagementAction, package: InstalledObjectPackage?) {
+    let object = try exactWorldObject(objectID)
+    let management: ObjectManagementInterface
+    let package: InstalledObjectPackage?
+    if let native = try nativeManagementInterface(for: object) {
+      management = native
+      package = nil
+    } else {
+      guard let lineage = object.lineage, let inventory else {
+        throw MikroKhorosError.runtime(
+          "object.management_unavailable",
+          "the selected object has no human management interface"
+        )
+      }
+      let retained = try inventory.package(contentHash: lineage.packageHash)
+      management = try effectiveWorldManagementInterface(
+        for: object,
+        retainedPackage: retained
+      )
+      package = retained
+    }
+    guard let action = management.actions.first(where: { $0.id == actionID }) else {
       throw MikroKhorosError.runtime(
         "object.management_action_unknown",
-        "the package does not declare this world-object action"
+        "the object source does not declare this world-object action"
       )
     }
     guard action.scope.acceptsWorld else {
       throw MikroKhorosError.runtime(
         "object.management_scope_denied",
         "this management action is available only on its Inventory source"
+      )
+    }
+    return (object, action, package)
+  }
+
+  private func runWorldManagementAction(
+    objectID: String,
+    actionID: String,
+    inputs: [String],
+    mutationAuthorization: WorldManagementMutationAuthorization?
+  ) throws -> JSONValue {
+    let resolved = try resolveWorldManagementAction(objectID: objectID, actionID: actionID)
+    let object = resolved.object
+    let action = resolved.action
+    guard !action.mutating || mutationAuthorization != nil else {
+      throw worldManagementTransactionRequiredError()
+    }
+    if resolved.package == nil {
+      guard
+        let result = try runNativeManagementAction(
+          actionID,
+          inputs: inputs,
+          on: object,
+          mutationAuthorization: mutationAuthorization
+        )
+      else {
+        throw MikroKhorosError.runtime(
+          "object.management_unavailable",
+          "the selected object has no trusted native management provider"
+        )
+      }
+      return result
+    }
+    guard let package = resolved.package, let inventory else {
+      throw MikroKhorosError.runtime(
+        "object.management_unavailable",
+        "the selected object has no package-backed management provider"
       )
     }
     guard inputs.count == action.parameters.count else {
@@ -2903,7 +3757,14 @@ public final class WorldRuntime {
       )
     }
     let startingRevision = object.instanceRevision
-    let managementContext = try WorldObjectManagementContext(object: object, harness: harness)
+    let managementContext = try WorldObjectManagementContext(
+      object: object,
+      harness: harness,
+      humanHost: try humanUsingHostService(
+        for: object,
+        mutationAuthorization: mutationAuthorization
+      )
+    )
     let output = try inventory.runtimeRegistry.adapter(for: package.manifest).runWorldAction(
       action,
       inputs: inputs,
@@ -2924,12 +3785,17 @@ public final class WorldRuntime {
     }
     guard let lineage = object.lineage, let inventory else {
       throw MikroKhorosError.runtime(
-        "object.management_unavailable", "the selected object has no package-defined views")
+        "object.management_unavailable", "the selected object has no human-facing views")
     }
     let package = try inventory.package(contentHash: lineage.packageHash)
-    guard let view = package.manifest.management.views.first(where: { $0.id == viewID }) else {
+    let management = try effectiveWorldManagementInterface(
+      for: object,
+      retainedPackage: package
+    )
+    guard let view = management.views.first(where: { $0.id == viewID }) else {
       throw MikroKhorosError.runtime(
-        "object.management_view_unknown", "the package does not declare this world-object view")
+        "object.management_view_unknown",
+        "the object source does not declare this world-object view")
     }
     guard view.scope.acceptsWorld else {
       throw MikroKhorosError.runtime(
@@ -2941,9 +3807,58 @@ public final class WorldRuntime {
         "this runtime does not provide concrete-instance management views"
       )
     }
-    let managementContext = try WorldObjectManagementContext(object: object, harness: harness)
+    let managementContext = try WorldObjectManagementContext(
+      object: object,
+      harness: harness,
+      humanHost: try humanUsingHostService(for: object)
+    )
     return try inventory.runtimeRegistry.adapter(for: package.manifest).renderWorldView(
       view, context: managementContext, limits: configuration.runtime)
+  }
+
+  /// Returns the package's persisted management contract, except for the one
+  /// explicitly registered default-khoros 1.0 -> 1.1 Marketplace migration.
+  /// The overlay is derived from exact persisted template/package identity on
+  /// every load, so replay needs no mutable migration flag and cannot create a
+  /// second facility or rewrite concrete lineage.
+  private func effectiveWorldManagementInterface(
+    for object: MikroObject,
+    retainedPackage: InstalledObjectPackage
+  ) throws -> ObjectManagementInterface {
+    guard retainedPackage.manifest.id == FirstPartyPackageID.marketplace,
+      let lineage = object.lineage,
+      lineage.packageID == FirstPartyPackageID.marketplace,
+      lineage.packageHash == retainedPackage.contentHash,
+      let template = lineage.worldTemplate,
+      let application = document.templateApplications.first(where: {
+        $0.id == template.applicationID && $0.templateID == template.templateID
+      })
+    else { return retainedPackage.manifest.management }
+
+    let catalog = WorldTemplateCatalog.installedCLI()
+    let persisted = try catalog.resolvePersisted(
+      templateID: application.templateID,
+      version: application.templateVersion,
+      contentHash: application.templateContentHash
+    )
+    let current = try catalog.resolve(application.templateID)
+    guard let migration = catalog.migration(from: persisted, to: current),
+      migration.strategy == .canonicalManagementOverlay,
+      template.templateVersion == persisted.version,
+      migration.trustedPackageContentHashes[FirstPartyPackageID.marketplace]
+        == retainedPackage.contentHash,
+      application.components.contains(where: {
+        $0.componentKey == DefaultKhorosComponent.marketplace.rawValue
+          && $0.rootObjectID == object.hash
+      })
+    else { return retainedPackage.manifest.management }
+
+    // Adapter validation below still receives the exact retained 1.0
+    // manifest. Only the Human contract is overlaid from the current trusted
+    // built-in definition.
+    return try FirstPartyPackageCatalog.manifest(
+      named: FirstPartyPackageID.marketplace
+    ).management
   }
 
   @discardableResult
@@ -3068,6 +3983,26 @@ public final class WorldRuntime {
       recursive
       ? roots.flatMap { [$0] + $0.walkContents() }
       : roots
+    if recursive {
+      for root in roots {
+        let rootDeploymentID = root.lineage?.deploymentID
+        let foreign = ([root] + root.walkContents()).first { member in
+          guard let lineage = member.lineage else { return true }
+          return lineage.inventoryObjectID != inventoryID
+            || lineage.deploymentID != rootDeploymentID
+        }
+        if let foreign {
+          throw MikroKhorosError.runtime(
+            "inventory.copy_foreign_descendant",
+            "a recursive Inventory cleanup would include a foreign nested object",
+            details: ["object": foreign.hash, "root": root.hash],
+            suggestions: [
+              "remove the foreign nested object first or select only the exact Inventory deployment"
+            ]
+          )
+        }
+      }
+    }
     return WorldCopyDeletionPreview(
       rootObjectIDs: roots.map(\.hash),
       affectedObjectIDs: Array(Set(affected.map(\.hash)))
@@ -3110,6 +4045,41 @@ public final class WorldRuntime {
             "inventory.copy_changed",
             "the resolved deletion targets changed before commit",
             suggestions: ["run the deletion preview again"]
+          )
+        }
+
+        if recursive {
+          let rootDeploymentID = root.lineage?.deploymentID
+          guard let lineage = member.lineage,
+            lineage.inventoryObjectID == inventoryID,
+            lineage.deploymentID == rootDeploymentID
+          else {
+            throw MikroKhorosError.runtime(
+              "inventory.copy_foreign_descendant",
+              "a recursive Inventory cleanup would include a foreign nested object",
+              details: ["object": member.hash, "root": root.hash]
+            )
+          }
+        }
+
+        if let lock = member.lockInfo,
+          lock.mode == .allowOnly,
+          lock.reason == "purchased_claim"
+        {
+          throw MikroKhorosError.runtime(
+            "inventory.copy_in_use",
+            "a selected source contains an item claimed by an agent and awaiting pickup",
+            details: ["object": member.hash, "root": root.hash],
+            suggestions: ["let the buyer pick up the claimed item before moving the source"]
+          )
+        }
+
+        if let carrier = agentCustodyCarrier(for: member) {
+          throw MikroKhorosError.runtime(
+            "inventory.copy_in_use",
+            "a selected Inventory object is in an agent's custody",
+            details: ["object": member.hash, "agent": carrier.hash],
+            suggestions: ["return the object from the agent before moving the source"]
           )
         }
 
@@ -3172,6 +4142,23 @@ public final class WorldRuntime {
     return roots
   }
 
+  /// Returns the exact agent carrying an object either as a holding root or
+  /// anywhere below a holding/backpack root.  WorldRuntime's normal removal
+  /// path only protects the root backpack and direct holding slots; scope
+  /// cleanup must also protect nested carried objects because deleting their
+  /// ancestor would otherwise silently revoke the agent's custody.
+  private func agentCustodyCarrier(for object: MikroObject) -> Agent? {
+    for agent in harness.agents {
+      let roots = agent.holdings.occupiedRoots + [agent.backpack]
+      for root in roots {
+        if root === object || root.walkContents().contains(where: { $0 === object }) {
+          return agent
+        }
+      }
+    }
+    return nil
+  }
+
   @discardableResult
   public func deleteCopies(
     inventoryID: String,
@@ -3206,6 +4193,741 @@ public final class WorldRuntime {
     return preview
   }
 
+  /// Returns the complete, exact set of world-local state owned by one
+  /// Inventory fork.  Scope moves use this prepare-phase snapshot before any
+  /// fork is tombstoned: concrete deployments (including descendants),
+  /// listeners, merchant Using rules, human notifications, and legacy human
+  /// reports are all accounted for in one deterministic record.
+  public func previewInventoryUsingCleanup(
+    inventoryID: String,
+    moveContext: WorldInventoryUsingCleanupContext? = nil
+  ) throws -> WorldInventoryUsingCleanupPreview {
+    if let moveContext, moveContext.disposition != .removed {
+      throw MikroKhorosError.runtime(
+        "inventory.using_cleanup_context_forbidden",
+        "scope-move cleanup contexts are owned by the product scope-move service"
+      )
+    }
+    return try makeInventoryUsingCleanupPreview(
+      inventoryID: inventoryID,
+      allowDeletedSource: false,
+      validateLifecycleBlockers: true,
+      moveContext: moveContext
+    )
+  }
+
+  /// Prepare the historical projection cleanup used by
+  /// `InventoryScopeMoveService`.  This is intentionally internal: callers
+  /// cannot manufacture a `.moved` or `.deletedFork` context and append an
+  /// event that replay could not authenticate against Inventory's audit.
+  func previewInventoryUsingCleanupForScopeMove(
+    inventoryID: String,
+    moveContext: WorldInventoryUsingCleanupContext
+  ) throws -> WorldInventoryUsingCleanupPreview {
+    try makeInventoryUsingCleanupPreview(
+      inventoryID: inventoryID,
+      allowDeletedSource: true,
+      validateLifecycleBlockers: true,
+      moveContext: moveContext
+    )
+  }
+
+  /// Removes one fork's complete world-local projection and appends one
+  /// replayable cleanup event.  `expected` must be the result of the prepare
+  /// call; the exact-ID comparison prevents a concurrent graph change from
+  /// broadening or narrowing a destructive move.
+  @discardableResult
+  public func removeInventoryUsingData(
+    inventoryID: String,
+    expected: WorldInventoryUsingCleanupPreview? = nil,
+    moveContext: WorldInventoryUsingCleanupContext? = nil
+  ) throws -> WorldInventoryUsingCleanupPreview {
+    let effectiveContext = moveContext ?? expected?.moveContext
+    if let effectiveContext, effectiveContext.disposition != .removed {
+      throw MikroKhorosError.runtime(
+        "inventory.using_cleanup_context_forbidden",
+        "scope-move cleanup contexts are owned by the product scope-move service"
+      )
+    }
+    let preview = try makeInventoryUsingCleanupPreview(
+      inventoryID: inventoryID,
+      allowDeletedSource: false,
+      validateLifecycleBlockers: true,
+      moveContext: effectiveContext
+    )
+    if let expected, expected != preview {
+      throw MikroKhorosError.runtime(
+        "inventory.using_cleanup_changed",
+        "the world-local Using data changed after the move preview",
+        suggestions: ["run the Inventory move preview again"]
+      )
+    }
+    try applyInventoryUsingCleanup(preview.record, appendEvent: true)
+    return preview
+  }
+
+  /// Commit a prepared scope-move cleanup.  The service supplies the exact
+  /// historical context while the runtime still performs the full graph and
+  /// custody preflight before appending the durable event.
+  @discardableResult
+  func removeInventoryUsingDataForScopeMove(
+    inventoryID: String,
+    expected: WorldInventoryUsingCleanupPreview,
+    moveContext: WorldInventoryUsingCleanupContext
+  ) throws -> WorldInventoryUsingCleanupPreview {
+    guard moveContext.disposition != .removed || moveContext.sourceAfterDeleted else {
+      // `.removed` is also used for an already tombstoned fork whose residual
+      // world projection is being cleaned.  It is still a service-owned
+      // operation and must not be reachable through the public API.
+      throw MikroKhorosError.runtime(
+        "inventory.using_cleanup_context_invalid",
+        "the scope-move cleanup context is not a service-owned transition"
+      )
+    }
+    let preview = try makeInventoryUsingCleanupPreview(
+      inventoryID: inventoryID,
+      allowDeletedSource: true,
+      validateLifecycleBlockers: true,
+      moveContext: moveContext
+    )
+    guard preview == expected else {
+      throw MikroKhorosError.runtime(
+        "inventory.using_cleanup_changed",
+        "the world-local Using data changed after the move preview",
+        suggestions: ["run the Inventory move preview again"]
+      )
+    }
+    try applyInventoryUsingCleanup(preview.record, appendEvent: true)
+    return preview
+  }
+
+  /// Compatibility spelling for callers that describe the operation as
+  /// deleting a fork's world installation rather than removing its Using
+  /// projection.
+  @discardableResult
+  public func deleteInventoryUsingData(
+    inventoryID: String,
+    expected: WorldInventoryUsingCleanupPreview? = nil
+  ) throws -> WorldInventoryUsingCleanupPreview {
+    try removeInventoryUsingData(inventoryID: inventoryID, expected: expected)
+  }
+
+  private func makeInventoryUsingCleanupPreview(
+    inventoryID: String,
+    allowDeletedSource: Bool,
+    validateLifecycleBlockers: Bool,
+    historicalSourceIdentity: WorldInventoryUsingCleanupSourceIdentity? = nil,
+    moveContext: WorldInventoryUsingCleanupContext? = nil
+  ) throws -> WorldInventoryUsingCleanupPreview {
+    guard InventoryIdentity.isValid(inventoryID), let inventory else {
+      throw MikroKhorosError.runtime(
+        "inventory.using_source_invalid",
+        "the world-local Using source is unavailable"
+      )
+    }
+    let source = try inventory.resolve(inventoryID, includeDeleted: true)
+    let currentSourceIdentity = WorldInventoryUsingCleanupSourceIdentity(
+      packageID: source.packageID,
+      packageVersion: source.packageVersion,
+      packageHash: source.packageHash,
+      inventoryRevision: source.revision,
+      forkParentInventoryObjectID: source.forkProvenance?.parentInventoryObjectID,
+      forkParentRevision: source.forkProvenance?.parentRevision,
+      worldID: source.worldBinding?.worldID,
+      sourceDeleted: source.deleted
+    )
+    let effectiveMoveContext =
+      moveContext
+      ?? Self.defaultCleanupContext(
+        for: source,
+        worldID: harness.world.hash
+      )
+    try validateCleanupContext(effectiveMoveContext)
+    let bindingMatchesWorld = source.worldBinding?.worldID == harness.world.hash
+    let sourceIdentityMatches =
+      historicalSourceIdentity.map {
+        Self.matchesHistoricalSource(
+          current: currentSourceIdentity,
+          historical: $0,
+          source: source,
+          context: effectiveMoveContext
+        )
+      } ?? false
+    if let historicalSourceIdentity, allowDeletedSource {
+      try validateHistoricalCleanupDisposition(
+        effectiveMoveContext,
+        source: source,
+        historicalSourceIdentity: historicalSourceIdentity
+      )
+    }
+    let sourceIsBeforeMove =
+      bindingMatchesWorld
+      && source.scope == effectiveMoveContext.sourceBeforeScope
+      && (!source.deleted
+        || (effectiveMoveContext.disposition == .removed
+          && effectiveMoveContext.sourceAfterDeleted))
+    // Older worlds could contain a direct deployment or merchant Using rule
+    // for a General source.  It has no world binding, but its projection is
+    // still owned by this world and must be removed before the source is
+    // relocated.  This branch is service-only in practice (the public API
+    // rejects non-removal contexts) and remains exact because the cleanup
+    // record enumerates every affected identity.
+    let directGeneralProjection =
+      effectiveMoveContext.disposition == .removed
+      && effectiveMoveContext.sourceBeforeScope.isGeneral
+      && effectiveMoveContext.sourceAfterScope.isGeneral
+      && !source.deleted
+      && source.scope.isGeneral
+    let directGeneralMoveProjection =
+      effectiveMoveContext.disposition == .moved
+      && effectiveMoveContext.sourceBeforeScope.isGeneral
+      && effectiveMoveContext.moveFromScope.isGeneral
+      && !effectiveMoveContext.moveToScope.isGeneral
+      && effectiveMoveContext.sourceAfterScope == effectiveMoveContext.moveToScope
+      && !effectiveMoveContext.sourceAfterDeleted
+      && !source.deleted
+      && source.scope.isGeneral
+    let sourceMatchesCleanup: Bool
+    if let historicalSourceIdentity {
+      _ = historicalSourceIdentity
+      sourceMatchesCleanup = allowDeletedSource && sourceIdentityMatches
+    } else {
+      sourceMatchesCleanup =
+        sourceIsBeforeMove
+        || directGeneralProjection
+        || directGeneralMoveProjection
+    }
+    guard sourceMatchesCleanup
+    else {
+      throw MikroKhorosError.runtime(
+        "inventory.using_source_invalid",
+        "the Inventory object is not an active world-bound source for this world",
+        details: [
+          "inventory_object": inventoryID,
+          "world": harness.world.hash,
+        ]
+      )
+    }
+    // Template sources are canonical facility inputs, not ordinary world
+    // Using data.  Their lifecycle is owned by the template transaction and
+    // must never be removed by an Inventory scope move.
+    guard source.templateSource == nil else {
+      throw MikroKhorosError.runtime(
+        "inventory.using_template_source",
+        "a canonical world-template source cannot be removed as ordinary Using data",
+        details: ["inventory_object": inventoryID]
+      )
+    }
+
+    let allCopies = copies(inventoryID: inventoryID)
+    let copyDeletion: WorldCopyDeletionPreview?
+    if allCopies.isEmpty {
+      copyDeletion = nil
+    } else {
+      let preview = try previewCopyDeletion(
+        inventoryID: inventoryID,
+        scope: .all,
+        recursive: true
+      )
+      if validateLifecycleBlockers {
+        _ = try preflightCopyDeletion(
+          inventoryID: inventoryID,
+          preview: preview,
+          recursive: true
+        )
+      }
+      copyDeletion = preview
+    }
+
+    let concreteIDs = copyDeletion?.affectedObjectIDs ?? []
+    let rootIDs = copyDeletion?.rootObjectIDs ?? []
+    let concreteSet = Set(concreteIDs)
+    let listenerIDs = listeners.filter { concreteSet.contains($0) }.sorted()
+
+    let merchantIDs = Set(
+      concreteIDs.compactMap { harness.findObject($0) as? MerchantObject }.map(\.hash)
+    )
+    let rules = restockRules.values
+      .filter {
+        $0.inventoryObjectID == inventoryID || merchantIDs.contains($0.merchantID)
+      }
+      .sorted { $0.id < $1.id }
+    for rule in rules {
+      // This validates the exact merchant/shop lineage and all material
+      // records before anything is removed.  It also rejects a malformed
+      // rule that would otherwise leave a stale catalog entry behind.
+      try validatePersistedRestockRule(rule)
+    }
+    let ruleIDs = rules.map(\.id)
+    let ruleSet = Set(ruleIDs)
+    let notificationIDs =
+      restockNotifications
+      .filter {
+        $0.inventoryObjectID == inventoryID || ruleSet.contains($0.restockRuleID)
+      }
+      .map(\.id)
+      .sorted()
+    let reportIDs =
+      reports
+      .filter {
+        $0.inventoryObjectID == inventoryID || concreteSet.contains($0.objectID)
+      }
+      .map(\.id)
+      .sorted()
+
+    return WorldInventoryUsingCleanupPreview(
+      worldID: harness.world.hash,
+      inventoryObjectID: inventoryID,
+      sourceIdentity: currentSourceIdentity,
+      moveContext: effectiveMoveContext,
+      rootObjectIDs: rootIDs,
+      concreteObjectIDs: concreteIDs,
+      listenerObjectIDs: listenerIDs,
+      restockRuleIDs: ruleIDs,
+      restockNotificationIDs: notificationIDs,
+      reportIDs: reportIDs
+    )
+  }
+
+  private func validateHistoricalCleanupDisposition(
+    _ context: WorldInventoryUsingCleanupContext,
+    source: InventoryObjectRecord,
+    historicalSourceIdentity: WorldInventoryUsingCleanupSourceIdentity
+  ) throws {
+    let historicalDeletionState: Bool =
+      context.disposition == .removed ? context.sourceAfterDeleted : false
+    guard historicalSourceIdentity.worldID == context.sourceBeforeScope.worldID,
+      historicalSourceIdentity.sourceDeleted == historicalDeletionState
+    else {
+      throw MikroKhorosError.persistence(
+        "inventory Using cleanup source history does not match its world boundary"
+      )
+    }
+    switch context.disposition {
+    case .removed:
+      // Projection-only cleanup deliberately has no scope audit.  It is valid
+      // only while the source is still in the exact scope/lineage that owned
+      // this world projection.  A later scope move must use `.moved` and its
+      // immutable Inventory audit instead.
+      guard context.moveSourceRevision == nil,
+        source.scope == context.sourceAfterScope,
+        source.deleted == context.sourceAfterDeleted
+      else {
+        throw MikroKhorosError.persistence(
+          "inventory Using cleanup removal changed the source state"
+        )
+      }
+    case .moved, .deletedFork:
+      guard let moveSourceRevision = context.moveSourceRevision,
+        moveSourceRevision > 0
+      else {
+        throw MikroKhorosError.persistence(
+          "inventory Using cleanup move is missing its source revision"
+        )
+      }
+    }
+
+    let historicalParentID = historicalSourceIdentity.forkParentInventoryObjectID
+    let historicalParentRevision = historicalSourceIdentity.forkParentRevision
+    if let historicalParentID {
+      guard InventoryIdentity.isValid(historicalParentID),
+        let historicalParentRevision,
+        historicalParentRevision > 0,
+        let inventory,
+        let parent = try? inventory.resolve(historicalParentID, includeDeleted: true),
+        parent.revision >= historicalParentRevision
+      else {
+        throw MikroKhorosError.persistence(
+          "inventory Using cleanup source parent lineage is invalid"
+        )
+      }
+
+      switch context.disposition {
+      case .deletedFork:
+        // The General source may have moved again (or even been tombstoned)
+        // by the time this old world is reloaded.  The immutable audit on the
+        // parent is the proof of the exact General -> destination transition;
+        // requiring its current scope would make historical worlds unloadable.
+        guard source.deleted,
+          parent.forkProvenance == nil,
+          source.forkProvenance?.parentInventoryObjectID == historicalParentID,
+          source.forkProvenance?.parentRevision == historicalParentRevision
+        else {
+          throw MikroKhorosError.persistence(
+            "inventory Using cleanup fork does not match the moved General source"
+          )
+        }
+        guard
+          hasMatchingScopeMoveAudit(
+            in: parent,
+            sourceRevision: context.moveSourceRevision!,
+            context: context,
+            parentInventoryObjectID: nil,
+            parentRevision: nil
+          )
+        else {
+          throw MikroKhorosError.persistence(
+            "inventory Using cleanup fork has no matching General-source move audit"
+          )
+        }
+      case .moved:
+        // A world fork moved to another world keeps its parent.  A fork moved
+        // back to General clears it, and later moves may change the current
+        // scope again.  Authenticate the historical transition itself and
+        // then prove any cleared parent through a later immutable audit.
+        guard
+          hasMatchingScopeMoveAudit(
+            in: source,
+            sourceRevision: context.moveSourceRevision!,
+            context: context,
+            parentInventoryObjectID: historicalParentID,
+            parentRevision: historicalParentRevision
+          )
+        else {
+          throw MikroKhorosError.persistence(
+            "inventory Using cleanup source has no matching scope-move audit"
+          )
+        }
+        if let currentParent = source.forkProvenance {
+          guard currentParent.parentInventoryObjectID == historicalParentID,
+            currentParent.parentRevision == historicalParentRevision
+          else {
+            throw MikroKhorosError.persistence(
+              "inventory Using cleanup source parent lineage changed"
+            )
+          }
+        } else {
+          guard
+            source.scopeMoveHistory.contains(where: { audit in
+              audit.to.isGeneral
+                && audit.forkParentInventoryObjectID == historicalParentID
+                && audit.forkParentRevision == historicalParentRevision
+            })
+          else {
+            throw MikroKhorosError.persistence(
+              "inventory Using cleanup source parent lineage changed"
+            )
+          }
+        }
+      case .removed:
+        // A projection-only cleanup does not change scope or provenance. The
+        // exact current fork relation is sufficient; no move audit should be
+        // required for this API.
+        guard source.forkProvenance?.parentInventoryObjectID == historicalParentID,
+          source.forkProvenance?.parentRevision == historicalParentRevision
+        else {
+          throw MikroKhorosError.persistence(
+            "inventory Using cleanup removal changed fork lineage"
+          )
+        }
+      }
+    } else {
+      guard historicalParentRevision == nil,
+        source.forkProvenance == nil
+      else {
+        throw MikroKhorosError.persistence(
+          "inventory Using cleanup source parent lineage changed"
+        )
+      }
+      if context.disposition == .deletedFork {
+        throw MikroKhorosError.persistence(
+          "inventory Using cleanup fork is missing its General parent lineage"
+        )
+      }
+      if context.disposition == .moved {
+        guard
+          hasMatchingScopeMoveAudit(
+            in: source,
+            sourceRevision: context.moveSourceRevision!,
+            context: context,
+            parentInventoryObjectID: nil,
+            parentRevision: nil
+          )
+        else {
+          throw MikroKhorosError.persistence(
+            "inventory Using cleanup source has no matching scope-move audit"
+          )
+        }
+      }
+    }
+  }
+
+  private func hasMatchingScopeMoveAudit(
+    in object: InventoryObjectRecord,
+    sourceRevision: Int,
+    context: WorldInventoryUsingCleanupContext,
+    parentInventoryObjectID: String?,
+    parentRevision: Int?
+  ) -> Bool {
+    object.scopeMoveHistory.contains { audit in
+      audit.from == context.moveFromScope
+        && audit.to == context.moveToScope
+        && audit.sourceRevision == sourceRevision
+        && audit.packageID == object.packageID
+        && audit.packageVersion == object.packageVersion
+        && audit.packageHash == object.packageHash
+        && audit.forkParentInventoryObjectID == parentInventoryObjectID
+        && audit.forkParentRevision == parentRevision
+    }
+  }
+
+  private static func matchesHistoricalSource(
+    current: WorldInventoryUsingCleanupSourceIdentity,
+    historical: WorldInventoryUsingCleanupSourceIdentity,
+    source: InventoryObjectRecord,
+    context: WorldInventoryUsingCleanupContext
+  ) -> Bool {
+    guard current.packageID == historical.packageID,
+      current.packageVersion == historical.packageVersion,
+      current.packageHash == historical.packageHash,
+      current.inventoryRevision >= historical.inventoryRevision,
+      historical.worldID == context.sourceBeforeScope.worldID,
+      historical.sourceDeleted
+        == (context.disposition == .removed ? context.sourceAfterDeleted : false)
+    else { return false }
+    // The source may have undergone later scope moves or been tombstoned
+    // after this world event was written.  Those later transitions are
+    // validated against the durable ordered audit chain in
+    // `validateHistoricalCleanupDisposition`; do not mistake the final
+    // binding/deleted flag for the state at this event's boundary.
+    _ = source
+    return true
+  }
+
+  private static func defaultCleanupContext(
+    for source: InventoryObjectRecord,
+    worldID: String
+  ) -> WorldInventoryUsingCleanupContext {
+    let scope =
+      source.worldBinding.map { InventoryObjectScope.world($0.worldID) }
+      ?? .world(worldID)
+    return WorldInventoryUsingCleanupContext(
+      moveFromScope: scope,
+      moveToScope: scope,
+      sourceBeforeScope: scope,
+      sourceAfterScope: scope,
+      sourceAfterDeleted: false,
+      disposition: .removed
+    )
+  }
+
+  private func validateCleanupContext(
+    _ context: WorldInventoryUsingCleanupContext
+  ) throws {
+    let worldID = harness.world.hash
+    guard context.moveFromScope.worldID.map(InventoryIdentity.isValid) ?? true,
+      context.moveToScope.worldID.map(InventoryIdentity.isValid) ?? true,
+      context.sourceAfterScope.worldID.map(InventoryIdentity.isValid) ?? true
+    else {
+      throw MikroKhorosError.persistence(
+        "inventory Using cleanup context contains an invalid world identity"
+      )
+    }
+    let worldBoundSourceContext = context.sourceBeforeScope == .world(worldID)
+    let directGeneralSourceContext =
+      context.sourceBeforeScope.isGeneral
+      && context.moveFromScope.isGeneral
+      && context.moveToScope.isGeneral
+      && context.sourceAfterScope.isGeneral
+    let directGeneralMoveContext =
+      context.sourceBeforeScope.isGeneral
+      && context.moveFromScope.isGeneral
+      && !context.moveToScope.isGeneral
+      && context.sourceAfterScope == context.moveToScope
+      && !context.sourceAfterDeleted
+    guard worldBoundSourceContext || directGeneralSourceContext || directGeneralMoveContext else {
+      throw MikroKhorosError.persistence(
+        "inventory Using cleanup context is not bound to this world"
+      )
+    }
+    switch context.disposition {
+    case .moved:
+      let validWorldBoundMove =
+        worldBoundSourceContext
+        && context.moveFromScope == .world(worldID)
+      let validDirectGeneralMove = directGeneralMoveContext
+      guard validWorldBoundMove || validDirectGeneralMove,
+        context.moveToScope == context.sourceAfterScope,
+        !context.sourceAfterDeleted,
+        context.moveToScope != context.moveFromScope,
+        context.moveSourceRevision.map({ $0 > 0 }) == true
+      else {
+        throw MikroKhorosError.persistence(
+          "inventory Using cleanup move context is inconsistent"
+        )
+      }
+    case .deletedFork:
+      guard context.moveFromScope == .general,
+        context.moveToScope.worldID != nil,
+        context.sourceAfterScope == .world(worldID),
+        context.sourceAfterDeleted,
+        context.moveSourceRevision.map({ $0 > 0 }) == true
+      else {
+        throw MikroKhorosError.persistence(
+          "inventory Using cleanup fork context is inconsistent"
+        )
+      }
+    case .removed:
+      guard context.moveSourceRevision == nil,
+        worldBoundSourceContext
+          ? context.moveFromScope == .world(worldID)
+            && context.moveToScope == .world(worldID)
+            && context.sourceAfterScope == .world(worldID)
+          : directGeneralSourceContext && !context.sourceAfterDeleted
+      else {
+        throw MikroKhorosError.persistence(
+          "inventory Using cleanup removal context is inconsistent"
+        )
+      }
+    }
+  }
+
+  private func validateInventoryUsingCleanupRecord(
+    _ record: WorldInventoryUsingCleanupRecord,
+    allowDeletedSource: Bool
+  ) throws -> WorldInventoryUsingCleanupPreview {
+    guard InventoryIdentity.isValid(record.worldID),
+      record.worldID == harness.world.hash,
+      InventoryIdentity.isValid(record.cleanupID),
+      InventoryIdentity.isValid(record.inventoryObjectID),
+      Self.isCanonicalCleanupIDs(record.rootObjectIDs),
+      Self.isCanonicalCleanupIDs(record.concreteObjectIDs),
+      Self.isCanonicalCleanupIDs(record.listenerObjectIDs),
+      Self.isCanonicalCleanupIDs(record.restockRuleIDs),
+      Self.isCanonicalCleanupIDs(record.restockNotificationIDs),
+      Self.isCanonicalCleanupIDs(record.reportIDs),
+      Set(record.rootObjectIDs).isSubset(of: Set(record.concreteObjectIDs)),
+      Set(record.listenerObjectIDs).isSubset(of: Set(record.concreteObjectIDs))
+    else {
+      throw MikroKhorosError.persistence(
+        "inventory Using cleanup event contains invalid or non-canonical identities"
+      )
+    }
+    if record.isLegacyEncoding {
+      guard record.sourceIdentity == nil, record.moveContext == nil else {
+        throw MikroKhorosError.persistence(
+          "legacy Inventory Using cleanup event contains new identity fields"
+        )
+      }
+      let current = try makeInventoryUsingCleanupPreview(
+        inventoryID: record.inventoryObjectID,
+        allowDeletedSource: true,
+        validateLifecycleBlockers: true
+      )
+      guard current.record.hasSameProjection(as: record) else {
+        throw MikroKhorosError.persistence(
+          "legacy Inventory Using cleanup event does not match the world graph"
+        )
+      }
+      return current
+    }
+    guard let historicalSourceIdentity = record.sourceIdentity,
+      let moveContext = record.moveContext
+    else {
+      throw MikroKhorosError.persistence(
+        "inventory Using cleanup event is missing its historical move identity"
+      )
+    }
+    guard historicalSourceIdentity.inventoryRevision > 0,
+      (historicalSourceIdentity.forkParentInventoryObjectID == nil)
+        == (historicalSourceIdentity.forkParentRevision == nil),
+      historicalSourceIdentity.forkParentRevision.map({ $0 > 0 }) ?? true
+    else {
+      throw MikroKhorosError.persistence(
+        "inventory Using cleanup event contains invalid source lineage"
+      )
+    }
+    let current = try makeInventoryUsingCleanupPreview(
+      inventoryID: record.inventoryObjectID,
+      allowDeletedSource: allowDeletedSource,
+      validateLifecycleBlockers: true,
+      historicalSourceIdentity: historicalSourceIdentity,
+      moveContext: moveContext
+    )
+    guard current.record.hasSameProjection(as: record) else {
+      throw MikroKhorosError.persistence(
+        "inventory Using cleanup event does not match the world graph"
+      )
+    }
+    return current
+  }
+
+  private static func isCanonicalCleanupIDs(_ ids: [String]) -> Bool {
+    Set(ids).count == ids.count
+      && ids == ids.sorted()
+      && ids.allSatisfy(InventoryIdentity.isValid)
+  }
+
+  private func applyInventoryUsingCleanup(
+    _ record: WorldInventoryUsingCleanupRecord,
+    appendEvent: Bool
+  ) throws {
+    guard InventoryIdentity.isValid(record.cleanupID) else {
+      throw MikroKhorosError.persistence(
+        "inventory Using cleanup contains an invalid event identity"
+      )
+    }
+    guard
+      record.isLegacyEncoding
+        || !appliedInventoryUsingCleanupIDs.contains(record.cleanupID)
+    else {
+      throw MikroKhorosError.persistence(
+        "inventory Using cleanup contains a duplicate event identity"
+      )
+    }
+    let concrete = Set(record.concreteObjectIDs)
+    let ruleStockIDs = Set(
+      record.restockRuleIDs.flatMap { restockRules[$0]?.createdObjectIDs ?? [] }
+    )
+    removeMerchantPrices(for: concrete.union(ruleStockIDs))
+    let roots = record.rootObjectIDs.compactMap { harness.findObject($0) }
+    guard roots.count == record.rootObjectIDs.count else {
+      throw MikroKhorosError.persistence(
+        "inventory Using cleanup references a missing root object"
+      )
+    }
+    for root in roots {
+      try harness.removeObject(root)
+    }
+    listeners.subtract(record.listenerObjectIDs)
+    let rootIDs = Set(record.rootObjectIDs)
+    for index in document.templateApplications.indices {
+      document.templateApplications[index].markInactive(rootObjectIDs: rootIDs)
+    }
+    for ruleID in record.restockRuleIDs {
+      guard restockRules.removeValue(forKey: ruleID) != nil else {
+        throw MikroKhorosError.persistence(
+          "inventory Using cleanup references an unknown restock rule"
+        )
+      }
+      deferredRestockRuleBindingChecks.remove(ruleID)
+    }
+    let notificationIDs = Set(record.restockNotificationIDs)
+    restockNotifications.removeAll { notificationIDs.contains($0.id) }
+    let reportIDs = Set(record.reportIDs)
+    reports.removeAll { reportIDs.contains($0.id) }
+    let ruleIDs = Set(record.restockRuleIDs)
+    pendingRestockNotifications.removeAll {
+      $0.inventoryObjectID == record.inventoryObjectID
+        || ruleIDs.contains($0.restockRuleID)
+    }
+    if appendEvent {
+      guard !record.isLegacyEncoding,
+        record.sourceIdentity != nil,
+        record.moveContext != nil
+      else {
+        throw MikroKhorosError.persistence(
+          "new Inventory Using cleanup events require explicit move identity"
+        )
+      }
+      document.events.append(.inventoryUsingDataRemoved(record: record))
+    }
+    if !record.isLegacyEncoding {
+      appliedInventoryUsingCleanupIDs.insert(record.cleanupID)
+    }
+    retainActiveInventoryReferences()
+  }
+
   public func setListener(_ enabled: Bool, objectQuery: String) throws {
     let object = try harness.resolveObject(objectQuery)
     guard object.lineage != nil else {
@@ -3234,44 +4956,71 @@ public final class WorldRuntime {
     merchantQuery: String,
     price: Decimal,
     at coordinate: Coordinate = .origin,
-    autoAdapt: Bool = true
+    autoAdapt: Bool = true,
+    targetStock: Int = 1,
+    totalCap: Int = Int.max,
+    persistInventorySource: Bool = true
   ) throws -> RestockRule {
     try validateRestockPrice(price)
+    try validateRestockQuantities(
+      targetStock: targetStock,
+      totalCap: totalCap,
+      totalCreated: 0
+    )
     guard let merchant = try harness.resolveObject(merchantQuery) as? MerchantObject else {
       throw MikroKhorosError.runtime(
         "inventory.restock_merchant_invalid",
         "the selected object is not a merchant"
       )
     }
-    let shop = try harness.object(byHash: merchant.shopHash)
-    guard shop.container != nil else {
-      throw MikroKhorosError.persistence("the merchant shop has no container capability")
-    }
+    let shop = try validateRestockMerchant(merchant)
+    let sourceResolution = try resolveRestockSourceID(
+      inventoryID,
+      persistFork: persistInventorySource
+    )
+    let resolvedInventoryID = sourceResolution.id
     var rule = RestockRule(
-      inventoryObjectID: try inventory?.resolve(inventoryID).id ?? inventoryID,
+      inventoryObjectID: resolvedInventoryID,
       merchantID: merchant.hash,
       price: price,
       requestedCoordinate: coordinate,
-      autoAdapt: autoAdapt
-    )
-    let stock = try deployInventoryObject(
-      rule.inventoryObjectID,
-      to: shop.hash,
-      at: coordinate,
       autoAdapt: autoAdapt,
-      restockRuleID: rule.id,
-      pickupLock: ObjectLock(
-        authority: .system,
-        owner: merchant.hash,
-        reason: "shop_inventory"
-      )
+      targetStock: targetStock,
+      totalCap: totalCap
     )
-    try merchant.addPrice(price, for: stock.snapshot.objectID)
-    rule.createdObjects.append(
-      RestockStockRecord(objectID: stock.snapshot.objectID, price: price)
+    do {
+      let prepared = try prepareRestockBatch(
+        rule,
+        merchant: merchant,
+        count: targetStock,
+        shop: shop
+      )
+      try commitRestockBatch(prepared, rule: &rule, merchant: merchant, shop: shop)
+    } catch {
+      if let forkID = sourceResolution.createdForkID, let inventory {
+        do {
+          _ = try inventory.discardUncommittedFork(
+            id: forkID,
+            worldID: harness.world.hash,
+            persist: persistInventorySource
+          )
+        } catch {
+          throw MikroKhorosError.persistence(
+            "the failed merchant Using operation left an Inventory fork that could not be rolled back"
+          )
+        }
+      }
+      throw error
+    }
+    let exhaustionNotification = updateExhaustionState(
+      for: &rule,
+      saleableCount: saleableStockCount(for: rule, merchant: merchant, shop: shop),
+      merchant: merchant
     )
     restockRules[rule.id] = rule
     document.events.append(.restockRuleCreated(rule: rule))
+    persistRestockNotification(exhaustionNotification)
+    retainActiveInventoryReferences()
     return rule
   }
 
@@ -3286,8 +5035,8 @@ public final class WorldRuntime {
   }
 
   @discardableResult
-  public func runRestockRule(_ query: String, count: Int = 1) throws -> RestockRule {
-    guard count > 0 else {
+  public func runRestockRule(_ query: String, count: Int? = nil) throws -> RestockRule {
+    if let count, count <= 0 {
       throw MikroKhorosError.runtime(
         "inventory.restock_count_invalid",
         "restock count must be a positive integer"
@@ -3306,51 +5055,30 @@ public final class WorldRuntime {
         "the restock rule's merchant is unavailable"
       )
     }
-    let shop = try harness.object(byHash: merchant.shopHash)
-    guard let space = shop.container else {
-      throw MikroKhorosError.persistence("the merchant shop has no container capability")
-    }
-    var reserved: Set<Coordinate> = []
-    var prepared: [(record: ObjectDeploymentRecord, object: MikroObject, space: Space)] = []
-    for _ in 0..<count {
-      let stock = try prepareDeployment(
-        rule.inventoryObjectID,
-        destinationQuery: shop.hash,
-        requestedCoordinate: rule.requestedCoordinate,
-        autoAdapt: rule.autoAdapt,
-        restockRuleID: rule.id,
-        pickupLock: ObjectLock(
-          authority: .system,
-          owner: merchant.hash,
-          reason: "shop_inventory"
-        ),
-        reservedCoordinates: reserved
+    let shop = try validateRestockMerchant(merchant)
+    let saleable = saleableStockCount(for: rule, merchant: merchant, shop: shop)
+    let deficit = max(0, rule.targetStock - saleable)
+    // `count` is only a cap on this run's repair work.  The target remains
+    // the upper bound: a manual run must never manufacture stock above the
+    // configured saleable level.
+    let desired = min(count ?? deficit, deficit)
+    guard desired >= 0 else {
+      throw MikroKhorosError.runtime(
+        "inventory.restock_count_invalid",
+        "restock count must be a non-negative integer"
       )
-      reserved.insert(stock.record.actualCoordinate)
-      prepared.append(stock)
     }
-    let startingEventCount = document.events.count
-    var placed: [MikroObject] = []
-    do {
-      for stock in prepared {
-        try harness.place(stock.object, at: stock.record.actualCoordinate, in: space)
-        placed.append(stock.object)
-        try merchant.addPrice(rule.price, for: stock.record.snapshot.objectID)
-        document.events.append(.objectDeployed(record: stock.record))
-        rule.createdObjects.append(
-          RestockStockRecord(objectID: stock.record.snapshot.objectID, price: rule.price)
-        )
-      }
-    } catch {
-      for object in placed.reversed() {
-        merchant.removePrice(for: object.hash)
-        try? harness.removeObject(object)
-      }
-      document.events.removeLast(document.events.count - startingEventCount)
-      throw error
-    }
+    let allowed = min(desired, max(0, rule.totalCap - rule.totalCreated))
+    let prepared = try prepareRestockBatch(rule, merchant: merchant, count: allowed, shop: shop)
+    try commitRestockBatch(prepared, rule: &rule, merchant: merchant, shop: shop)
+    let exhaustionNotification = updateExhaustionState(
+      for: &rule,
+      saleableCount: saleable + prepared.count,
+      merchant: merchant
+    )
     restockRules[rule.id] = rule
     document.events.append(.restockRuleUpdated(rule: rule))
+    persistRestockNotification(exhaustionNotification)
     retainActiveInventoryReferences()
     return rule
   }
@@ -3359,7 +5087,9 @@ public final class WorldRuntime {
   public func updateRestockRule(
     _ query: String,
     price: Decimal? = nil,
-    enabled: Bool? = nil
+    enabled: Bool? = nil,
+    targetStock: Int? = nil,
+    totalCap: Int? = nil
   ) throws -> RestockRule {
     var rule = try resolveRestockRule(query)
     if let price {
@@ -3367,8 +5097,50 @@ public final class WorldRuntime {
       rule.price = price
     }
     if let enabled { rule.enabled = enabled }
+    if let targetStock { rule.targetStock = targetStock }
+    if let totalCap { rule.totalCap = totalCap }
+    try validateRestockQuantities(
+      targetStock: rule.targetStock,
+      totalCap: rule.totalCap,
+      totalCreated: rule.totalCreated
+    )
+    guard let merchant = harness.findObject(rule.merchantID) as? MerchantObject else {
+      throw MikroKhorosError.runtime(
+        "inventory.restock_merchant_missing",
+        "the restock rule's merchant is unavailable"
+      )
+    }
+    let shop = try validateRestockMerchant(merchant)
+    let saleable = saleableStockCount(for: rule, merchant: merchant, shop: shop)
+    let desired = max(0, rule.targetStock - saleable)
+    let allowed = min(desired, max(0, rule.totalCap - rule.totalCreated))
+    var pendingRestockNotification: RestockNotification?
+    if rule.enabled, allowed > 0 {
+      let prepared = try prepareRestockBatch(rule, merchant: merchant, count: allowed, shop: shop)
+      try commitRestockBatch(prepared, rule: &rule, merchant: merchant, shop: shop)
+      // A refill which reaches the target closes a prior cap-exhaustion
+      // episode. If the cap is still exhausted and the deficit remains, the
+      // state is retained and the next persisted update can notify once.
+      let exhaustionNotification = updateExhaustionState(
+        for: &rule,
+        saleableCount: saleable + prepared.count,
+        merchant: merchant
+      )
+      pendingRestockNotification = exhaustionNotification
+    } else if rule.enabled {
+      let exhaustionNotification = updateExhaustionState(
+        for: &rule,
+        saleableCount: saleable,
+        merchant: merchant
+      )
+      pendingRestockNotification = exhaustionNotification
+    } else {
+      rule.exhaustionNotified = false
+    }
     restockRules[rule.id] = rule
     document.events.append(.restockRuleUpdated(rule: rule))
+    persistRestockNotification(pendingRestockNotification)
+    retainActiveInventoryReferences()
     return rule
   }
 
@@ -3387,6 +5159,484 @@ public final class WorldRuntime {
         "price must be a positive credit value with at most two decimal places"
       )
     }
+  }
+
+  /// Restock Using is authorized only for the Merchant child anchored inside
+  /// the selected world Marketplace.  A caller cannot inject another native
+  /// MerchantObject (or point one at an arbitrary shop) and thereby gain a
+  /// durable supply rule.  The package/world-template lineage, graph parent,
+  /// local origin, and system locks are all checked together.
+  private func validateRestockMerchant(_ merchant: MerchantObject) throws -> MikroObject {
+    let expectedShopLock = ObjectLock(
+      authority: .system,
+      owner: merchant.shopHash,
+      reason: "template_anchor"
+    )
+    let expectedMerchantLock = ObjectLock(
+      authority: .system,
+      owner: merchant.hash,
+      reason: "merchant_anchor"
+    )
+    guard harness.findObject(merchant.hash) === merchant,
+      merchant.origin == .package,
+      let merchantLineage = merchant.lineage,
+      merchantLineage.packageID == FirstPartyPackageID.marketplace,
+      let shop = harness.findObject(merchant.shopHash),
+      shop.typeName == "shop.object",
+      shop.origin == .package,
+      shop.lineage == merchantLineage,
+      shop.lineage?.packageID == FirstPartyPackageID.marketplace,
+      shop.lineage?.worldTemplate?.templateID == "default-khoros",
+      shop.lineage?.worldTemplate?.componentKey == DefaultKhorosComponent.marketplace.rawValue,
+      let space = shop.container,
+      shop.parentSpace === harness.world.container,
+      merchant.parentSpace === space,
+      merchant.coordinate == .origin,
+      merchant.shopHash == shop.hash,
+      shop.lockInfo == expectedShopLock,
+      merchant.lockInfo == expectedMerchantLock,
+      optionalDefaultKhorosFacility(.marketplace) === shop
+    else {
+      throw MikroKhorosError.runtime(
+        "inventory.restock_merchant_invalid",
+        "the restock rule must target the exact Merchant anchored in this world's Marketplace"
+      )
+    }
+    return shop
+  }
+
+  private func validateRestockQuantities(
+    targetStock: Int,
+    totalCap: Int,
+    totalCreated: Int
+  ) throws {
+    guard targetStock >= 0 else {
+      throw MikroKhorosError.runtime(
+        "inventory.restock_target_invalid",
+        "target stock must be a non-negative integer"
+      )
+    }
+    guard totalCap >= 0 else {
+      throw MikroKhorosError.runtime(
+        "inventory.restock_cap_invalid",
+        "total cap must be a non-negative integer"
+      )
+    }
+    guard totalCap >= targetStock else {
+      throw MikroKhorosError.runtime(
+        "inventory.restock_cap_below_target",
+        "total cap cannot be lower than target stock"
+      )
+    }
+    guard totalCreated >= 0, totalCreated <= totalCap else {
+      throw MikroKhorosError.runtime(
+        "inventory.restock_cap_below_created",
+        "total cap cannot be lower than the number of objects already created"
+      )
+    }
+  }
+
+  /// A General Inventory object is not a world Using source. Selecting it for
+  /// merchant stock implicitly creates the world-bound fork that the durable
+  /// rule records. A source already bound to another world is never accepted.
+  private func resolveRestockSourceID(
+    _ query: String,
+    persistFork: Bool = true
+  ) throws
+    -> (id: String, createdForkID: String?)
+  {
+    guard let inventory else {
+      throw MikroKhorosError.runtime(
+        "inventory.store_unavailable",
+        "this world runtime has no Inventory store"
+      )
+    }
+    let source = try inventory.resolve(query)
+    if let binding = source.worldBinding {
+      guard source.isFork else {
+        throw MikroKhorosError.runtime(
+          "inventory.restock_source_invalid",
+          "a world-bound direct Inventory object cannot be used as merchant stock",
+          suggestions: ["select its General source so the world can use a fork"]
+        )
+      }
+      guard !source.deleted, binding.worldID == harness.world.hash else {
+        throw MikroKhorosError.runtime(
+          source.deleted ? "inventory.object_deleted" : "inventory.world_binding_mismatch",
+          source.deleted
+            ? "a deleted Inventory fork cannot be used as merchant stock"
+            : "this Inventory source is bound to a different world",
+          details: [
+            "bound_world": binding.worldID,
+            "active_world": harness.world.hash,
+          ],
+          suggestions: ["select a General object to fork it into this world"]
+        )
+      }
+      return (source.id, nil)
+    }
+    guard source.forkProvenance == nil else {
+      throw MikroKhorosError.persistence(
+        "an Inventory fork has no world binding"
+      )
+    }
+    guard !source.deleted else {
+      throw MikroKhorosError.runtime(
+        "inventory.object_deleted",
+        "a deleted General Inventory source cannot be used as merchant stock"
+      )
+    }
+    // A source selected from General may already have been installed into
+    // this world by another operation. Reuse the one active world fork so a
+    // retry or a stock-rule setup cannot silently create a second installation.
+    let existingForks = try inventory.forks(
+      of: source.id,
+      in: harness.world.hash,
+      includeDeleted: true
+    )
+    let activeForks = existingForks.filter { !$0.deleted }
+    guard activeForks.count <= 1 else {
+      throw MikroKhorosError.runtime(
+        "inventory.duplicate_world_fork",
+        "this General object has more than one active fork in the selected world",
+        details: ["object": source.id, "world": harness.world.hash],
+        suggestions: ["remove the duplicate installation before configuring stock"]
+      )
+    }
+    if let existing = activeForks.first {
+      return (existing.id, nil)
+    }
+    let staleDeletedProjection = existingForks.contains { fork in
+      restockRules.values.contains(where: { $0.inventoryObjectID == fork.id })
+        || !worldUsingObjects(inventoryID: fork.id).isEmpty
+        || copies(inventoryID: fork.id).contains(where: { $0.lineage?.restockRuleID != nil })
+    }
+    guard !staleDeletedProjection else {
+      throw MikroKhorosError.runtime(
+        "inventory.duplicate_world_fork",
+        "a deleted world fork still has a durable world projection",
+        details: ["object": source.id, "world": harness.world.hash],
+        suggestions: ["repair the world projection before installing this source again"]
+      )
+    }
+    let fork = try inventory.fork(
+      id: source.id,
+      worldID: harness.world.hash,
+      persist: persistFork
+    )
+    return (fork.id, fork.id)
+  }
+
+  /// Resolves an ordinary world installation to a single active source in
+  /// this world. General sources are forked lazily; an existing exact fork is
+  /// reused, while multiple active forks or stale deleted projections are
+  /// rejected rather than guessed. New forks remain in memory by default so
+  /// the caller can persist Inventory and the world atomically in one product
+  /// transaction; callers that own a narrower persistence boundary may opt in.
+  private func resolveOrdinaryWorldSourceID(
+    _ query: String,
+    persistFork: Bool = false
+  ) throws -> (id: String, createdForkID: String?) {
+    guard let inventory else {
+      throw MikroKhorosError.runtime(
+        "inventory.store_unavailable",
+        "this world runtime has no Inventory store"
+      )
+    }
+    let source = try inventory.resolve(query)
+    let worldID = harness.world.hash
+    if let binding = source.worldBinding {
+      guard binding.worldID == worldID else {
+        throw MikroKhorosError.runtime(
+          "inventory.world_binding_mismatch",
+          "this Inventory source is bound to a different world",
+          details: ["bound_world": binding.worldID, "active_world": worldID],
+          suggestions: ["select the bound world or fork a source for this world"]
+        )
+      }
+      guard !source.deleted else {
+        throw MikroKhorosError.runtime(
+          "inventory.object_deleted",
+          "a deleted Inventory source cannot be installed"
+        )
+      }
+      return (source.id, nil)
+    }
+    guard source.forkProvenance == nil, !source.deleted else {
+      throw MikroKhorosError.runtime(
+        "inventory.install_source_invalid",
+        "the selected Inventory source is not an active General object",
+        suggestions: ["select a General source or a source already bound to this world"]
+      )
+    }
+
+    let forks = try inventory.forks(of: source.id, in: worldID, includeDeleted: true)
+    let activeForks = forks.filter { !$0.deleted }
+    guard activeForks.count <= 1 else {
+      throw MikroKhorosError.runtime(
+        "inventory.duplicate_world_fork",
+        "this General object has more than one active fork in the selected world",
+        details: ["object": source.id, "world": worldID],
+        suggestions: ["select the intended duplicated Inventory source explicitly"]
+      )
+    }
+    if let activeFork = activeForks.first {
+      guard activeFork.worldBinding?.worldID == worldID else {
+        throw MikroKhorosError.persistence(
+          "an Inventory fork has an invalid world binding"
+        )
+      }
+      return (activeFork.id, nil)
+    }
+    let staleDeletedProjection = forks.contains { fork in
+      !worldUsingObjects(inventoryID: fork.id).isEmpty
+        || copies(inventoryID: fork.id).contains { $0.lineage?.restockRuleID != nil }
+        || restockRules.values.contains { $0.inventoryObjectID == fork.id }
+    }
+    guard !staleDeletedProjection else {
+      throw MikroKhorosError.runtime(
+        "inventory.duplicate_world_fork",
+        "a deleted world fork still has a durable world projection",
+        details: ["object": source.id, "world": worldID],
+        suggestions: ["repair the stale world projection before installing this source again"]
+      )
+    }
+    let fork = try inventory.fork(
+      id: source.id,
+      worldID: worldID,
+      persist: persistFork
+    )
+    return (fork.id, fork.id)
+  }
+
+  private func saleableStockCount(
+    for rule: RestockRule,
+    merchant: MerchantObject,
+    shop: MikroObject
+  ) -> Int {
+    guard let space = shop.container else { return 0 }
+    let stockIDs = Set(rule.createdObjectIDs)
+    return space.items.reduce(into: 0) { count, entry in
+      let object = entry.object
+      guard stockIDs.contains(object.hash),
+        object.lineage?.restockRuleID == rule.id,
+        object.lineage?.inventoryObjectID == rule.inventoryObjectID,
+        MerchantObject.isSaleableItem(object, in: shop, merchantID: merchant.hash),
+        merchant.prices[object.hash] != nil
+      else { return }
+      count += 1
+    }
+  }
+
+  private func prepareRestockBatch(
+    _ rule: RestockRule,
+    merchant: MerchantObject,
+    count: Int,
+    shop: MikroObject
+  ) throws -> [(record: ObjectDeploymentRecord, object: MikroObject, space: Space)] {
+    guard count >= 0 else {
+      throw MikroKhorosError.runtime(
+        "inventory.restock_count_invalid",
+        "restock count must be a non-negative integer"
+      )
+    }
+    guard count <= rule.totalCap - rule.totalCreated else {
+      throw MikroKhorosError.runtime(
+        "inventory.restock_cap_exhausted",
+        "the merchant's total stock cap has been exhausted"
+      )
+    }
+    guard count <= Self.maximumRestockBatchCount else {
+      throw MikroKhorosError.runtime(
+        "inventory.restock_batch_too_large",
+        "one restock operation exceeds the supported batch size",
+        details: ["maximum": String(Self.maximumRestockBatchCount)]
+      )
+    }
+    guard count > 0 else { return [] }
+    guard shop.container != nil else {
+      throw MikroKhorosError.persistence("the merchant shop has no container capability")
+    }
+    var reserved: Set<Coordinate> = []
+    var prepared: [(record: ObjectDeploymentRecord, object: MikroObject, space: Space)] = []
+    for _ in 0..<count {
+      let stock = try prepareDeployment(
+        rule.inventoryObjectID,
+        destinationQuery: shop.hash,
+        requestedCoordinate: rule.requestedCoordinate,
+        autoAdapt: rule.autoAdapt,
+        restockRuleID: rule.id,
+        pickupLock: MerchantObject.shopInventoryLock(for: merchant.hash),
+        reservedCoordinates: reserved
+      )
+      reserved.insert(stock.record.actualCoordinate)
+      prepared.append(stock)
+    }
+    return prepared
+  }
+
+  private func commitRestockBatch(
+    _ prepared: [(record: ObjectDeploymentRecord, object: MikroObject, space: Space)],
+    rule: inout RestockRule,
+    merchant: MerchantObject,
+    shop: MikroObject
+  ) throws {
+    guard prepared.count <= rule.totalCap - rule.totalCreated else {
+      throw MikroKhorosError.runtime(
+        "inventory.restock_cap_exhausted",
+        "the merchant's total stock cap has been exhausted"
+      )
+    }
+    guard let space = shop.container,
+      prepared.allSatisfy({ $0.space === space })
+    else {
+      throw MikroKhorosError.persistence(
+        "restock deployment targets a different merchant shop"
+      )
+    }
+    let startingEventCount = document.events.count
+    let startingCreatedObjects = rule.createdObjects
+    var placed: [MikroObject] = []
+    do {
+      for stock in prepared {
+        try harness.place(stock.object, at: stock.record.actualCoordinate, in: space)
+        placed.append(stock.object)
+        try merchant.addPrice(rule.price, for: stock.record.snapshot.objectID)
+        document.events.append(.objectDeployed(record: stock.record))
+        rule.createdObjects.append(
+          RestockStockRecord(objectID: stock.record.snapshot.objectID, price: rule.price)
+        )
+      }
+    } catch {
+      let operationError = error
+      var rollbackFailures: [String] = []
+      for object in placed.reversed() {
+        merchant.removePrice(for: object.hash)
+        do {
+          try harness.removeObject(object)
+        } catch {
+          // A failed rollback is materially different from an ordinary
+          // operation error: the concrete object may remain saleable while
+          // its deployment event/history is about to be removed. Surface the
+          // recovery condition so the host can keep the product transaction
+          // open and restore it atomically.
+          rollbackFailures.append("\(object.hash): \(error)")
+        }
+      }
+      rule.createdObjects = startingCreatedObjects
+      if document.events.count > startingEventCount {
+        document.events.removeLast(document.events.count - startingEventCount)
+      }
+      guard rollbackFailures.isEmpty else {
+        throw MikroKhorosError.runtime(
+          "inventory.restock_rollback_failed",
+          "the restock failed and its rollback is incomplete",
+          details: ["failures": rollbackFailures.joined(separator: "; ")],
+          suggestions: [
+            "stop using the affected world until its persisted transaction is recovered"
+          ]
+        )
+      }
+      throw operationError
+    }
+  }
+
+  private func updateExhaustionState(
+    for rule: inout RestockRule,
+    saleableCount: Int,
+    merchant: MerchantObject
+  ) -> RestockNotification? {
+    let wasExhausted = rule.exhaustionNotified
+    let exhausted = saleableCount < rule.targetStock && rule.totalCreated >= rule.totalCap
+    if saleableCount >= rule.targetStock || !exhausted {
+      rule.exhaustionNotified = false
+      return nil
+    }
+    rule.exhaustionNotified = true
+    guard !wasExhausted else { return nil }
+    return makeRestockNotification(
+      id: harness.nextRuntimeIdentity(),
+      timestamp: harness.runtimeDate(),
+      rule: rule,
+      merchant: merchant,
+      saleableCount: saleableCount
+    )
+  }
+
+  private func makeRestockNotification(
+    id: String,
+    timestamp: Date,
+    rule: RestockRule,
+    merchant: MerchantObject,
+    saleableCount: Int
+  ) -> RestockNotification {
+    let title = "Merchant stock cap reached"
+    let body =
+      "\(merchant.name) cannot refill to \(rule.targetStock) saleable items because its lifetime cap of \(rule.totalCap) has been reached."
+    return RestockNotification(
+      id: id,
+      timestamp: timestamp,
+      worldID: harness.world.hash,
+      restockRuleID: rule.id,
+      inventoryObjectID: rule.inventoryObjectID,
+      merchantID: merchant.hash,
+      targetStock: rule.targetStock,
+      totalCap: rule.totalCap,
+      totalCreated: rule.totalCreated,
+      saleableStock: saleableCount,
+      title: title,
+      body: body,
+      payload: .object([
+        "kind": .string("merchant-restock-exhausted"),
+        "target_stock": exactIntegerJSON(rule.targetStock),
+        "total_cap": exactIntegerJSON(rule.totalCap),
+        "total_created": exactIntegerJSON(rule.totalCreated),
+        "saleable_stock": exactIntegerJSON(saleableCount),
+      ])
+    )
+  }
+
+  /// JSONValue's numeric case is a Double, so values beyond 2^53 cannot be
+  /// represented without changing the integer. Keep ordinary values pleasant
+  /// for clients while using a decimal string for every unsafe integer.
+  private func exactIntegerJSON(_ value: Int) -> JSONValue {
+    let number = Double(value)
+    return Int(exactly: number) == value ? .number(number) : .string(String(value))
+  }
+
+  private func persistRestockNotification(_ notification: RestockNotification?) {
+    guard let notification else { return }
+    if harness.isAgentActionOperationActive {
+      pendingRestockNotifications.append(notification)
+      return
+    }
+    appendRestockNotification(notification)
+  }
+
+  private func flushPendingRestockNotifications() {
+    guard !pendingRestockNotifications.isEmpty else { return }
+    let pending = pendingRestockNotifications
+    pendingRestockNotifications.removeAll(keepingCapacity: true)
+    for notification in pending {
+      appendRestockNotification(notification)
+    }
+  }
+
+  private func appendRestockNotification(_ notification: RestockNotification) {
+    // A generated notification ID is a durable event identity.  Do not add a
+    // second projection if a host retries the append before the surrounding
+    // transaction has been persisted; replay performs the stricter throwing
+    // duplicate check below.
+    guard replayedRestockNotificationIDs.insert(notification.id).inserted else { return }
+    restockNotifications.append(notification)
+    if restockNotifications.count > configuration.runtime.maximumRetainedReports {
+      restockNotifications.removeFirst(
+        restockNotifications.count - configuration.runtime.maximumRetainedReports
+      )
+    }
+    document.events.append(
+      .restockNotificationDelivered(notification: notification)
+    )
   }
 
   public func handlePendingRequest(
@@ -3471,6 +5721,7 @@ public final class WorldRuntime {
         )
       )
     }
+    flushPendingRestockNotifications()
     document.credit = creditService.snapshot()
     try appendCreditOperation(
       records: creditRecords(after: creditService.chain, comparedTo: previousChain),
@@ -3611,8 +5862,6 @@ public final class WorldRuntime {
       ]),
       "lineage": object.lineage.map { lineage in
         .object([
-          "package_id": .string(lineage.packageID),
-          "package_version": .string(lineage.packageVersion),
           "inventory_object_id": .string(lineage.inventoryObjectID),
           "inventory_revision": .number(Double(lineage.inventoryRevision)),
           "deployment_id": .string(lineage.deploymentID),
@@ -3744,19 +5993,89 @@ public final class WorldRuntime {
       )
     }
     let source = try inventory.resolve(inventoryID)
-    if let binding = source.worldBinding, binding.worldID != harness.world.hash {
+    if let binding = source.worldBinding {
+      guard binding.worldID == harness.world.hash else {
+        throw MikroKhorosError.runtime(
+          "inventory.world_binding_mismatch",
+          "this Inventory source is bound to a different world",
+          details: [
+            "bound_world": binding.worldID,
+            "active_world": harness.world.hash,
+          ],
+          suggestions: ["select the bound world or fork a source for this world"]
+        )
+      }
+      // Ordinary world Using may be backed by either a world-direct source
+      // or a General fork.  Merchant restock rules are narrower: their
+      // source must be a reusable fork (or an unbound General source that the
+      // host resolves to a fork before reaching this method).
+      if restockRuleID != nil {
+        guard source.isFork else {
+          throw MikroKhorosError.runtime(
+            "inventory.world_source_invalid",
+            "a merchant stock source must be a fork of a General object",
+            suggestions: ["select a General source so the host can fork it into this world"]
+          )
+        }
+      }
+    }
+    guard !source.deleted else {
       throw MikroKhorosError.runtime(
-        "inventory.world_binding_mismatch",
-        "this Inventory source is bound to a different world",
-        details: [
-          "bound_world": binding.worldID,
-          "active_world": harness.world.hash,
-        ],
-        suggestions: ["select the bound world or fork a source for this world"]
+        "inventory.object_deleted",
+        "a deleted Inventory source cannot be deployed"
       )
     }
+    // A normal world installation consumes the selected world-bound source
+    // once.  General objects are not an implicit second installation path:
+    // the human host must fork/install them first, so retries can reuse the
+    // exact world fork and an intentional variant has a distinct Inventory
+    // identity.  Template deployments and merchant stock are separate,
+    // explicitly identified materializations and are exempt from this
+    // one-install guard.
+    let ordinaryWorldInstallation =
+      restockRuleID == nil
+      && worldTemplate == nil
+      && (destinationQuery == "world" || destinationQuery == harness.world.hash)
+    if ordinaryWorldInstallation {
+      guard destinationQuery == "world" || destinationQuery == harness.world.hash else {
+        throw MikroKhorosError.runtime(
+          "inventory.install_destination_invalid",
+          "an ordinary Inventory installation must target the selected world",
+          suggestions: [
+            "fork the source into this world first, then install the world-bound fork"
+          ]
+        )
+      }
+      guard source.worldBinding?.worldID == harness.world.hash else {
+        throw MikroKhorosError.runtime(
+          "inventory.install_requires_world_source",
+          "an ordinary world installation requires a source bound to this world",
+          suggestions: [
+            "select the General source from the human host so it can fork/install it atomically, or move a world object into this world"
+          ]
+        )
+      }
+      guard worldUsingObjects(inventoryID: source.id).isEmpty else {
+        throw MikroKhorosError.runtime(
+          "inventory.object_already_installed",
+          "this Inventory source is already installed in the selected world",
+          suggestions: [
+            "reuse the existing world object or duplicate the Inventory source explicitly"
+          ]
+        )
+      }
+    }
     try inventory.requireReady(source)
-    let package = try inventory.package(contentHash: source.packageHash)
+    let package = try inventory.validatedPackage(contentHash: source.packageHash)
+    // Forks inherit every untouched configuration field from General at read
+    // time. Resolve that effective value at the deployment boundary so a
+    // later General edit is reflected in new concrete instances while old
+    // instances retain their captured snapshot.
+    let effectiveConfiguration = inventory.effectiveConfiguration(of: source)
+    var sourceForDeployment = source
+    sourceForDeployment.configuration = effectiveConfiguration
+    sourceForDeployment.credentialHandles = inventory.effectiveCredentialHandles(of: source)
+    sourceForDeployment.revision = inventory.effectiveRevision(of: source)
     let destination = try resolveDeploymentDestination(destinationQuery)
     guard let space = destination.container else {
       throw MikroKhorosError.runtime(
@@ -3791,7 +6110,7 @@ public final class WorldRuntime {
       packageVersion: source.packageVersion,
       packageHash: source.packageHash,
       inventoryObjectID: source.id,
-      inventoryRevision: source.revision,
+      inventoryRevision: sourceForDeployment.revision,
       deploymentID: InventoryIdentity.make(),
       restockRuleID: restockRuleID,
       worldTemplate: worldTemplate
@@ -3800,9 +6119,9 @@ public final class WorldRuntime {
     let deploymentState: [String: JSONValue]
     if package.manifest.runtime == .nativeSwift {
       deploymentState = try inventory.runtimeRegistry.adapter(for: package.manifest)
-        .captureDeploymentState(record: source, limits: configuration.runtime)
+        .captureDeploymentState(record: sourceForDeployment, limits: configuration.runtime)
     } else {
-      deploymentState = source.managementState
+      deploymentState = sourceForDeployment.managementState
     }
     let deployableFields = Set(
       package.manifest.management.fields.filter { $0.deployable }.map(\.id)
@@ -3847,8 +6166,8 @@ public final class WorldRuntime {
       runtimeAdapterVersion: adapterIdentity.1,
       objectID: rootObjectID,
       name: source.name,
-      configuration: source.configuration.filter { deployableFields.contains($0.key) },
-      credentialHandles: source.credentialHandles.filter {
+      configuration: effectiveConfiguration.filter { deployableFields.contains($0.key) },
+      credentialHandles: sourceForDeployment.credentialHandles.filter {
         deployableFields.contains($0.key)
       },
       privateState: deploymentState,
@@ -3929,31 +6248,58 @@ public final class WorldRuntime {
     guard rule.merchantID == merchant.hash else {
       throw MikroKhorosError.persistence("restock lineage does not match its merchant")
     }
-    let shop = try harness.object(byHash: merchant.shopHash)
-    let prepared = try prepareDeployment(
-      rule.inventoryObjectID,
-      destinationQuery: shop.hash,
-      requestedCoordinate: rule.requestedCoordinate,
-      autoAdapt: rule.autoAdapt,
-      restockRuleID: rule.id,
-      pickupLock: ObjectLock(
-        authority: .system,
-        owner: merchant.hash,
-        reason: "shop_inventory"
+    let shop = try validateRestockMerchant(merchant)
+    guard let stock = rule.createdObjects.first(where: { $0.objectID == item.hash }),
+      item.lineage?.inventoryObjectID == rule.inventoryObjectID,
+      merchant.prices[item.hash] == stock.price,
+      MerchantObject.isSaleableItem(item, in: shop, merchantID: merchant.hash)
+    else {
+      throw MikroKhorosError.persistence(
+        "restock lineage does not match the merchant's durable stock history"
       )
+    }
+    // Harness invokes this callback before claiming the purchased item. The
+    // item is still saleable at that instant, so subtract it from the current
+    // count to calculate the post-purchase deficit.
+    let currentSaleable = saleableStockCount(for: rule, merchant: merchant, shop: shop)
+    let postPurchaseSaleable = max(0, currentSaleable - 1)
+    let desired = max(0, rule.targetStock - postPurchaseSaleable)
+    let available = max(0, rule.totalCap - rule.totalCreated)
+    let count = min(desired, available)
+    let prepared = try prepareRestockBatch(
+      rule,
+      merchant: merchant,
+      count: count,
+      shop: shop
     )
+    let entries = prepared.map {
+      InventoryRestockEntry(
+        object: $0.object,
+        coordinate: $0.record.actualCoordinate,
+        price: rule.price
+      )
+    }
     return InventoryRestockPlan(
-      object: prepared.object,
-      coordinate: prepared.record.actualCoordinate,
-      price: rule.price
-    ) { [weak self] in
+      entries: entries
+    ) { [weak self, prepared] in
       guard let self else { return }
-      self.document.events.append(.objectDeployed(record: prepared.record))
-      rule.createdObjects.append(
-        RestockStockRecord(objectID: prepared.record.snapshot.objectID, price: rule.price)
+      // Placement is performed by Harness immediately before this commit;
+      // append all deployment records as one durable batch only after the
+      // payment and claim have committed.
+      for stock in prepared {
+        self.document.events.append(.objectDeployed(record: stock.record))
+        rule.createdObjects.append(
+          RestockStockRecord(objectID: stock.record.snapshot.objectID, price: rule.price)
+        )
+      }
+      let exhaustionNotification = self.updateExhaustionState(
+        for: &rule,
+        saleableCount: postPurchaseSaleable + prepared.count,
+        merchant: merchant
       )
       self.restockRules[rule.id] = rule
       self.document.events.append(.restockRuleUpdated(rule: rule))
+      self.persistRestockNotification(exhaustionNotification)
     }
   }
 
@@ -3966,6 +6312,21 @@ public final class WorldRuntime {
       snapshot.capturedCapabilities.isSubset(of: snapshot.manifest.requestedCapabilities)
     else {
       throw MikroKhorosError.persistence("deployment snapshot contains invalid lineage or state")
+    }
+    if let inventory {
+      let retainedPackage = try inventory.validatedPackage(
+        contentHash: snapshot.lineage.packageHash
+      )
+      guard retainedPackage.manifest == snapshot.manifest,
+        retainedPackage.manifest.id == snapshot.lineage.packageID,
+        retainedPackage.manifest.version == snapshot.lineage.packageVersion
+      else {
+        throw MikroKhorosError.runtime(
+          "object_package.content_corrupt",
+          "deployment snapshot manifest does not match the retained package artifact",
+          details: ["content_hash": snapshot.lineage.packageHash]
+        )
+      }
     }
     let object: MikroObject
     if snapshot.manifest.runtime == .declarative {
@@ -4006,13 +6367,25 @@ public final class WorldRuntime {
   }
 
   private func retainActiveInventoryReferences() {
-    guard let inventory else { return }
+    guard retainInventoryReferencesEnabled, let inventory else { return }
     let references = activeInventoryArtifactReferences
+    inventoryReferencesReleased = false
     inventory.setRuntimeReferences(
       owner: inventoryReferenceOwner,
       credentialHandles: references.credentialHandles,
       packageHashes: references.packageHashes
     )
+  }
+
+  /// Releases this runtime's transient Inventory owner.  WorldRuntime keeps
+  /// the owner isolated from the durable Inventory document, so short-lived
+  /// clones used for preview/transaction work can be collected without
+  /// retaining package or credential artifacts.  The method is idempotent and
+  /// is also called from `deinit`.
+  public func releaseInventoryReferences() {
+    guard !inventoryReferencesReleased else { return }
+    inventoryReferencesReleased = true
+    inventory?.removeRuntimeReferences(owner: inventoryReferenceOwner)
   }
 
   private func instantiateOwnedObjects(
@@ -4086,7 +6459,7 @@ public final class WorldRuntime {
     guard let inventory else {
       throw MikroKhorosError.runtime(
         "object.report_package_unavailable",
-        "the concrete object's retained package is unavailable"
+        "the concrete object's retained source implementation is unavailable"
       )
     }
     let package = try inventory.package(contentHash: lineage.packageHash)
@@ -4098,7 +6471,7 @@ public final class WorldRuntime {
     else {
       throw MikroKhorosError.runtime(
         "object.report_type_unknown",
-        "the package does not declare this report type",
+        "the object source does not declare this notification type",
         details: ["report_type": draft.type]
       )
     }
@@ -4115,7 +6488,7 @@ public final class WorldRuntime {
     if let packageLimit = definition.maximumPayloadBytes, payloadBytes > packageLimit {
       throw MikroKhorosError.runtime(
         "object.report_too_large",
-        "the report payload exceeds its package-declared byte limit",
+        "the notification payload exceeds its declared byte limit",
         details: ["limit": String(packageLimit)]
       )
     }
@@ -4819,6 +7192,9 @@ public final class WorldRuntime {
           try harness.removeObject(object)
         }
       }
+    case .inventoryUsingDataRemoved(let record):
+      _ = try validateInventoryUsingCleanupRecord(record, allowDeletedSource: true)
+      try applyInventoryUsingCleanup(record, appendEvent: false)
     case .listenerChanged(let objectID, let enabled):
       guard harness.findObject(objectID)?.lineage != nil else {
         throw MikroKhorosError.persistence("listener target is not an Inventory-backed object")
@@ -4842,18 +7218,86 @@ public final class WorldRuntime {
       try validateReportPayload(report.payload, definition: definition)
       if let packageLimit = definition.maximumPayloadBytes {
         guard try JSONEncoder().encode(report.payload).count <= packageLimit else {
-          throw MikroKhorosError.persistence("object report exceeds its package payload limit")
+          throw MikroKhorosError.persistence(
+            "object notification exceeds its declared payload limit")
         }
       }
       reports.append(report)
       if reports.count > configuration.runtime.maximumRetainedReports {
         reports.removeFirst(reports.count - configuration.runtime.maximumRetainedReports)
       }
+    case .restockNotificationDelivered(let notification):
+      guard InventoryIdentity.isValid(notification.id),
+        notification.worldID == harness.world.hash,
+        InventoryIdentity.isValid(notification.restockRuleID),
+        InventoryIdentity.isValid(notification.inventoryObjectID),
+        InventoryIdentity.isValid(notification.merchantID),
+        notification.targetStock >= 0,
+        notification.totalCap >= notification.targetStock,
+        notification.totalCreated == notification.totalCap,
+        notification.saleableStock >= 0,
+        notification.saleableStock < notification.targetStock,
+        !notification.title.isEmpty,
+        notification.title.count <= 256,
+        !notification.body.isEmpty,
+        notification.body.count <= 4_096,
+        try JSONEncoder().encode(notification).count <= configuration.runtime.maximumReportBytes,
+        let rule = restockRules[notification.restockRuleID],
+        rule.inventoryObjectID == notification.inventoryObjectID,
+        rule.merchantID == notification.merchantID,
+        rule.targetStock == notification.targetStock,
+        rule.totalCap == notification.totalCap,
+        rule.totalCreated == notification.totalCreated,
+        rule.totalCreated == rule.totalCap,
+        rule.exhaustionNotified,
+        !replayedRestockNotificationIDs.contains(notification.id)
+      else {
+        throw MikroKhorosError.persistence(
+          "restock exhaustion notification failed rule validation"
+        )
+      }
+      guard let merchant = harness.findObject(notification.merchantID) as? MerchantObject else {
+        throw MikroKhorosError.persistence(
+          "restock exhaustion notification references an invalid merchant"
+        )
+      }
+      let shop = try validateRestockMerchant(merchant)
+      let currentSaleable = saleableStockCount(
+        for: rule,
+        merchant: merchant,
+        shop: shop
+      )
+      let expected = makeRestockNotification(
+        id: notification.id,
+        timestamp: notification.timestamp,
+        rule: rule,
+        merchant: merchant,
+        saleableCount: currentSaleable
+      )
+      guard notification == expected else {
+        throw MikroKhorosError.persistence(
+          "restock exhaustion notification content does not match the current merchant state"
+        )
+      }
+      guard replayedRestockNotificationIDs.insert(notification.id).inserted else {
+        throw MikroKhorosError.persistence(
+          "duplicate restock exhaustion notification event identity"
+        )
+      }
+      restockNotifications.append(notification)
+      if restockNotifications.count > configuration.runtime.maximumRetainedReports {
+        restockNotifications.removeFirst(
+          restockNotifications.count - configuration.runtime.maximumRetainedReports
+        )
+      }
     case .restockRuleCreated(let rule):
       guard restockRules[rule.id] == nil else {
         throw MikroKhorosError.persistence("duplicate restock rule identity")
       }
-      try validatePersistedRestockRule(rule)
+      try validatePersistedRestockRule(
+        rule,
+        allowDeletedSource: true
+      )
       restockRules[rule.id] = rule
       try restoreMerchantCatalog(for: rule)
     case .restockRuleUpdated(let rule):
@@ -4864,6 +7308,15 @@ public final class WorldRuntime {
       restockRules[rule.id] = rule
       try restoreMerchantCatalog(for: rule)
     case .restockRuleDeleted(let ruleID):
+      // A source-binding mismatch deferred from a preceding create/update
+      // cannot be discharged merely by deleting the rule.  A valid scope move
+      // must carry an exact inventoryUsingDataRemoved event, which validates
+      // the source lineage and consumes this deferred ID first.
+      guard !deferredRestockRuleBindingChecks.contains(ruleID) else {
+        throw MikroKhorosError.persistence(
+          "restock deletion cannot discharge an unresolved source binding"
+        )
+      }
       guard restockRules.removeValue(forKey: ruleID) != nil else {
         throw MikroKhorosError.persistence("restock deletion references an unknown rule")
       }
@@ -5114,8 +7567,14 @@ public final class WorldRuntime {
       buyerAgentID: purchase.buyerAgentID
     )
     guard let merchant = harness.findObject(purchase.merchantID) as? MerchantObject,
-      let item = harness.findObject(purchase.itemID),
-      item.parentSpace?.owner.hash == merchant.shopHash,
+      let item = harness.findObject(purchase.itemID)
+    else {
+      throw MikroKhorosError.persistence(
+        "operation envelope purchase graph conflicts with its signed identities"
+      )
+    }
+    let merchantShop = try validateRestockMerchant(merchant)
+    guard item.parentSpace?.owner === merchantShop,
       let price = merchant.prices[purchase.itemID],
       try MerchantObject.creditAmount(for: price).minorUnits
         == purchase.nominalAmount.minorUnits
@@ -5134,12 +7593,11 @@ public final class WorldRuntime {
     )
     if item.lockInfo != claim {
       guard
-        item.lockInfo
-          == ObjectLock(
-            authority: .system,
-            owner: merchant.hash,
-            reason: "shop_inventory"
-          )
+        MerchantObject.isSaleableItem(
+          item,
+          in: merchantShop,
+          merchantID: merchant.hash
+        )
       else {
         throw MikroKhorosError.persistence(
           "operation envelope purchase claim conflicts with the item lock"
@@ -5153,42 +7611,37 @@ public final class WorldRuntime {
         clearsOnPickup: true
       )
     }
-    guard let replacement = purchase.replacement else { return }
-    guard let object = harness.findObject(replacement.objectID),
-      let lineage = object.lineage,
-      lineage.restockRuleID == replacement.restockRuleID,
-      lineage.inventoryObjectID == replacement.inventoryObjectID,
-      lineage.inventoryRevision == replacement.inventoryRevision,
-      lineage.deploymentID == replacement.deploymentID,
-      object.coordinate == replacement.coordinate,
-      object.parentSpace?.owner.hash == merchant.shopHash,
-      object.lockInfo
-        == ObjectLock(
-          authority: .system,
-          owner: merchant.hash,
-          reason: "shop_inventory"
-        ),
-      let replacementPrice = merchant.prices[replacement.objectID],
-      try MerchantObject.creditAmount(for: replacementPrice).minorUnits
-        == replacement.price.minorUnits,
-      let rule = restockRules[replacement.restockRuleID],
-      rule.merchantID == merchant.hash,
-      rule.inventoryObjectID == replacement.inventoryObjectID,
-      let stock = rule.createdObjects.first(where: { $0.objectID == replacement.objectID }),
-      rule.createdObjects.filter({ $0.objectID == replacement.objectID }).count == 1,
-      try MerchantObject.creditAmount(for: stock.price).minorUnits
-        == replacement.price.minorUnits,
-      document.events.contains(where: { event in
-        guard case .objectDeployed(let deployment) = event else { return false }
-        return deployment.snapshot.objectID == replacement.objectID
-          && deployment.snapshot.lineage == lineage
-          && deployment.destinationObjectID == merchant.shopHash
-          && deployment.actualCoordinate == replacement.coordinate
-      })
-    else {
-      throw MikroKhorosError.persistence(
-        "operation envelope purchase replacement conflicts with its durable restock transaction"
-      )
+    for replacement in purchase.replacements {
+      guard let object = harness.findObject(replacement.objectID),
+        let lineage = object.lineage,
+        lineage.restockRuleID == replacement.restockRuleID,
+        lineage.inventoryObjectID == replacement.inventoryObjectID,
+        lineage.inventoryRevision == replacement.inventoryRevision,
+        lineage.deploymentID == replacement.deploymentID,
+        object.coordinate == replacement.coordinate,
+        MerchantObject.isSaleableItem(object, in: merchantShop, merchantID: merchant.hash),
+        let replacementPrice = merchant.prices[replacement.objectID],
+        try MerchantObject.creditAmount(for: replacementPrice).minorUnits
+          == replacement.price.minorUnits,
+        let rule = restockRules[replacement.restockRuleID],
+        rule.merchantID == merchant.hash,
+        rule.inventoryObjectID == replacement.inventoryObjectID,
+        let stock = rule.createdObjects.first(where: { $0.objectID == replacement.objectID }),
+        rule.createdObjects.filter({ $0.objectID == replacement.objectID }).count == 1,
+        try MerchantObject.creditAmount(for: stock.price).minorUnits
+          == replacement.price.minorUnits,
+        document.events.contains(where: { event in
+          guard case .objectDeployed(let deployment) = event else { return false }
+          return deployment.snapshot.objectID == replacement.objectID
+            && deployment.snapshot.lineage == lineage
+            && deployment.destinationObjectID == merchant.shopHash
+            && deployment.actualCoordinate == replacement.coordinate
+        })
+      else {
+        throw MikroKhorosError.persistence(
+          "operation envelope purchase replacement conflicts with its durable restock transaction"
+        )
+      }
     }
   }
 
@@ -5231,22 +7684,197 @@ public final class WorldRuntime {
     guard let merchant = harness.findObject(rule.merchantID) as? MerchantObject else {
       throw MikroKhorosError.persistence("restock rule merchant is unavailable")
     }
-    for stock in rule.createdObjects where harness.findObject(stock.objectID) != nil {
+    let shop = try validateRestockMerchant(merchant)
+    guard let space = shop.container else {
+      throw MikroKhorosError.persistence("restock rule merchant shop is unavailable")
+    }
+    for stock in rule.createdObjects {
+      guard let object = harness.findObject(stock.objectID),
+        object.parentSpace === space,
+        object.lineage?.restockRuleID == rule.id,
+        object.lineage?.inventoryObjectID == rule.inventoryObjectID
+      else { continue }
+      let isAvailable = MerchantObject.isShopInventoryLock(
+        object.lockInfo,
+        merchantID: merchant.hash
+      )
+      let isReserved = MerchantObject.isPurchasedClaim(
+        object.lockInfo,
+        merchantID: merchant.hash
+      )
+      guard isAvailable || isReserved else { continue }
       try merchant.addPrice(stock.price, for: stock.objectID)
     }
   }
 
-  private func validatePersistedRestockRule(_ rule: RestockRule) throws {
+  private func validatePersistedRestockRule(
+    _ rule: RestockRule,
+    allowDeletedSource: Bool = false
+  ) throws {
     guard InventoryIdentity.isValid(rule.id),
       InventoryIdentity.isValid(rule.inventoryObjectID),
       InventoryIdentity.isValid(rule.merchantID),
       (try? MerchantObject.creditAmount(for: rule.price)) != nil,
+      rule.targetStock >= 0,
+      rule.totalCap >= rule.targetStock,
+      rule.totalCreated <= rule.totalCap,
+      Set(rule.createdObjectIDs).count == rule.createdObjectIDs.count,
       rule.createdObjects.allSatisfy({
         InventoryIdentity.isValid($0.objectID)
           && (try? MerchantObject.creditAmount(for: $0.price)) != nil
       })
     else {
       throw MikroKhorosError.persistence("world contains an invalid restock rule")
+    }
+    guard let inventory else {
+      throw MikroKhorosError.persistence(
+        "a persisted restock rule requires its retained Inventory source"
+      )
+    }
+    let source = try inventory.resolve(rule.inventoryObjectID, includeDeleted: true)
+    let package = try inventory.validatedPackage(contentHash: source.packageHash)
+    guard package.manifest.id == source.packageID,
+      package.manifest.version == source.packageVersion
+    else {
+      throw MikroKhorosError.persistence(
+        "a persisted restock rule source package identity is invalid"
+      )
+    }
+    let bindingMatches =
+      source.isFork
+      && source.worldBinding?.worldID == harness.world.hash
+      && !source.deleted
+    let legacyGeneralSource =
+      source.worldBinding == nil
+      && source.forkProvenance == nil
+      && !source.deleted
+    if !bindingMatches && !legacyGeneralSource {
+      guard harness.isReplayingWorldEvents else {
+        throw MikroKhorosError.persistence(
+          "a persisted restock rule source is not bound to this world"
+        )
+      }
+      deferredRestockRuleBindingChecks.insert(rule.id)
+    }
+    if source.deleted && !allowDeletedSource && !harness.isReplayingWorldEvents {
+      throw MikroKhorosError.persistence(
+        "a persisted restock rule source is not bound to this world"
+      )
+    }
+    guard let merchant = harness.findObject(rule.merchantID) as? MerchantObject else {
+      throw MikroKhorosError.persistence("a persisted restock rule merchant shop is invalid")
+    }
+    let shop = try validateRestockMerchant(merchant)
+    guard let space = shop.container else {
+      throw MikroKhorosError.persistence("a persisted restock rule merchant shop is invalid")
+    }
+    let saleable = saleableStockCount(for: rule, merchant: merchant, shop: shop)
+    guard
+      !rule.exhaustionNotified
+        || (rule.totalCreated >= rule.totalCap && saleable < rule.targetStock)
+    else {
+      throw MikroKhorosError.persistence(
+        "a persisted restock rule has an inconsistent exhaustion notification state"
+      )
+    }
+    // A historical rule event can only authenticate deployments that have
+    // already appeared in the journal.  Once replay is complete, use the
+    // complete journal for the final bidirectional history check.
+    let validationEvents =
+      replayEventIndex.map {
+        Array(document.events.prefix($0 + 1))
+      } ?? document.events
+    let deploymentHistory = validationEvents.compactMap { event -> ObjectDeploymentRecord? in
+      guard case .objectDeployed(let deployment) = event else { return nil }
+      return deployment
+    }
+    let ruleHistory = validationEvents.compactMap { event -> RestockRule? in
+      switch event {
+      case .restockRuleCreated(let historicalRule), .restockRuleUpdated(let historicalRule):
+        return historicalRule
+      default:
+        return nil
+      }
+    }
+    // Authenticate the history in both directions.  Checking only that each
+    // RestockStockRecord has a matching deployment lets an attacker append
+    // extra `.objectDeployed` events for the same rule (or leave a concrete
+    // saleable object outside createdObjects).  The durable rule's stock set
+    // and the event journal must be an exact one-to-one projection.
+    let ruleDeployments = deploymentHistory.filter { deployment in
+      deployment.snapshot.lineage.restockRuleID == rule.id
+    }
+    let createdIDs = Set(rule.createdObjectIDs)
+    let deploymentCounts = Dictionary(
+      ruleDeployments.map { ($0.snapshot.objectID, 1) },
+      uniquingKeysWith: +
+    )
+    guard
+      ruleDeployments.allSatisfy({
+        $0.snapshot.lineage.inventoryObjectID == rule.inventoryObjectID
+      }),
+      ruleDeployments.count == createdIDs.count,
+      Set(ruleDeployments.map { $0.snapshot.objectID }) == createdIDs,
+      deploymentCounts.values.allSatisfy({ $0 == 1 })
+    else {
+      throw MikroKhorosError.persistence(
+        "a persisted restock rule has an unauthenticated deployment history"
+      )
+    }
+    for stock in rule.createdObjects {
+      guard
+        let deployment = ruleDeployments.first(where: {
+          $0.snapshot.objectID == stock.objectID
+        }),
+        deployment.destinationObjectID == merchant.shopHash,
+        deployment.snapshot.lineage.restockRuleID == rule.id,
+        deployment.snapshot.lineage.inventoryObjectID == rule.inventoryObjectID,
+        deployment.snapshot.lineage.packageID == source.packageID,
+        deployment.snapshot.lineage.packageVersion == source.packageVersion,
+        deployment.snapshot.lineage.packageHash == source.packageHash,
+        deployment.snapshot.lineage.inventoryRevision > 0,
+        deployment.snapshot.lineage.inventoryRevision
+          <= inventory.effectiveRevision(of: source),
+        ruleHistory.contains(where: {
+          $0.id == rule.id && $0.createdObjects.contains(stock)
+        })
+      else {
+        throw MikroKhorosError.persistence(
+          "a persisted restock stock record has no authenticated deployment history"
+        )
+      }
+      guard let object = harness.findObject(stock.objectID) else { continue }
+      guard object.lineage?.restockRuleID == rule.id,
+        object.lineage?.inventoryObjectID == rule.inventoryObjectID,
+        object.lineage?.packageID == source.packageID,
+        object.lineage?.packageVersion == source.packageVersion,
+        object.lineage?.packageHash == source.packageHash,
+        (object.lineage?.inventoryRevision ?? 0) > 0,
+        object.lineage?.inventoryRevision == deployment.snapshot.lineage.inventoryRevision
+      else {
+        throw MikroKhorosError.persistence(
+          "a persisted restock stock record does not match its merchant lineage"
+        )
+      }
+      // A historical stock object may have been purchased and picked up. It
+      // remains in the world graph (and in createdObjects) but is no longer a
+      // member of the merchant shop, so only validate shop-lock state while it
+      // is still physically there.
+      guard object.parentSpace === space else { continue }
+      let lock = object.lockInfo
+      let validAvailable = MerchantObject.isShopInventoryLock(
+        lock,
+        merchantID: merchant.hash
+      )
+      let validReserved = MerchantObject.isPurchasedClaim(
+        lock,
+        merchantID: merchant.hash
+      )
+      guard validAvailable || validReserved else {
+        throw MikroKhorosError.persistence(
+          "a persisted restock stock record has an invalid shop lock"
+        )
+      }
     }
   }
 
@@ -5411,13 +8039,16 @@ public final class WorldRuntime {
       let replacementIDs = record.unsigned.causalObjectIDs.filter {
         $0 != payerWalletID && $0 != itemID
       }
-      guard replacementIDs.count <= 1 else {
+      if !replacementIDs.isEmpty || item.lineage?.restockRuleID != nil {
+        _ = try validateRestockMerchant(merchant)
+      }
+      guard Set(replacementIDs).count == replacementIDs.count else {
         throw MikroKhorosError.persistence(
-          "committed purchase has more than one signed replacement"
+          "committed purchase contains duplicate signed replacements"
         )
       }
-      var replacementMutation: WorldPurchaseRestockMutation?
-      if let replacementID = replacementIDs.first {
+      var replacementMutations: [WorldPurchaseRestockMutation] = []
+      for replacementID in replacementIDs {
         guard let replacement = harness.findObject(replacementID),
           let lineage = replacement.lineage,
           let restockRuleID = lineage.restockRuleID,
@@ -5450,15 +8081,16 @@ public final class WorldRuntime {
           )
         }
         let replacementAmount = try MerchantObject.creditAmount(for: stock.price)
-        replacementMutation = WorldPurchaseRestockMutation(
-          objectID: replacementID,
-          restockRuleID: restockRuleID,
-          inventoryObjectID: lineage.inventoryObjectID,
-          inventoryRevision: lineage.inventoryRevision,
-          deploymentID: lineage.deploymentID,
-          coordinate: coordinate,
-          price: try CreditBalance(minorUnits: replacementAmount.minorUnits)
-        )
+        replacementMutations.append(
+          WorldPurchaseRestockMutation(
+            objectID: replacementID,
+            restockRuleID: restockRuleID,
+            inventoryObjectID: lineage.inventoryObjectID,
+            inventoryRevision: lineage.inventoryRevision,
+            deploymentID: lineage.deploymentID,
+            coordinate: coordinate,
+            price: try CreditBalance(minorUnits: replacementAmount.minorUnits)
+          ))
       }
       guard
         let unreadRecord = unread.first(where: {
@@ -5482,7 +8114,7 @@ public final class WorldRuntime {
           itemID: itemID,
           nominalAmount: nominalAmount,
           appliedAmount: appliedAmount,
-          replacement: replacementMutation,
+          replacements: replacementMutations,
           receiptID: receiptID,
           unreadEventID: unreadRecord.eventID
         )
@@ -6226,6 +8858,37 @@ extension WorldRuntime: NativeObjectManagementProvider {
 
   @discardableResult
   public func runManagementAction(
+    _ actionID: String,
+    inputs: [String],
+    on object: MikroObject
+  ) throws -> JSONValue {
+    let interface = try managementInterface(for: object)
+    guard let action = interface.actions.first(where: { $0.id == actionID }) else {
+      throw MikroKhorosError.runtime(
+        "object.management_action_unknown",
+        "the selected native object does not declare this action"
+      )
+    }
+    guard !action.mutating else {
+      throw worldManagementTransactionRequiredError()
+    }
+    return try executeNativeManagementAction(actionID, inputs: inputs, on: object)
+  }
+
+  /// Internal capability-bearing path used only after the WorldRuntime atomic
+  /// boundary has opened the product transaction. The opaque authorization is
+  /// deliberately not constructible by SDK clients.
+  internal func runAuthorizedNativeManagementAction(
+    _ actionID: String,
+    inputs: [String],
+    on object: MikroObject,
+    mutationAuthorization: WorldManagementMutationAuthorization
+  ) throws -> JSONValue {
+    _ = mutationAuthorization
+    return try executeNativeManagementAction(actionID, inputs: inputs, on: object)
+  }
+
+  private func executeNativeManagementAction(
     _ actionID: String,
     inputs: [String],
     on object: MikroObject

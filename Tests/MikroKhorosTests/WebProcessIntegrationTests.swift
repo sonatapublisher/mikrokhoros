@@ -90,7 +90,7 @@ final class WebProcessIntegrationTests: XCTestCase {
       defer {
         if firstRun.process.isRunning { firstRun.terminate(force: true) }
       }
-      let firstReadiness = await firstRun.waitForLaunch(timeout: .seconds(10))
+      let firstReadiness = await firstRun.waitForEndpoint(timeout: .seconds(10))
       if firstReadiness.isPortUnavailable {
         if firstRun.process.isRunning { firstRun.terminate(force: true) }
         _ = await firstRun.waitUntilExit(timeout: .seconds(2))
@@ -101,14 +101,15 @@ final class WebProcessIntegrationTests: XCTestCase {
         return
       }
 
-      let launch = try XCTUnwrap(firstRun.launchURL)
-      XCTAssertEqual(launch.host, "127.0.0.1")
-      XCTAssertEqual(launch.port, port)
-      XCTAssertNotNil(launch.fragment)
+      let endpoint = try XCTUnwrap(firstRun.endpointURL)
+      XCTAssertEqual(endpoint.host, "127.0.0.1")
+      XCTAssertEqual(endpoint.port, port)
+      XCTAssertNil(endpoint.fragment)
       XCTAssertTrue(firstRun.stdoutText.contains("web: ready"), firstRun.outputSummary)
+      XCTAssertFalse(firstRun.stdoutText.contains("#token="), firstRun.outputSummary)
 
       let liveHTTPClient = try await Self.exerciseHTTP(
-        launchURL: launch,
+        endpointURL: endpoint,
         expectedPort: port
       )
       defer { liveHTTPClient.invalidateAndCancel() }
@@ -126,9 +127,9 @@ final class WebProcessIntegrationTests: XCTestCase {
       XCTAssertEqual(firstRun.terminationStatus, 130, firstRun.outputSummary)
 
       // Keep the same product home and exact port for nine more launches. Each
-      // cycle carries the same real session and projection traffic so a
+      // cycle carries the same direct projection traffic so a
       // successful restart also proves that the freshly bound listener is
-      // serving authenticated requests. The explicit-port test below covers
+      // serving direct API requests. The explicit-port test below covers
       // the no-request shutdown path; one cycle uses SIGTERM so both graceful
       // foreground signals release the same port.
       for cycle in 2...10 {
@@ -139,13 +140,13 @@ final class WebProcessIntegrationTests: XCTestCase {
           productHome: productHome
         )
         try nextRun.start()
-        let readiness = await nextRun.waitForLaunch(timeout: .seconds(10))
+        let readiness = await nextRun.waitForEndpoint(timeout: .seconds(10))
         XCTAssertTrue(readiness.isReady, "cycle \(cycle): \(nextRun.outputSummary)")
-        XCTAssertEqual(nextRun.launchURL?.port, port)
+        XCTAssertEqual(nextRun.endpointURL?.port, port)
         XCTAssertTrue(nextRun.process.isRunning)
 
         let cycleClient = try await Self.exerciseHTTP(
-          launchURL: try XCTUnwrap(nextRun.launchURL),
+          endpointURL: try XCTUnwrap(nextRun.endpointURL),
           expectedPort: port
         )
         cycleClient.invalidateAndCancel()
@@ -210,7 +211,7 @@ final class WebProcessIntegrationTests: XCTestCase {
       defer {
         if explicit.process.isRunning { explicit.terminate(force: true) }
       }
-      let explicitReadiness = await explicit.waitForLaunch(timeout: .seconds(10))
+      let explicitReadiness = await explicit.waitForEndpoint(timeout: .seconds(10))
       if explicitReadiness.isPortUnavailable {
         throw XCTSkip("explicit smoke port \(explicitPort) is already owned")
       }
@@ -218,7 +219,7 @@ final class WebProcessIntegrationTests: XCTestCase {
         XCTFail("explicit web process failed to start: \(explicit.outputSummary)")
         return
       }
-      XCTAssertEqual(explicit.launchURL?.port, explicitPort)
+      XCTAssertEqual(explicit.endpointURL?.port, explicitPort)
       XCTAssertEqual(kill(explicit.process.processIdentifier, SIGINT), 0)
       let explicitStopped = await explicit.waitUntilExit(timeout: .seconds(3))
       XCTAssertTrue(explicitStopped)
@@ -234,15 +235,15 @@ final class WebProcessIntegrationTests: XCTestCase {
       defer {
         if available.process.isRunning { available.terminate(force: true) }
       }
-      let availableReadiness = await available.waitForLaunch(timeout: .seconds(10))
+      let availableReadiness = await available.waitForEndpoint(timeout: .seconds(10))
       guard availableReadiness.isReady else {
         XCTFail("available-port web process failed to start: \(available.outputSummary)")
         return
       }
-      let launch = try XCTUnwrap(available.launchURL)
-      let assignedPort = try XCTUnwrap(launch.port)
+      let endpoint = try XCTUnwrap(available.endpointURL)
+      let assignedPort = try XCTUnwrap(endpoint.port)
       XCTAssertGreaterThan(assignedPort, 0)
-      let client = try await Self.exerciseHTTP(launchURL: launch, expectedPort: assignedPort)
+      let client = try await Self.exerciseHTTP(endpointURL: endpoint, expectedPort: assignedPort)
       client.invalidateAndCancel()
       XCTAssertEqual(kill(available.process.processIdentifier, SIGTERM), 0)
       let availableStopped = await available.waitUntilExit(timeout: .seconds(3))
@@ -287,7 +288,7 @@ final class WebProcessIntegrationTests: XCTestCase {
       defer {
         if first.process.isRunning { first.terminate(force: true) }
       }
-      let firstReadiness = await first.waitForLaunch(timeout: .seconds(10))
+      let firstReadiness = await first.waitForEndpoint(timeout: .seconds(10))
       if firstReadiness.isPortUnavailable {
         if first.process.isRunning { first.terminate(force: true) }
         _ = await first.waitUntilExit(timeout: .seconds(2))
@@ -307,7 +308,7 @@ final class WebProcessIntegrationTests: XCTestCase {
       defer {
         if second.process.isRunning { second.terminate(force: true) }
       }
-      let secondReadiness = await second.waitForLaunch(timeout: .seconds(10))
+      let secondReadiness = await second.waitForEndpoint(timeout: .seconds(10))
       XCTAssertTrue(secondReadiness.isPortUnavailable, second.outputSummary)
       _ = await second.waitUntilExit(timeout: .seconds(2))
       XCTAssertFalse(second.process.isRunning)
@@ -329,7 +330,7 @@ final class WebProcessIntegrationTests: XCTestCase {
       defer {
         if other.process.isRunning { other.terminate(force: true) }
       }
-      let otherReadiness = await other.waitForLaunch(timeout: .seconds(10))
+      let otherReadiness = await other.waitForEndpoint(timeout: .seconds(10))
       XCTAssertTrue(otherReadiness.isPortUnavailable, other.outputSummary)
       _ = await other.waitUntilExit(timeout: .seconds(2))
       XCTAssertFalse(other.process.isRunning)
@@ -337,23 +338,22 @@ final class WebProcessIntegrationTests: XCTestCase {
     }
 
     private static func exerciseHTTP(
-      launchURL: URL,
+      endpointURL: URL,
       expectedPort: Int
     ) async throws -> URLSession {
-      guard let fragment = launchURL.fragment,
-        fragment.hasPrefix("token="),
-        let token = fragment.split(separator: "=", maxSplits: 1).last,
-        token.count == 64
+      guard endpointURL.scheme == "http",
+        endpointURL.host == "127.0.0.1",
+        endpointURL.fragment == nil,
+        endpointURL.query == nil,
+        endpointURL.path == "/"
       else {
-        throw IntegrationError.invalidLaunchURL
+        throw IntegrationError.invalidEndpointURL
       }
-      var base = URLComponents(url: launchURL, resolvingAgainstBaseURL: false)
-      base?.fragment = nil
-      guard let baseURL = base?.url else { throw IntegrationError.invalidLaunchURL }
+      let baseURL = endpointURL
       XCTAssertEqual(baseURL.port, expectedPort)
 
       let configuration = URLSessionConfiguration.ephemeral
-      // Settings is the largest authenticated snapshot and can legitimately
+      // Settings is the largest projection snapshot and can legitimately
       // spend up to the server's two-second product-lock deadline. Leave
       // enough headroom for a cold release process and the loopback scheduler
       // while keeping every request bounded.
@@ -361,11 +361,6 @@ final class WebProcessIntegrationTests: XCTestCase {
       configuration.timeoutIntervalForResource = 20
       configuration.httpMaximumConnectionsPerHost = 1
       configuration.httpShouldUsePipelining = false
-      // Keep the session cookie under test's explicit control. URLSession
-      // otherwise stores the Set-Cookie response and may send it alongside
-      // the explicit Cookie header used for each projection request.
-      configuration.httpShouldSetCookies = false
-      configuration.httpCookieStorage = nil
       let client = URLSession(configuration: configuration)
 
       var rootRequest = URLRequest(url: baseURL)
@@ -377,30 +372,15 @@ final class WebProcessIntegrationTests: XCTestCase {
       XCTAssertEqual(rootHTTP.statusCode, 200)
       XCTAssertFalse(rootData.isEmpty)
 
-      var bootstrapRequest = URLRequest(
-        url: baseURL.appendingPathComponent("api/v1/session")
-      )
-      bootstrapRequest.httpMethod = "POST"
-      bootstrapRequest.httpBody = Data(#"{"token":"\#(token)"}"#.utf8)
-      bootstrapRequest.setValue("127.0.0.1:\(expectedPort)", forHTTPHeaderField: "Host")
-      bootstrapRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
-      bootstrapRequest.setValue("http://127.0.0.1:\(expectedPort)", forHTTPHeaderField: "Origin")
-      bootstrapRequest.setValue("keep-alive", forHTTPHeaderField: "Connection")
-      let (sessionData, sessionResponse) = try await client.data(for: bootstrapRequest)
-      let sessionHTTP = try XCTUnwrap(sessionResponse as? HTTPURLResponse)
-      XCTAssertEqual(sessionHTTP.statusCode, 200, String(data: sessionData, encoding: .utf8) ?? "")
-      let cookie = try XCTUnwrap(
-        sessionHTTP.value(forHTTPHeaderField: "Set-Cookie")?.split(separator: ";", maxSplits: 1)
-          .first
-      )
-
-      for projection in ["world", "agents", "inventory", "packages", "templates", "settings"] {
+      // These are the canonical human projections. Package storage is an
+      // Inventory implementation detail; its former endpoint remains an
+      // explicit 404 tombstone and must not be treated as a live projection.
+      for projection in ["world", "agents", "inventory", "templates", "settings"] {
         var projectionRequest = URLRequest(
           url: baseURL.appendingPathComponent("api/v1/\(projection)")
         )
         projectionRequest.httpMethod = "GET"
         projectionRequest.setValue("127.0.0.1:\(expectedPort)", forHTTPHeaderField: "Host")
-        projectionRequest.setValue(String(cookie), forHTTPHeaderField: "Cookie")
         projectionRequest.setValue("keep-alive", forHTTPHeaderField: "Connection")
         let (projectionData, projectionResponse) = try await client.data(for: projectionRequest)
         let projectionHTTP = try XCTUnwrap(projectionResponse as? HTTPURLResponse)
@@ -410,6 +390,21 @@ final class WebProcessIntegrationTests: XCTestCase {
           "\(projection): \(String(data: projectionData, encoding: .utf8) ?? "<non-UTF8 response>")"
         )
       }
+
+      var packagesRequest = URLRequest(
+        url: baseURL.appendingPathComponent("api/v1/packages")
+      )
+      packagesRequest.httpMethod = "GET"
+      packagesRequest.setValue("127.0.0.1:\(expectedPort)", forHTTPHeaderField: "Host")
+      packagesRequest.setValue("keep-alive", forHTTPHeaderField: "Connection")
+      let (packagesData, packagesResponse) = try await client.data(for: packagesRequest)
+      let packagesHTTP = try XCTUnwrap(packagesResponse as? HTTPURLResponse)
+      XCTAssertEqual(packagesHTTP.statusCode, 404)
+      XCTAssertEqual(
+        packagesData,
+        Data(#"{"error":"request_rejected"}"#.utf8),
+        "the retired packages projection must remain an explicit tombstone"
+      )
       return client
     }
 
@@ -473,7 +468,7 @@ final class WebProcessIntegrationTests: XCTestCase {
 }
 
 private enum IntegrationError: Error {
-  case invalidLaunchURL
+  case invalidEndpointURL
   case listenerPortUnavailable
 }
 
@@ -548,7 +543,7 @@ private enum IntegrationError: Error {
   private final class RunningWebProcess: ChildProcess, @unchecked Sendable {
     private(set) var port: Int
     private let expectedPort: Int?
-    private(set) var launchURL: URL?
+    private(set) var endpointURL: URL?
 
     init(
       binary: URL,
@@ -574,15 +569,18 @@ private enum IntegrationError: Error {
       )
     }
 
-    func waitForLaunch(timeout: Duration) async -> Readiness {
+    func waitForEndpoint(timeout: Duration) async -> Readiness {
       let deadline = ContinuousClock.now + timeout
       while process.isRunning, ContinuousClock.now < deadline {
         let output = stdoutText
-        if let url = Self.launchURL(in: output),
+        if output.contains("#token=") {
+          return .failed
+        }
+        if let url = Self.endpointURL(in: output),
           let assignedPort = url.port,
           expectedPort == nil || assignedPort == expectedPort
         {
-          launchURL = url
+          endpointURL = url
           port = assignedPort
           return .ready
         }
@@ -615,12 +613,20 @@ private enum IntegrationError: Error {
       return environment
     }
 
-    private static func launchURL(in output: String) -> URL? {
+    private static func endpointURL(in output: String) -> URL? {
       for line in output.split(whereSeparator: \.isNewline) {
-        guard let url = URL(string: String(line)), url.scheme == "http", url.fragment != nil else {
-          continue
+        for field in line.split(whereSeparator: \.isWhitespace) {
+          guard let url = URL(string: String(field)),
+            url.scheme == "http",
+            url.host == "127.0.0.1",
+            url.fragment == nil,
+            url.query == nil,
+            url.path == "/"
+          else {
+            continue
+          }
+          return url
         }
-        return url
       }
       return nil
     }

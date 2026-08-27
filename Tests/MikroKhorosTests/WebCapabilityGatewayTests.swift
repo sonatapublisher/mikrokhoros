@@ -24,16 +24,32 @@ import XCTest
 final class WebCapabilityGatewayTests: XCTestCase {
   func testRegistryExactlyCoversTheLiveCatalogAcrossTheFiveWebViews() throws {
     let descriptors = CLIWebCapabilityRegistry.descriptors()
+    let browserDefinitions = CommandCatalog.canonical.filter {
+      switch $0.kind {
+      case .doctor, .inventoryCopiesList:
+        false
+      default:
+        true
+      }
+    }
+    let expectedCapabilityIDs = Set(
+      browserDefinitions.map {
+        $0.kind == .inventoryReportsFollow ? "worldNotificationsFollow" : $0.kind.rawValue
+      }
+    )
 
-    XCTAssertEqual(CommandKind.allCases.count, 89)
-    XCTAssertEqual(descriptors.count, CommandKind.allCases.count)
-    XCTAssertEqual(Set(descriptors.map(\.id)), Set(CommandKind.allCases.map(\.rawValue)))
-    XCTAssertEqual(Set(descriptors.map(\.commandKind)), Set(CommandKind.allCases.map(\.rawValue)))
+    XCTAssertEqual(descriptors.count, browserDefinitions.count)
+    XCTAssertEqual(Set(descriptors.map(\.id)), expectedCapabilityIDs)
+    XCTAssertEqual(
+      Set(descriptors.map(\.commandKind)),
+      Set(browserDefinitions.map { $0.kind.rawValue })
+    )
     XCTAssertEqual(descriptors.map(\.id).count, Set(descriptors.map(\.id)).count)
     let unavailableInBrowser: Set<String> = [
       CommandKind.inventoryShow.rawValue,
       CommandKind.inventoryCopiesShow.rawValue,
       CommandKind.worldObjectShow.rawValue,
+      CommandKind.inventoryMove.rawValue,
     ]
     XCTAssertEqual(
       Set(descriptors.filter { !$0.enabled }.map(\.id)),
@@ -83,9 +99,27 @@ final class WebCapabilityGatewayTests: XCTestCase {
       .requiredRepeated
     )
     XCTAssertEqual(
-      descriptors.first(where: { $0.commandKind == CommandKind.inventoryReportsFollow.rawValue })?
-        .interaction,
-      .reportStream
+      descriptors.first(where: { $0.id == "worldNotificationsFollow" })?.interaction,
+      .notificationStream
+    )
+    XCTAssertFalse(
+      descriptors.contains(where: { $0.id == "inventoryReportsFollow" }),
+      "the legacy report capability ID must remain compatibility-only"
+    )
+    XCTAssertFalse(
+      descriptors.contains(where: { $0.interaction == .reportStream }),
+      "legacy report stream mode must not be advertised"
+    )
+    let notificationShow = try XCTUnwrap(
+      descriptors.first(where: { $0.commandKind == CommandKind.inventoryReportsShow.rawValue })
+    )
+    XCTAssertEqual(
+      notificationShow.fields.first(where: { $0.id == "notification-id" })?.completion,
+      .catalog("notificationID")
+    )
+    XCTAssertFalse(
+      descriptors.contains(where: { $0.placement == .packages }),
+      "package storage must not be part of browser discovery"
     )
     XCTAssertEqual(
       descriptors.first(where: { $0.commandKind == CommandKind.worldShow.rawValue })?
@@ -104,11 +138,11 @@ final class WebCapabilityGatewayTests: XCTestCase {
     let installSource =
       descriptors
       .first(where: { $0.commandKind == CommandKind.inventoryInstall.rawValue })?
-      .fields.first(where: { $0.id == "path-or-url" })
-    XCTAssertEqual(installSource?.label, "Trusted package source")
+      .fields.first(where: { $0.id == "source" })
+    XCTAssertEqual(installSource?.label, "Object source")
     XCTAssertEqual(
       installSource?.help,
-      "Use an available built-in package such as builtin:paper, or an HTTPS URL."
+      "Choose a built-in object source or provide an HTTPS source URL."
     )
     for id in [
       CommandKind.inventoryCopiesShow.rawValue,
@@ -125,6 +159,13 @@ final class WebCapabilityGatewayTests: XCTestCase {
     XCTAssertEqual(inventoryShow.canonicalPath, ["inventory", "show"])
     XCTAssertTrue(inventoryShow.summary.contains("administrative source snapshot"))
     XCTAssertTrue(inventoryShow.help.contains("Use the local CLI"))
+
+    let inventoryMove = try XCTUnwrap(
+      descriptors.first(where: { $0.id == CommandKind.inventoryMove.rawValue })
+    )
+    XCTAssertFalse(inventoryMove.enabled)
+    XCTAssertTrue(inventoryMove.summary.contains("two confirmations"))
+    XCTAssertTrue(inventoryMove.help.contains("five-second lock"))
   }
 
   func testBrowserOutputUsesOneAggregateUTF8Budget() {
@@ -249,7 +290,7 @@ final class WebCapabilityGatewayTests: XCTestCase {
     let files = try await gateway.completions(
       for: WebCapabilityCompletionRequest(
         capabilityID: CommandKind.inventoryInstall.rawValue,
-        fieldID: "path-or-url",
+        fieldID: "source",
         source: "/"
       ),
       in: context
@@ -797,18 +838,18 @@ final class WebCapabilityGatewayTests: XCTestCase {
     XCTAssertTrue(worldView.accepted, worldView.standardError)
   }
 
-  func testReportStreamConcurrencyIsBounded() async throws {
-    let root = temporaryRoot("report-stream-cap")
+  func testNotificationStreamConcurrencyIsBounded() async throws {
+    let root = temporaryRoot("notification-stream-cap")
     let layout = ProductLayout(canonicalRoot: root)
-    let world = try WorldCreationService(layout: layout).createBareWorld(name: "Reports")
+    let world = try WorldCreationService(layout: layout).createBareWorld(name: "Notifications")
     let gateway = CLIWebCapabilityGateway()
     let session = String(repeating: "4", count: 64)
     let context = capabilityContext(root: root, session: session)
     let request = WebCapabilityRequest(
-      capabilityID: CommandKind.inventoryReportsFollow.rawValue,
+      capabilityID: "worldNotificationsFollow",
       exactWorldID: world.id,
       sessionID: session,
-      interaction: .reportStream
+      interaction: .notificationStream
     )
     var streams: [AsyncThrowingStream<String, Error>] = []
     for _ in 0..<CLIWebCapabilityGateway.maximumConcurrentReportStreams {
@@ -920,7 +961,7 @@ final class WebCapabilityGatewayTests: XCTestCase {
     let result = try await gateway.execute(
       WebCapabilityRequest(
         capabilityID: CommandKind.inventoryInstall.rawValue,
-        fields: ["path-or-url": ["builtin:paper"]],
+        fields: ["source": ["builtin:paper"]],
         sessionID: session,
         interaction: .form
       ),
@@ -1070,14 +1111,14 @@ final class WebCapabilityGatewayTests: XCTestCase {
         try await gateway.execute(
           WebCapabilityRequest(
             capabilityID: CommandKind.inventoryInstall.rawValue,
-            fields: ["path-or-url": [source]],
+            fields: ["source": [source]],
             sessionID: session,
             interaction: .form
           ),
           in: context
         )
       ) { error in
-        XCTAssertEqual(error as? WebCapabilityError, .invalidValue("path-or-url"))
+        XCTAssertEqual(error as? WebCapabilityError, .invalidValue("source"))
       }
     }
   }
@@ -1202,7 +1243,7 @@ final class WebCapabilityGatewayTests: XCTestCase {
     )
     XCTAssertTrue(directOversized.accepted, directOversized.standardError)
     XCTAssertTrue(directOversized.outputTruncated)
-    let transport = try authenticatedTransport(root: root, port: 43131)
+    let transport = try directTransport(root: root, port: 43131)
 
     let inspect = await transport.router.routeAsync(
       KhorosWebRequest(
@@ -1302,7 +1343,7 @@ final class WebCapabilityGatewayTests: XCTestCase {
     let installed = try XCTUnwrap(
       inventory.install(data: JSONEncoder().encode(try secretTestManifest())).inventoryObject
     )
-    let transport = try authenticatedTransport(root: root, port: 43132)
+    let transport = try directTransport(root: root, port: 43132)
     let privateValue = String(repeating: "s", count: 12 * 1_024)
     let body = try JSONSerialization.data(withJSONObject: [
       "operationID": CommandKind.inventorySecretSet.rawValue,
@@ -1349,40 +1390,20 @@ final class WebCapabilityGatewayTests: XCTestCase {
     XCTAssertEqual(rejected.statusCode, 413)
   }
 
-  func testAuthenticatedWebTransportCoversCatalogCompletionExecutionAndCommit()
+  func testDirectWebTransportCoversCatalogCompletionExecutionAndCommit()
     async throws
   {
     let root = temporaryRoot("transport")
     let layout = ProductLayout(canonicalRoot: root)
     let world = try WorldCreationService(layout: layout).createBareWorld(name: "Transport World")
-    let sessions = WebSessionStore()
     let router = KhorosWebRouter(
       projection: WorldProjectionService(layout: layout),
-      webCapabilities: CLIWebCapabilityGateway(),
-      sessions: sessions
+      webCapabilities: CLIWebCapabilityGateway()
     )
     let port = 43129
     router.setEndpoint(port: port)
-    let token = router.installBootstrapToken()
-    let sessionResponse = router.route(
-      KhorosWebRequest(
-        method: "POST",
-        uri: "/api/v1/session",
-        headers: [
-          "host": ["127.0.0.1:\(port)"],
-          "origin": ["http://127.0.0.1:\(port)"],
-          "content-type": ["application/json"],
-        ],
-        body: Data(#"{"token":"\#(token)"}"#.utf8)
-      )
-    )
-    XCTAssertEqual(sessionResponse.statusCode, 200)
-    let cookie = try XCTUnwrap(
-      sessionResponse.headers["set-cookie"]?.split(separator: ";", maxSplits: 1).first
-    )
     let headers = [
-      "host": ["127.0.0.1:\(port)"],
-      "cookie": [String(cookie)],
+      "host": ["127.0.0.1:\(port)"]
     ]
 
     let catalog = router.route(
@@ -1397,7 +1418,23 @@ final class WebCapabilityGatewayTests: XCTestCase {
       try JSONSerialization.jsonObject(with: catalog.body) as? [String: Any]
     )
     let capabilities = try XCTUnwrap(catalogJSON["capabilities"] as? [[String: Any]])
-    XCTAssertEqual(capabilities.count, 89)
+    let expectedCapabilityIDs = Set(
+      CommandCatalog.canonical.compactMap { definition -> String? in
+        switch definition.kind {
+        case .doctor, .inventoryCopiesList:
+          return nil
+        case .inventoryReportsFollow:
+          return "worldNotificationsFollow"
+        default:
+          return definition.kind.rawValue
+        }
+      }
+    )
+    XCTAssertEqual(
+      Set(capabilities.compactMap { $0["id"] as? String }),
+      expectedCapabilityIDs
+    )
+    XCTAssertEqual(capabilities.count, expectedCapabilityIDs.count)
     XCTAssertEqual(
       capabilities.first {
         $0["id"] as? String == CommandKind.worldObjectShow.rawValue
@@ -1409,7 +1446,6 @@ final class WebCapabilityGatewayTests: XCTestCase {
         as? String,
       WebCapabilityInteractionMode.hostStatus.rawValue
     )
-    XCTAssertNil(catalog.body.range(of: Data(token.utf8)))
     XCTAssertNil(catalog.body.range(of: Data(root.path.utf8)))
 
     let postHeaders = headers.merging([
@@ -1545,42 +1581,22 @@ final class WebCapabilityGatewayTests: XCTestCase {
     )
   }
 
-  private func authenticatedTransport(
+  private func directTransport(
     root: URL,
     port: Int
   ) throws -> (router: KhorosWebRouter, headers: [String: [String]]) {
     let layout = ProductLayout(canonicalRoot: root)
-    let sessions = WebSessionStore()
     let router = KhorosWebRouter(
       projection: WorldProjectionService(layout: layout),
-      webCapabilities: CLIWebCapabilityGateway(),
-      sessions: sessions
+      webCapabilities: CLIWebCapabilityGateway()
     )
     router.setEndpoint(port: port)
-    let token = router.installBootstrapToken()
-    let response = router.route(
-      KhorosWebRequest(
-        method: "POST",
-        uri: "/api/v1/session",
-        headers: [
-          "host": ["127.0.0.1:\(port)"],
-          "origin": ["http://127.0.0.1:\(port)"],
-          "content-type": ["application/json"],
-        ],
-        body: Data(#"{"token":"\#(token)"}"#.utf8)
-      )
-    )
-    XCTAssertEqual(response.statusCode, 200)
-    let cookie = try XCTUnwrap(
-      response.headers["set-cookie"]?.split(separator: ";", maxSplits: 1).first
-    )
     return (
       router,
       [
         "host": ["127.0.0.1:\(port)"],
         "origin": ["http://127.0.0.1:\(port)"],
         "content-type": ["application/json"],
-        "cookie": [String(cookie)],
       ]
     )
   }

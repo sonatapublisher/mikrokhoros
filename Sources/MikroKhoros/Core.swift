@@ -319,10 +319,32 @@ struct TrustedInvocationContext: @unchecked Sendable {
     self.identity = identity
   }
 
+  /// Emits a human-facing notification through the host's durable boundary.
+  ///
+  /// The Harness method still carries its historical `Report` spelling so
+  /// worlds written before the SDK rename remain loadable.  Keeping that
+  /// compatibility call in one context helper prevents the old terminology
+  /// from leaking into object-facing runtime code.
+  func emitHumanNotification(
+    from object: MikroObject,
+    type: String,
+    title: String,
+    body: String,
+    payload: JSONValue = .null
+  ) throws {
+    try harness.emitHumanReport(
+      from: object,
+      type: type,
+      title: title,
+      body: body,
+      payload: payload
+    )
+  }
+
   func withPackageContext<Result>(
     _ operation: (AgentObjectContext) throws -> Result
   ) rethrows -> Result {
-    let emitter = RuntimeObjectReportEmitter(harness: harness, object: object)
+    let emitter = RuntimeObjectNotificationEmitter(harness: harness, object: object)
     let broker = ObjectCapabilityBroker(granted: object.capturedCapabilities)
     let readService = ObjectWorldReadService(
       capabilities: broker,
@@ -362,7 +384,7 @@ struct TrustedInvocationContext: @unchecked Sendable {
       worldRead: readService,
       worldWrite: writeService,
       userFolders: (object as? ObjectUserFolderServiceProviding)?.makeObjectUserFolderService(),
-      reports: emitter
+      notifications: emitter
     )
     defer { emitter.deactivate() }
     return try operation(context)
@@ -413,7 +435,12 @@ typealias TrustedObjectFunctionHandler = (TrustedInvocationContext, [String]) th
 
 public typealias AgentObjectFunctionHandler = (AgentObjectContext, [String]) throws -> String
 
-private final class RuntimeObjectReportEmitter: ObjectReportEmitter, @unchecked Sendable {
+/// Bridges an object's canonical notification capability to the durable world
+/// host.  `Harness.emitHumanReport` is kept as the compatibility boundary for
+/// older persisted runtimes; the object-facing context and this emitter use
+/// notification terminology exclusively.
+private final class RuntimeObjectNotificationEmitter: ObjectNotificationEmitter, @unchecked Sendable
+{
   private weak var harness: Harness?
   private weak var object: MikroObject?
   private let lock = NSLock()
@@ -436,6 +463,8 @@ private final class RuntimeObjectReportEmitter: ObjectReportEmitter, @unchecked 
         "the object invocation context is no longer active"
       )
     }
+    // The emitter is the compatibility bridge itself; the Harness API keeps
+    // its historical spelling until the persistence layer is migrated.
     try harness.emitHumanReport(
       from: object,
       type: type,

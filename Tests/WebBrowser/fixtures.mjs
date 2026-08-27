@@ -29,11 +29,10 @@ export const test = base.extend({
   }, { auto: true }],
 });
 
-export async function openFresh(page, host, { token = host.installBootstrapToken(), query = "" } = {}) {
-  await page.goto(host.launchURL(token, query));
+export async function openFresh(page, host, { query = "" } = {}) {
+  await page.goto(host.url(query));
   await expect(page.locator("#globalWebState")).toBeHidden();
   await expect(page.locator("#worldStatus")).toBeHidden();
-  return token;
 }
 
 export async function selectWebView(page, view) {
@@ -46,7 +45,6 @@ export async function selectWebView(page, view) {
   await expect(page.locator("#workspaceTitle")).toHaveText({
     agentManager: "Agent Manager",
     inventory: "Inventory",
-    packages: "Packages",
     templates: "Templates",
     settings: "Settings",
   }[view]);

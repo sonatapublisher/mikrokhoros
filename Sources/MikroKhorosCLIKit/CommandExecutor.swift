@@ -40,6 +40,7 @@ public enum CommandExecutionRoute: Equatable, Sendable {
   case web
   case adapters
   case configuration
+  case dataReset
   case runtime
 }
 
@@ -49,6 +50,7 @@ public enum CommandExecutor {
     case .help: .help
     case .web: .web
     case .adapters: .adapters
+    case .dataReset: .dataReset
     case .configShow, .configPath, .configKeys, .configGet, .configSet, .configReset,
       .configValidate:
       .configuration
@@ -163,6 +165,48 @@ public enum CommandExecutor {
     if (try? CommandParser.parse(arguments).kind) == .web {
       return CommandExecutionOutcome(
         status: await executeResolved(arguments: arguments, io: io, webHost: webHost)
+      )
+    }
+    // Data reset must be routed before the presentation layer resolves a
+    // configuration file.  The reset service owns the product lock and the
+    // recoverable deletion boundary; opening even a read-only configuration
+    // store first could leave an in-memory handle pointing at data that the
+    // command is about to remove.
+    if (try? CommandParser.parse(arguments).kind) == .dataReset {
+      // Keep the interactive preview and confirmation prompts live.  The
+      // normal presentation capture intentionally replaces an error with its
+      // structured error payload, which would hide the preview when the user
+      // cancels at the first confirmation.
+      if io.isInteractive {
+        return CommandExecutionOutcome(
+          status: await executeResolved(arguments: arguments, io: io, webHost: webHost)
+        )
+      }
+      let capture = CapturingCommandIO(base: io, maximumBytes: maximumCaptureBytes)
+      let status = await executeResolved(arguments: arguments, io: capture, webHost: webHost)
+      let captured = capture.captured()
+      let kind = try? CommandParser.parse(arguments).kind
+      let result = CommandPresentation.result(
+        rawOutput: captured.output,
+        rawError: captured.error,
+        status: status,
+        kind: kind
+      )
+      let presentation = PresentationEnvironment.resolve(
+        globals: globals,
+        configuration: .defaults,
+        isInteractive: io.isInteractive
+      )
+      CommandPresentation.emit(
+        result: result,
+        rawOutput: captured.output,
+        rawError: captured.error,
+        environment: presentation,
+        to: io
+      )
+      return CommandExecutionOutcome(
+        status: status,
+        outputTruncated: captured.outputTruncated || captured.errorTruncated
       )
     }
     let configuration = CommandPresentation.configuration(for: globals)

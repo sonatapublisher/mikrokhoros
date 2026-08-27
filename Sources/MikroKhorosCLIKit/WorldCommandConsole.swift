@@ -26,6 +26,7 @@ public enum WorldCommandConsolePolicy {
       true
     case .web, .initialize, .status, .doctor, .configShow, .configPath,
       .configKeys, .configGet, .configSet, .configReset, .configValidate,
+      .dataReset,
       .adapters, .agentCreate, .agentList, .agentShow, .agentConfigure,
       .agentAdd, .agentRemove, .agentProfileSet, .agentProfileClear,
       .agentRetry, .agentShell, .libraryFetch, .libraryList,
@@ -58,6 +59,7 @@ public enum WorldCommandConsolePolicy {
       true
     case .help, .web, .initialize, .status, .doctor, .configShow, .configPath,
       .configKeys, .configGet, .configSet, .configReset, .configValidate,
+      .dataReset,
       .adapters, .agentCreate, .agentList, .agentShow, .agentConfigure,
       .agentAdd, .agentRemove, .agentProfileSet, .agentProfileClear,
       .agentRetry, .agentShell, .libraryFetch, .libraryList,
@@ -112,20 +114,22 @@ public final class CLIWorldCommandConsoleService: WorldCommandConsoleServing,
     return try MikroKhorosPathContext.$canonicalRootOverride.withValue(
       request.layout.canonicalRoot
     ) {
-      let configuration = try ConfigurationStore.load(from: request.layout.configurationURL)
-      let globals = CommandGlobalOptions(
-        configurationPath: request.layout.configurationURL.path,
-        worldID: request.worldID,
-        outputMode: .human,
-        colorMode: .never
-      )
-      return WorldCommandCompletionResult(
-        suggestions: Self.suggestions(
-          for: request.source,
-          globals: globals,
-          configuration: configuration
+      try Self.withRecoveredProductState(layout: request.layout) {
+        let configuration = try ConfigurationStore.load(from: request.layout.configurationURL)
+        let globals = CommandGlobalOptions(
+          configurationPath: request.layout.configurationURL.path,
+          worldID: request.worldID,
+          outputMode: .human,
+          colorMode: .never
         )
-      )
+        return WorldCommandCompletionResult(
+          suggestions: Self.suggestions(
+            for: request.source,
+            globals: globals,
+            configuration: configuration
+          )
+        )
+      }
     }
   }
 
@@ -183,18 +187,25 @@ public final class CLIWorldCommandConsoleService: WorldCommandConsoleServing,
       let query = parsed.fieldValues["world"]?.last
     {
       do {
-        let configuration = try ConfigurationStore.load(from: request.layout.configurationURL)
-        let catalog = try WorldCatalogStore(
-          url: request.layout.catalogURL,
-          maximumBytes: configuration.runtime.maximumWorldBytes
-        )
-        guard try catalog.resolve(query).id == request.worldID else {
+        try Self.withRecoveredProductState(layout: request.layout) {
+          let configuration = try ConfigurationStore.load(from: request.layout.configurationURL)
+          let catalog = try WorldCatalogStore(
+            url: request.layout.catalogURL,
+            maximumBytes: configuration.runtime.maximumWorldBytes
+          )
+          guard try catalog.resolve(query).id == request.worldID else {
+            throw WorldCommandConsoleServiceError.invalidContext
+          }
+        }
+      } catch {
+        if let error = error as? WorldCommandConsoleServiceError,
+          error == .invalidContext
+        {
           return Self.rejected(
             "The World command field cannot cross the selected World boundary.",
             displayCommand: parsed.definition.command
           )
         }
-      } catch {
         return Self.rejected(
           "The selected World could not be resolved.",
           displayCommand: parsed.definition.command
@@ -246,14 +257,28 @@ public final class CLIWorldCommandConsoleService: WorldCommandConsoleServing,
   }
 
   private func validWorld(_ worldID: String, in layout: ProductLayout) throws -> Bool {
-    guard InventoryIdentity.isValid(worldID) else { return false }
-    let configuration = try ConfigurationStore.load(from: layout.configurationURL)
-    let catalog = try WorldCatalogStore(
-      url: layout.catalogURL,
-      maximumBytes: configuration.runtime.maximumWorldBytes
-    )
-    guard catalog.allWorlds().contains(where: { $0.id == worldID }) else { return false }
-    return FileManager.default.fileExists(atPath: try layout.worldURL(for: worldID).path)
+    try Self.withRecoveredProductState(layout: layout) {
+      guard InventoryIdentity.isValid(worldID) else { return false }
+      let configuration = try ConfigurationStore.load(from: layout.configurationURL)
+      let catalog = try WorldCatalogStore(
+        url: layout.catalogURL,
+        maximumBytes: configuration.runtime.maximumWorldBytes
+      )
+      guard catalog.allWorlds().contains(where: { $0.id == worldID }) else { return false }
+      return FileManager.default.fileExists(atPath: try layout.worldURL(for: worldID).path)
+    }
+  }
+
+  /// All World-console store reads pass through this boundary. The helper
+  /// keeps reset and pending product transactions ordered before a completion
+  /// or command can inspect the selected world's files.
+  private static func withRecoveredProductState<T>(
+    layout: ProductLayout,
+    _ body: () throws -> T
+  ) throws -> T {
+    try ProductDataResetService.withRecoveredPendingReset(root: layout.canonicalRoot) { _ in
+      try body()
+    }
   }
 
   private static func validSource(_ source: String, allowEmpty: Bool) -> Bool {

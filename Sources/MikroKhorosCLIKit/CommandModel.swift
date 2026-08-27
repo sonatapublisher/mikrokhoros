@@ -28,6 +28,7 @@ public enum CommandKind: String, CaseIterable, Codable, Sendable {
   case configSet
   case configReset
   case configValidate
+  case dataReset
   case adapters
   case agentCreate
   case agentList
@@ -119,6 +120,54 @@ public enum CommandFieldCardinality: String, Codable, Sendable {
   case repeated
 }
 
+/// The semantic shape of a guided command field.
+///
+/// This is deliberately declared by the command author.  Interactive clients
+/// must not infer a control from a field's id or label (for example, the word
+/// "endpoint" is not a number and a profile name is not a file picker).
+public enum CommandFieldKind: String, Codable, Sendable {
+  case shortText
+  case longText
+  case integer
+  case decimal
+  case boolean
+  case choice
+  case autocomplete
+  case objectSelector
+  case navigation
+  case secret
+
+  public var defaultControl: CommandFieldControl {
+    switch self {
+    case .shortText: .textField
+    case .longText: .textArea
+    case .integer, .decimal: .numberField
+    case .boolean: .toggle
+    case .choice: .select
+    case .autocomplete: .autocomplete
+    case .objectSelector: .objectPicker
+    case .navigation: .navigation
+    case .secret: .secureTextField
+    }
+  }
+}
+
+/// The presentation primitive a CLI/Web adapter should use for a field.
+///
+/// Keeping this separate from `CommandFieldKind` lets a client choose a
+/// platform-specific renderer while preserving the same semantic contract.
+public enum CommandFieldControl: String, Codable, Sendable {
+  case textField
+  case textArea
+  case numberField
+  case toggle
+  case select
+  case autocomplete
+  case objectPicker
+  case navigation
+  case secureTextField
+}
+
 public enum CommandCompletion: Equatable, Sendable {
   case none
   case choices([String])
@@ -133,6 +182,10 @@ public enum CommandCompletion: Equatable, Sendable {
   case merchantID
   case reportID
   case restockRuleID
+  /// The two human-facing Inventory scopes: General and a registered World.
+  /// Unlike a plain world selector this completion also includes the
+  /// non-world General destination and exact world IDs alongside names.
+  case inventoryScope
   case worldID
   case worldTemplateID
 }
@@ -141,6 +194,79 @@ public enum CommandHistoryPolicy: String, Codable, Sendable {
   case store
   case omit
 }
+
+/// The origin of a value resolved for an already-existing object/configuration.
+/// Defaults are intentionally not represented as current values.
+public enum CommandFieldValueSource: String, Codable, Sendable {
+  case stored
+  case inheritedFromGeneral
+  case redacted
+  case absent
+}
+
+/// A persisted/effective value supplied to the guided CLI by the host.
+///
+/// `value` is nil for a secret or absent value.  A resolver may still mark a
+/// secret as present, allowing the CLI to offer "Keep current value" without
+/// ever copying the credential into a prompt, suggestion, history entry, or
+/// submission.
+public struct CommandFieldCurrentValue: Equatable, Sendable {
+  public let value: String?
+  public let source: CommandFieldValueSource
+  public let isSecret: Bool
+  public let generalValue: String?
+  public let generalValueIsSecret: Bool
+
+  public init(
+    value: String? = nil,
+    source: CommandFieldValueSource = .absent,
+    isSecret: Bool = false,
+    generalValue: String? = nil,
+    generalValueIsSecret: Bool = false
+  ) {
+    self.value = isSecret ? nil : value
+    self.source = source
+    self.isSecret = isSecret
+    self.generalValue = generalValueIsSecret ? nil : generalValue
+    self.generalValueIsSecret = generalValueIsSecret
+  }
+
+  public static let absent = Self()
+
+  public var isPresent: Bool {
+    source != .absent || value != nil || isSecret
+  }
+
+  /// Safe text for a field prompt.  It never contains a secret.
+  public var promptValue: String? {
+    if isSecret || source == .redacted { return isPresent ? "set" : nil }
+    return value
+  }
+
+  public var hasGeneralValue: Bool {
+    generalValue != nil || generalValueIsSecret
+  }
+}
+
+/// A value-level operation selected from a guided form.  This is kept out of
+/// the field's literal string values so a value such as "keep-current" can
+/// never accidentally become a user's configuration.
+public enum InteractiveFieldAction: String, Equatable, Sendable {
+  case keepCurrent
+  case useFromGeneral
+}
+
+/// Host hook used by the interactive console to resolve stored values at the
+/// moment a form opens.  The same hook can be backed by Inventory, a world
+/// Using record, or an agent profile store without putting persistence logic in
+/// the CLI renderer.
+public typealias CommandCurrentValueResolver =
+  @Sendable (
+    _ definition: CommandDefinition,
+    _ field: CommandField,
+    _ enteredValues: [String: [String]],
+    _ context: CommandResolutionContext
+  ) async throws -> CommandFieldCurrentValue?
 
 public enum CommandDefault: Equatable, Sendable {
   case literal(String)
@@ -164,6 +290,8 @@ public struct CommandField: Equatable, Sendable {
   public let interactiveValueAliases: [String: String]
   public let syntax: CommandFieldSyntax
   public let cardinality: CommandFieldCardinality
+  public let kind: CommandFieldKind
+  public let control: CommandFieldControl
   public let defaultValue: CommandDefault?
   public let completion: CommandCompletion
   public let historyPolicy: CommandHistoryPolicy
@@ -175,6 +303,8 @@ public struct CommandField: Equatable, Sendable {
     interactiveValueAliases: [String: String] = [:],
     syntax: CommandFieldSyntax,
     cardinality: CommandFieldCardinality,
+    kind: CommandFieldKind = .shortText,
+    control: CommandFieldControl? = nil,
     defaultValue: CommandDefault? = nil,
     completion: CommandCompletion = .none,
     historyPolicy: CommandHistoryPolicy = .store
@@ -185,6 +315,8 @@ public struct CommandField: Equatable, Sendable {
     self.interactiveValueAliases = interactiveValueAliases
     self.syntax = syntax
     self.cardinality = cardinality
+    self.kind = kind
+    self.control = control ?? kind.defaultControl
     self.defaultValue = defaultValue
     self.completion = completion
     self.historyPolicy = historyPolicy
@@ -217,6 +349,8 @@ public struct CommandField: Equatable, Sendable {
       interactiveValueAliases: aliases.values,
       syntax: syntax,
       cardinality: cardinality,
+      kind: kind,
+      control: control,
       defaultValue: defaultValue,
       completion: completion,
       historyPolicy: historyPolicy
@@ -228,12 +362,16 @@ public struct CommandField: Equatable, Sendable {
     _ cardinality: CommandFieldCardinality = .required,
     default defaultValue: CommandDefault? = nil,
     completion: CommandCompletion = .none,
-    history: CommandHistoryPolicy = .store
+    history: CommandHistoryPolicy = .store,
+    kind: CommandFieldKind = .shortText,
+    control: CommandFieldControl? = nil
   ) -> Self {
     Self(
       id: id,
       syntax: .positional,
       cardinality: cardinality,
+      kind: kind,
+      control: control,
       defaultValue: defaultValue,
       completion: completion,
       historyPolicy: history
@@ -246,12 +384,16 @@ public struct CommandField: Equatable, Sendable {
     _ cardinality: CommandFieldCardinality = .optional,
     default defaultValue: CommandDefault? = nil,
     completion: CommandCompletion = .none,
-    history: CommandHistoryPolicy = .store
+    history: CommandHistoryPolicy = .store,
+    kind: CommandFieldKind = .shortText,
+    control: CommandFieldControl? = nil
   ) -> Self {
     Self(
       id: id ?? String(option.drop(while: { $0 == "-" })),
       syntax: .option(option),
       cardinality: cardinality,
+      kind: kind,
+      control: control,
       defaultValue: defaultValue,
       completion: completion,
       historyPolicy: history
@@ -263,6 +405,8 @@ public struct CommandField: Equatable, Sendable {
       id: id ?? String(option.drop(while: { $0 == "-" })),
       syntax: .flag(option),
       cardinality: .optional,
+      kind: .boolean,
+      control: .toggle,
       defaultValue: .literal("false"),
       completion: .choices(["false", "true"]),
       historyPolicy: .store
@@ -357,6 +501,10 @@ public struct InteractiveCommandSubmission: Equatable, Sendable {
   public let commandPath: String
   public let values: [String: [String]]
   public let explicitFieldIDs: Set<String>
+  /// Non-literal choices made in a guided form, such as keeping a stored
+  /// value or removing a world-fork override.  The action is intentionally
+  /// carried beside `values`; it must never be serialized as a user value.
+  public let fieldActions: [String: InteractiveFieldAction]
   public let globals: CommandGlobalOptions
   public let stopsQueueOnError: Bool
 
@@ -364,12 +512,14 @@ public struct InteractiveCommandSubmission: Equatable, Sendable {
     commandPath: String,
     values: [String: [String]],
     explicitFieldIDs: Set<String> = [],
+    fieldActions: [String: InteractiveFieldAction] = [:],
     globals: CommandGlobalOptions,
     stopsQueueOnError: Bool
   ) {
     self.commandPath = commandPath
     self.values = values
     self.explicitFieldIDs = explicitFieldIDs
+    self.fieldActions = fieldActions
     self.globals = globals
     self.stopsQueueOnError = stopsQueueOnError
   }
@@ -401,7 +551,8 @@ public enum ConsoleHelp {
 
     Console keys:
       Up/Down             Select completion or recall safe history.
-      Tab                 Accept the selected completion or ghost default.
+      Enter               Accept the highlighted completion/current-value action.
+      Tab                 Preview/accept the highlighted completion or open the palette.
       Left/Right Home/End Move within the current Unicode input.
       Backspace/Delete    Edit the current input.
       Escape              Abandon the current draft or form.
@@ -471,7 +622,34 @@ public enum CommandLineTokenizer {
 }
 
 public enum CommandCatalog {
+  /// Every command kind remains represented here so the parser and exhaustive
+  /// runtime switches can continue to decode older journals and invocations.
+  /// User-facing discovery must use `canonical`, however: package plumbing,
+  /// the old Library shortcut, and the old inventory restock/report routes are
+  /// implementation/compatibility details rather than product commands.
   public static let all: [CommandDefinition] = CommandKind.allCases.map(definition(for:))
+
+  /// The single advertised command surface shared by help, completion, and
+  /// interactive command discovery. Legacy definitions are intentionally kept
+  /// in `all` for parsing and decoding but never leak into this list.
+  public static var canonical: [CommandDefinition] {
+    all.filter { !isLegacy($0.kind) }
+  }
+
+  public static func isLegacy(_ kind: CommandKind) -> Bool {
+    switch kind {
+    case .libraryFetch, .libraryList,
+      .inventoryPackageAvailable, .inventoryPackageList, .inventoryPackageShow,
+      .inventoryPackageRemove, .inventoryCreate,
+      .inventoryFolderCreate, .inventoryFolderList, .inventoryFolderShow,
+      .inventoryFolderRename, .inventoryFolderMove, .inventoryFolderDelete,
+      .inventoryRestockCreate, .inventoryRestockList, .inventoryRestockShow,
+      .inventoryRestockSet, .inventoryRestockRun, .inventoryRestockDelete:
+      true
+    default:
+      false
+    }
+  }
 
   public static func definition(for kind: CommandKind) -> CommandDefinition {
     func id(
@@ -479,14 +657,18 @@ public enum CommandCatalog {
       _ cardinality: CommandFieldCardinality = .required,
       default defaultValue: CommandDefault? = nil,
       completion: CommandCompletion = .none,
-      history: CommandHistoryPolicy = .store
+      history: CommandHistoryPolicy = .store,
+      kind: CommandFieldKind = .shortText,
+      control: CommandFieldControl? = nil
     ) -> CommandField {
       .positional(
         identifier,
         cardinality,
         default: defaultValue,
         completion: completion,
-        history: history
+        history: history,
+        kind: kind,
+        control: control
       )
     }
     let text = CommandCompletion.none
@@ -571,6 +753,23 @@ public enum CommandCatalog {
       )
     case .configValidate:
       return .init(kind: kind, path: ["config", "validate"], summary: "Validate configuration.")
+    case .dataReset:
+      return .init(
+        kind: kind,
+        path: ["data", "reset"],
+        summary: "Delete all mikrokhoros data and continue with an empty first-run state.",
+        longDescription:
+          "This permanently removes the exact product root and all of its data. The command always requires --delete-data. In non-interactive execution it also requires --confirm-delete-data; interactive execution shows the root and entry count, then asks for two confirmations with a five-second lock before the second one.",
+        examples: [
+          "khoros data reset --delete-data",
+          "khoros data reset --delete-data --confirm-delete-data",
+        ],
+        fields: [
+          .flag("--delete-data"),
+          .flag("--confirm-delete-data"),
+        ],
+        mayRequestForegroundInput: true
+      )
     case .adapters:
       return .init(kind: kind, path: ["adapters"], summary: "List available AI adapters.")
     case .agentCreate:
@@ -580,7 +779,12 @@ public enum CommandCatalog {
         summary: "Create a user-owned agent identity.",
         fields: [
           id("name"),
-          .option("--max-actions", default: .agentMaximumActions),
+          .option(
+            "--max-actions",
+            default: .agentMaximumActions,
+            kind: .integer,
+            control: .numberField
+          ),
         ]
       )
     case .agentList:
@@ -599,7 +803,7 @@ public enum CommandCatalog {
         summary: "Configure one agent.",
         fields: [
           id("agent-id", .required, completion: .agentID),
-          .option("--max-actions", .required),
+          .option("--max-actions", .required, kind: .integer, control: .numberField),
         ]
       )
     case .agentAdd:
@@ -627,22 +831,33 @@ public enum CommandCatalog {
         summary: "Attach or replace an AI profile.",
         fields: [
           id("agent-id", .required, completion: .agentID),
-          .option("--adapter", .required, completion: .adapterID),
-          .option("--model", default: .literal("default")),
-          .option("--name"),
-          .option("--working-directory", completion: .filesystemPath),
-          .option("--endpoint", history: privateText),
-          .option("--credential-env", history: privateText),
-          .option("--temperature"),
-          .option("--max-output-tokens"),
+          .option(
+            "--adapter", .required, completion: .adapterID, kind: .autocomplete,
+            control: .autocomplete),
+          .option(
+            "--model", default: .literal("default"), kind: .autocomplete,
+            control: .autocomplete),
+          .option("--name", kind: .shortText, control: .textField),
+          .option(
+            "--working-directory", completion: .filesystemPath, kind: .navigation,
+            control: .navigation),
+          .option("--endpoint", history: privateText, kind: .shortText, control: .textField),
+          // This is the name of an environment variable, not the credential
+          // itself.  It may be shown as a current value; only the secret
+          // payload behind the variable is redacted by the host.
+          .option("--credential-env", history: privateText, kind: .shortText, control: .textField),
+          .option("--temperature", kind: .decimal, control: .numberField),
+          .option("--max-output-tokens", kind: .integer, control: .numberField),
           .option(
             "--reasoning",
             completion: .choices([
               "default", "off", "none", "minimal", "low", "medium", "high", "xhigh", "max",
               "ultra",
-            ])
+            ]),
+            kind: .choice,
+            control: .select
           ),
-          .option("--service-tier"),
+          .option("--service-tier", kind: .choice, control: .select),
         ]
       )
     case .agentProfileClear:
@@ -686,8 +901,10 @@ public enum CommandCatalog {
       return .init(
         kind: kind,
         path: ["inventory", "install"],
-        summary: "Install an object package.",
-        fields: [id("path-or-url", .required, completion: .filesystemPath, history: privateText)]
+        summary: "Add an object source to Inventory.",
+        longDescription:
+          "Add one validated object source to Inventory. This creates the human-facing Inventory source and keeps its implementation details internal.",
+        fields: [id("source", .required, completion: .filesystemPath, history: privateText)]
       )
     case .inventoryPackageAvailable:
       return .init(
@@ -786,21 +1003,33 @@ public enum CommandCatalog {
       return .init(
         kind: kind,
         path: ["inventory", "move"],
-        summary: "Move an Inventory source into a folder.",
+        summary: "Move an Inventory object between General and a World.",
+        longDescription:
+          "Move one Inventory object while preserving its identity. Use General for the reusable source or an existing World for a World-specific source. If the move removes dependent World duplicates or Using data, the interactive CLI asks for two confirmations with a five-second lock; non-interactive execution must provide both explicit confirmation flags.",
+        examples: [
+          "khoros inventory move <inventory-id> --to general",
+          "khoros inventory move <inventory-id> --to <world> --confirm-first --confirm-second",
+        ],
         fields: [
           id("inventory-id", .required, completion: .inventoryID),
-          .option("--folder", .required, completion: .inventoryFolderID),
+          .option(
+            "--to", .required, completion: .inventoryScope, kind: .autocomplete,
+            control: .autocomplete),
+          .flag("--confirm-first"),
+          .flag("--confirm-second"),
         ]
       )
     case .inventoryFork:
       return .init(
         kind: kind,
-        path: ["inventory", "fork"],
-        summary: "Fork an Inventory source for the selected world.",
+        path: ["inventory", "duplicate"],
+        aliases: [["inventory", "fork"]],
+        summary: "Duplicate a General object for the selected world.",
+        longDescription:
+          "Create one World-specific duplicate of a General object. The destination is the selected --world; untouched Config fields continue following General and changed fields remain local to the duplicate.",
         fields: [
           id("inventory-id", .required, completion: .inventoryID),
           .option("--name"),
-          .option("--folder", completion: .inventoryFolderID),
         ],
         requiresSelectedWorld: true
       )
@@ -808,12 +1037,11 @@ public enum CommandCatalog {
       return .init(
         kind: kind,
         path: ["inventory", "list"],
-        summary: "List Inventory objects.",
+        summary: "List object sources in General and World scopes.",
+        longDescription:
+          "List the human-facing object sources. Each entry reports its General or World scope; concrete world instances are shown by `world object list`.",
         fields: [
-          .option("--package", completion: .packageID),
-          .option("--folder", completion: .inventoryFolderID),
-          .flag("--recursive"),
-          .flag("--all"),
+          .flag("--all")
         ]
       )
     case .inventoryShow:
@@ -915,13 +1143,15 @@ public enum CommandCatalog {
       return .init(
         kind: kind,
         path: ["inventory", "deploy"],
-        summary: "Deploy a concrete object copy.",
+        summary: "Install an Inventory object into the selected World.",
+        longDescription:
+          "Install one Human Using object in the selected World. Selecting a General object automatically creates or reuses its World-specific duplicate; selecting a World object installs that exact source. One source can be installed only once in a World. Create an explicit duplicate when you need a separately configured variant.",
         fields: [
           id("inventory-id", .required, completion: .inventoryID),
-          .option("--to", default: .literal("world")),
           .option("--at", default: .literal("0,0")),
           .flag("--auto-adapt"),
-        ]
+        ],
+        requiresSelectedWorld: true
       )
     case .inventoryCopiesList:
       return .init(
@@ -971,16 +1201,19 @@ public enum CommandCatalog {
         fields: [.option("--inventory", completion: .inventoryID)]
       )
     case .inventoryReportsList:
-      return reportListDefinition(kind, operation: "list", summary: "List stored object reports.")
+      return reportListDefinition(
+        kind, operation: "list", summary: "List human notifications in the selected world.")
     case .inventoryReportsShow:
       return .init(
         kind: kind,
-        path: ["inventory", "reports", "show"],
-        summary: "Show one object report.",
-        fields: [id("report-id", .required, completion: .reportID)]
+        path: ["world", "notifications", "show"],
+        aliases: [["inventory", "reports", "show"]],
+        summary: "Show one human notification.",
+        fields: [id("notification-id", .required, completion: .reportID)]
       )
     case .inventoryReportsFollow:
-      return reportListDefinition(kind, operation: "follow", summary: "Follow new object reports.")
+      return reportListDefinition(
+        kind, operation: "follow", summary: "Follow new human notifications.")
     case .inventoryRestockCreate:
       return .init(
         kind: kind,
@@ -1144,11 +1377,12 @@ public enum CommandCatalog {
       return .init(
         kind: kind,
         path: ["world", "object", "list"],
-        summary: "List exact concrete objects in the selected world.",
+        summary: "List installed object Using surfaces in the selected world.",
+        longDescription:
+          "List one entry for each installed object root in the selected world. Concrete children, lifecycle state, and other exact instances appear only when an explicit object filter is supplied.",
         fields: [
           .option("--container", completion: .worldObjectID),
           .option("--type"),
-          .option("--package", completion: .packageID),
           .option("--inventory", completion: .inventoryID),
           .option("--deployment"),
         ]
@@ -1219,13 +1453,18 @@ public enum CommandCatalog {
 
   public static func find(path source: String) -> CommandDefinition? {
     let path = source.split(whereSeparator: { $0.isWhitespace }).map(String.init)
-    return all.first { definition in definition.allPaths.contains(path) }
+    // Lookup is used by help/history/guided submissions, so it must resolve
+    // only the advertised human surface.  The parser deliberately searches
+    // `all` below to retain compatibility with old invocations; keeping that
+    // compatibility in the parser must not make hidden package/folder/
+    // restock commands discoverable here.
+    return canonical.first { definition in definition.path == path }
   }
 
   public static func completions(for source: String, limit: Int) -> [CommandDefinition] {
     let normalized = source.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     return
-      all
+      canonical
       .compactMap { definition -> (Int, CommandDefinition)? in
         let command = definition.command.lowercased()
         if normalized.isEmpty { return (2, definition) }
@@ -1253,8 +1492,10 @@ public enum CommandCatalog {
       "         [--output <auto|human|yaml|json>] [--color <auto|always|never>] <command>",
       "  khoros [global-options] console",
     ]
-    if let leaf = all.first(where: { $0.path == path || $0.aliases.contains(path) }), !path.isEmpty
-    {
+    // Help is a canonical human surface.  Parsing may continue to accept
+    // legacy aliases for compatibility, but asking for help on one must not
+    // silently present a different command as if it were canonical.
+    if let leaf = canonical.first(where: { $0.path == path }), !path.isEmpty {
       lines += ["", "Usage:", "  khoros \(usage(for: leaf))", "", leaf.longDescription]
       if !leaf.fields.isEmpty {
         lines += ["", "Arguments and options:"]
@@ -1284,8 +1525,8 @@ public enum CommandCatalog {
 
     let matching =
       includeAll
-      ? all
-      : all.filter { definition in
+      ? canonical
+      : canonical.filter { definition in
         path.isEmpty || definition.path.starts(with: path)
       }
     if !path.isEmpty, matching.isEmpty {
@@ -1296,8 +1537,10 @@ public enum CommandCatalog {
     }
     lines += ["", path.isEmpty ? "Command groups:" : "Commands:"]
     if path.isEmpty, !includeAll {
-      let standalone = Set(["help", "web", "init", "status", "doctor", "adapters", "console"])
-      let groups = Dictionary(grouping: all, by: { $0.path.first ?? "" })
+      let standalone = Set([
+        "help", "web", "init", "status", "doctor", "data", "adapters", "console",
+      ])
+      let groups = Dictionary(grouping: canonical, by: { $0.path.first ?? "" })
       for group in groups.keys.sorted() {
         let summary =
           standalone.contains(group)
@@ -1327,7 +1570,7 @@ public enum CommandCatalog {
   }
 
   public static func nearestCommands(to source: String, limit: Int = 3) -> [CommandDefinition] {
-    all.sorted {
+    canonical.sorted {
       let left = editDistance(source.lowercased(), $0.command.lowercased())
       let right = editDistance(source.lowercased(), $1.command.lowercased())
       return left == right ? $0.command < $1.command : left < right
@@ -1424,13 +1667,14 @@ public enum CommandCatalog {
   ) -> CommandDefinition {
     .init(
       kind: kind,
-      path: ["inventory", "reports", operation],
+      path: ["world", "notifications", operation],
+      aliases: [["inventory", "reports", operation]],
       summary: summary,
       fields: [
         .option("--inventory", completion: .inventoryID),
         .option("--object", completion: .worldObjectID),
         .option("--type"),
-        .option("--limit", default: .literal("100")),
+        .option("--limit", default: .literal("100"), kind: .integer, control: .numberField),
       ]
     )
   }
@@ -1684,6 +1928,26 @@ public enum CommandParser {
   ) -> (code: String, message: String)? {
     let removed: [([String], String)] = [
       (
+        ["library"],
+        "the direct library command is no longer supported; use the selected Library object's generic `world object action` or `world object view` interface"
+      ),
+      (
+        ["inventory", "package"],
+        "Inventory package commands are no longer a human surface; use `inventory install <object-source>` to add an object, then manage the Inventory source"
+      ),
+      (
+        ["inventory", "create"],
+        "direct Inventory creation from package metadata is no longer supported; use `inventory install <object-source>` to add an object source"
+      ),
+      (
+        ["inventory", "folder"],
+        "Inventory folders are no longer a human surface; select General or a World, then move or duplicate the object between those scopes"
+      ),
+      (
+        ["inventory", "restock"],
+        "inventory restock commands are no longer supported; open the Merchant object's World Using interface through `world object action` or `world object view`"
+      ),
+      (
         "message send".split(separator: " ").map(String.init),
         "message send is no longer supported; use world-object APIs in `world object action`, "
           + "`world object view`, and `world object interface`"
@@ -1716,7 +1980,7 @@ public enum CommandParser {
 
   private static func longestRecognizedPrefix(_ arguments: [String]) -> String {
     var best: [String] = []
-    for definition in CommandCatalog.all {
+    for definition in CommandCatalog.canonical {
       for path in definition.allPaths {
         var matched: [String] = []
         for (supplied, expected) in zip(arguments, path) {

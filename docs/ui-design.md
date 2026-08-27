@@ -7,8 +7,9 @@ Platforms: macOS, Linux, and native Windows
 Runtime authority: ../README.md, design.md, security.md, and the exhaustive
 human command catalog
 View, scope, and command-coverage authority: design-v2.txt
-Current delivery: World, Agent Manager, Inventory, Packages, Templates, Settings,
-and searchable Help are implemented through typed services.
+Current delivery: World, Agent Manager, Inventory, and Templates are the four human
+destinations. Settings is fixed in the sidebar footer and searchable Help is global;
+all are implemented through typed services.
 
 
 1. PRODUCT EXPRESSION
@@ -22,13 +23,12 @@ A selected Inventory source or concrete world object uses
 
 The visible product name is always lowercase mikrokhoros.
 
-The shell presents five app views:
+The shell presents four app views:
 
 1. World
 2. Agent Manager
 3. Inventory
-4. Packages
-5. Templates
+4. Templates
 
 Settings is a fixed global destination in the sidebar footer.
 
@@ -38,8 +38,9 @@ same rules as the CLI.
 
 Only object interfaces are generated from structured contracts. The host owns their
 controls, layout, validation, confirmation, encoding, focus behavior, and service
-calls. Package identity selects data and runtime behavior while the shared contracts
-generate the selected object surface.
+calls. SDK/artifact identity selects data and runtime behavior while the shared
+contracts generate the selected object surface; artifact internals are not a human
+navigation destination.
 
 
 2. COLOR SYSTEM
@@ -156,15 +157,15 @@ Every Google Sans Flex size and weight uses:
 
 3.2 BODY TYPE
 
-Descriptions, explanatory copy, form values, report prose, table prose, notification
-previews, and other reading-heavy content use the native system UI stack:
+Descriptions, explanatory copy, form values, Notification prose, table prose, and
+other reading-heavy content use the native system UI stack:
 
   -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif
 
 
 3.3 MONOSPACE TYPE
 
-Structural paths, coordinates, complete runtime IDs, package identifiers, object
+Structural paths, coordinates, complete runtime IDs, SDK/artifact identifiers, object
 types, CLI commands, raw actions, and structured data use the native cross-platform
 system monospace stack.
 
@@ -195,7 +196,7 @@ Rules:
   actions share the 32px routine height. Every standalone action, pressed toggle,
   dialog, icon, and closed selector trigger is a complete capsule; Project Genie refraction remains
   limited to its designated chrome controls. Repeating sidebar rows, menu items,
-  report rows, tabs, and world cells use flat row or map treatments.
+  Notification rows, tabs, and world cells use flat row or map treatments.
 - The domain search control is a complete capsule. Editable fields and content
   surfaces keep the local-radius treatment unless they are a closed selector trigger.
 - Labels can make a control wider while its height remains fixed.
@@ -373,8 +374,7 @@ Its one anchored menu contains these rows in this order:
 1. World
 2. Agent Manager
 3. Inventory
-4. Packages
-5. Templates
+4. Templates
 
 The current view row uses a checkmark and selected tint. Selecting a row navigates to
 that view and returns focus to the app-view button.
@@ -399,10 +399,8 @@ Agent Manager
   The app-view button is followed by the user-global agent catalog.
 
 Inventory
-  The app-view button is followed by the user-global folder and source tree.
-
-Packages
-  The app-view button is followed by the user-global package catalog.
+  The app-view button is followed by General and then the managed Worlds. Each
+  scope presents a grid of object sources; there is no human folder tree.
 
 Templates
   The app-view button is followed by the trusted template catalog.
@@ -425,18 +423,18 @@ content. The lower edge resolves through spacing and the background surface.
 7.5 DOMAIN CONTENT AND CONTEXTUAL ACTIONS
 
 Each non-World view begins with its own domain browser:
-Agent Manager has identity search and filters; Inventory has its folder/source tree;
-Packages has Available and Installed lists; Templates has trusted definitions; and
-Settings has fixed semantic sections. The selected entity defines the main detail
-region. Search refines that domain’s data only.
+Agent Manager has identity search and filters; Inventory has General and World
+scopes with source grids; Templates has trusted definitions; and Settings has fixed
+semantic sections. The selected entity defines the main detail region. Search refines
+that domain’s data only.
 
 Named contextual controls open compact action surfaces for the selected entity.
 Those surfaces render only the required typed fields, consequence review, result, or
 stream. Fixed choices and exact World selection use custom dropdowns; exact identity
 fields use a custom editable autocomplete list. Credentials are write-only and clear
 after every outcome. Consequential changes render Prepare and explicit Confirm or
-Cancel. Agent controller output is a bounded memory-only transcript; report following
-has Start/Stop; private results have Reveal/Close; and exports use a host-chosen
+Cancel. Agent controller output is a bounded memory-only transcript; Notification
+following has Start/Stop; private results have Reveal/Close; and exports use a host-chosen
 bounded filename with an explicit sensitivity warning.
 
 Searchable Help is the full command reference. It documents scope and routes a user
@@ -519,15 +517,16 @@ The 32px Notifications control contains:
 
 - a bell icon;
 - a non-color unread cue with accessible text; and
-- one line previewing the latest stored human object report in the viewed world.
+- one line previewing the latest stored human Notification in the viewed world.
 
 Overflow is clipped with an ellipsis. The preview uses the system body font.
-Activation opens one anchored world-report popover. Report rows preserve complete
-report, object, Inventory, package, deployment, and world lineage. The popover is
-exact-world scoped. Its unread dot is a boolean derived from that world's stored
-latest-seen marker, and its displayed `N` is computed from the returned bounded
-recent-report slice.
-Selecting a row opens the generic human-management detail for that report and object.
+Activation opens one anchored Notification popover. Notification rows preserve
+complete Notification, object, Inventory, artifact, deployment, and world lineage.
+The popover is exact-world scoped. Its unread dot is a boolean derived from that
+world's stored latest-seen marker, and its displayed `N` is computed from the returned
+bounded recent-Notification slice. Legacy report records, if present in storage, are
+compatibility data only. Selecting a row opens the generic human-management detail
+for that Notification and object.
 
 
 8.4 VIEW CONTROL
@@ -749,54 +748,55 @@ assigned World, where Wallet, Messenger, and object-management interaction lives
 
 10. INVENTORY VIEW
 
-Inventory is the user-global folder and source-object catalog.
-
-Sidebar middle:
-
-- permanent folder tree;
-- source rows;
-- global catalog filters; and
-- source creation entry points.
+Inventory is the user-global source catalog. Its sidebar contains General followed by
+the managed Worlds; each scope renders a grid of object sources. There is no human
+folder tree. A World scope may contain a source moved directly from General (a
+world-direct source) or a source created through Duplicate. The human operation is
+Duplicate; “fork” is internal provenance only.
 
 Source detail:
 
 - exact Inventory ID and revision;
-- package ID, version, and content hash;
-- folder and fork provenance;
-- optional exact-world binding;
+- SDK/artifact identity and retained content metadata;
+- duplicate/template provenance and optional exact-World binding;
+- General-inherited or locally overridden field state;
 - readiness and missing requirements;
-- declared configuration and credential-field presence;
+- declared Config fields and credential presence;
 - requested and granted capabilities;
 - runtime-owned base management data; and
-- declared fields, actions, views, and report contracts.
+- declared fields, actions, views, and Notification metadata.
 
-Copies, listeners, reports, and restock rules appear inside a World activity section
-labelled with one locally chosen exact world. An exact-world action collects its
-target in that section or in its compact action surface. A world-bound fork fixes
-the eligible target to its binding.
+Config belongs only to Inventory. Forms open with the persisted/effective current
+value, and the first interactive completion option is `Keep current value`; leaving a
+field unchanged is not a reset. “Use from General” clears a World override. A General
+source selected for an Install in World operation is automatically reused or prepared
+as the one ordinary World source; another variant requires Duplicate.
 
-Source, folder, configuration, credential, capability, action, view, fork,
-deployment, copy, listener, report, and restock commands use the shared command
-catalog and typed services.
+Using belongs only to a selected World object. Marketplace starts empty and its World
+Using interface sets price, target stock, and lifetime total cap for concrete,
+world-local stock, with immediate deficit refill when possible. Exhaustion is a human
+Notification. Internal package/restock compatibility records never become Inventory
+navigation.
+
+Install in World and World Using changes that span Inventory and a World are
+host-mediated product transactions: both sides commit together or the action returns
+a recoverable error. The browser does not show an internal source or stock rule as
+successful before that transaction commits.
 
 
-11. PACKAGES VIEW
+11. INTERNAL SDK ARTIFACTS
 
-Packages is the user-global package catalog.
+SDK/package artifacts, retained bytes, and package identifiers are internal
+runtime/compatibility material supporting Inventory validation, trusted template
+lineage, and runtime management. They are not a human Web destination and do not
+produce a Packages page, package filters, or a folder tree. Artifact identity,
+version, content hash, and retention may appear as bounded
+lineage or diagnostic metadata when needed.
 
-Sidebar middle:
-
-- Available packages;
-- Installed packages; and
-- package filters.
-
-Package detail includes package identity, semantic version, display name, summary,
-runtime, requested capabilities, installation state, management field/action/view
-counts, and retained usage. Retained versions additionally show their content hash
-and installed timestamp.
-
-Install, inspect, and remove actions preserve CLI validation, built-in package
-selection or browser-safe HTTPS acquisition, retention semantics, and confirmation.
+Legacy package commands and restock records may remain parseable for compatibility or
+migration, but they are not current navigation. Human interaction is through an
+Inventory source's Config, Install in World, Duplicate, or a World object's Using
+interface.
 
 
 12. TEMPLATES VIEW
@@ -821,8 +821,9 @@ Main header:
 Template content:
   One Objects heading.
   One substantial rounded table surface.
-  Columns for Object, Package, and Placement.
-  Every root and package-owned object appears as its own row.
+  Columns for Object, SDK/artifact lineage, and Placement.
+  Every root and artifact-owned object appears as its own row; artifact identity is
+  lineage metadata, not a separate human destination.
   Each declaration uses the neutral Phosphor Cube; it does not fabricate an object
   identity before instantiation.
   Explanatory template sentence below the table.
@@ -834,12 +835,22 @@ Title
   default-khoros
 
 Identifier
-  default-khoros@1.0.0
+  default-khoros@1.1.0
+
+Compatibility identity
+  The exact legacy template hash is
+  `49b2abe3c8bd7337cfcd3c4593495a3c8115a87cab3122b227db9984e3b87adc`; the exact
+  retained Marketplace 1.0 artifact hash is
+  `7a0109fc0c7a207c113f0edc13693b16fd08f617e55791602c2472d5ef14c8d5`.
+  Legacy worlds keep their existing lineage and receive only the trusted current
+  management overlay. Missing legacy bytes surface
+  `world_template.migration_artifact_missing`; current 1.1 bytes are never used as
+  a substitute.
 
 Summary
   Trusted host template · 9 objects
 
-Object                Package                           Placement
+Object                SDK/artifact                      Placement
 --------------------  --------------------------------  ----------------------------
 Athena                org.mikrokhoros.athena            world (0,-2)
 Objective Board       org.mikrokhoros.objective-board   world (1,-2)
@@ -852,8 +863,12 @@ Marketplace           org.mikrokhoros.marketplace       world (0,2)
 Merchant              org.mikrokhoros.marketplace       Marketplace (0,0)
 
 Footer copy
-  Applying this template creates the canonical Inventory sources and deploys the
-  five facilities to the chosen world.
+  Applying this template creates the canonical Inventory sources and installs the
+  five facilities, including the current Marketplace 1.1.0 artifact, in the chosen
+  World. Exact default-khoros@1.0.0 lineage and the
+  legacy Marketplace artifact remain hidden compatibility state; the trusted
+  management overlay never substitutes current bytes, and a missing legacy artifact
+  surfaces `world_template.migration_artifact_missing`.
 
 
 12.2 TEMPLATE ACTIONS
@@ -887,7 +902,7 @@ At 1536 by 1024:
   preserving the main workspace minimum;
 - the wordmark and sidebar toggle sit in one tight top row;
 - the Templates app-view button sits directly below;
-- its anchored menu aligns to the trigger and shows the five app views;
+- its anchored menu aligns to the trigger and shows the four app views;
 - the Templates section and selected default-khoros row begin the scrollable middle;
 - Settings remains fixed near the bottom edge;
 - template title and metadata align to the main content column;
@@ -914,44 +929,52 @@ text.
 
 14. GENERIC OBJECT HUMAN INTERFACE
 
-Every selected Inventory source and selected concrete world object uses one host-
+Every selected Inventory source and selected concrete World object uses one host-
 owned interface shell. The selected entity supplies structured management metadata
-and values.
+and persisted/effective current values.
 
 The shell includes:
 
 - deterministic identity symbol;
 - display name and exact object type;
-- complete Inventory or world-object ID;
+- complete Inventory or World-object ID;
 - scope and revision;
-- package, source, deployment, and template lineage;
+- SDK/artifact, source, deployment, and template lineage;
 - runtime-owned base details;
 - declared configuration fields;
 - declared actions;
 - declared views; and
-- declared report definitions and results.
+- declared Notification metadata and results.
 
 Navigation is generated from available content:
 
 - Overview is always present.
-- Configuration appears for declared non-secret fields.
+- Config appears only for a selected Inventory source and contains its typed source
+  settings. It is not a World-object tab.
+- Using appears only for a selected World object and contains its world-local
+  actions/views. It is not an Inventory tab.
 - Credentials appears for declared secret fields and exposes presence and usability.
 - Capabilities appears for requested capabilities.
 - Declared views render from their stable ID, summary, scope, and typed result.
 - Declared actions render from their stable ID, summary, scope, typed inputs,
   mutation behavior, capabilities, and typed result.
-- Copies, listening, reports, deployment, and restock appear when the runtime-owned
-  base interface exposes them.
+- World-local deployment, listening, and Notifications appear when the runtime-owned
+  base interface exposes them. Legacy restock records are compatibility state, not a
+  human navigation tab.
 
 Supported field controls:
 
 Type       Host control
 ---------  --------------------------------
-text       Bounded text field
+text       Bounded single-line text field
+text-area  Bounded multiline text field
 integer    Bounded integer field
 decimal    Bounded decimal field
 boolean    Switch
-choice     Custom dropdown
+choice     Custom dropdown/autocomplete
+list       Bounded repeated-value list
+navigation Bounded navigation selector
+object     Bounded object selector with dynamic completion
 url        Validated URL field
 path       CLI-only contract row; browser supplies no host filesystem value
 secret     Write-only secure field
@@ -961,15 +984,17 @@ all of its actions and views remain visible with `CLI only` status and have no
 browser execution control. A view sourced from configuration is also CLI only. The
 path field itself has no browser set or unset control.
 
-Inventory scope changes one source revision. World scope changes one exact concrete
-instance revision. Both scopes render the action in each applicable selected
-interface.
+Inventory Config changes one source revision. World Using changes one exact concrete
+instance or World-Using revision. Both scopes render the action only in the applicable
+selected interface. Every form opens with the persisted/effective current value; the
+first interactive completion choice is `Keep current value`, and leaving a field
+unchanged never silently resets it.
 
 The interface opens as a substantial centered surface with a 32px outer radius.
 Its navigation and content use spacing, alignment, local tonal shifts, and blur.
 Buttons and selectable navigation rows remain 32px high.
 
-Package content supplies bounded structured data. The host supplies reusable visual
+SDK artifacts supply bounded structured data. The host supplies reusable visual
 primitives and encodes content as inert text and typed values.
 
 
@@ -984,14 +1009,15 @@ primitives and encodes content as inert text and typed values.
 - Mutations preserve locking, transaction, confirmation, capability, credential,
   cancellation, and revalidation boundaries.
 - Errors render stable code, bounded detail, and runtime-authored recovery guidance.
-- Reports, package metadata, object metadata, remote results, and persisted content
-  render as untrusted structured data.
+- Notifications, SDK/artifact metadata, object metadata, remote results, and
+  persisted content render as untrusted structured data. Legacy report records are
+  compatibility data only.
 - Secret fields expose collection, replacement, clearing, presence, and usability;
   values remain write-only.
-- Live report following streams through the host and keeps the same exact-world
+- Live Notification following streams through the host and keeps the same exact-world
   scope as the command.
 - Browser-local presentation preferences contain only bounded exact-world pin IDs,
-  latest-seen report IDs, My-view state, and last inspector tabs. They are validated
+  latest-seen Notification IDs, My-view state, and last inspector tabs. They are validated
   hints and never product state or authorization input.
 
 
@@ -1030,8 +1056,8 @@ Platform host
 17. ACCEPTANCE CRITERIA
 
 - The shell has one app-view button and one custom dropdown menu.
-- The menu contains World, Agent Manager, Inventory, Packages, and Templates.
-- All five rows are enabled; Settings and searchable Help remain fixed global
+- The menu contains World, Agent Manager, Inventory, and Templates.
+- All four rows are enabled; Settings and searchable Help remain fixed global
   destinations.
 - Help is the searchable full command reference. Contextual controls bind relevant
   commands to selected domain entities without replacing any view with a generated
@@ -1044,7 +1070,7 @@ Platform host
 - Settings remains fixed while the sidebar middle scrolls.
 - Every routine interactive target retains the 32px height. Only designated
   standalone controls use the `--pill-radius` Project Genie capsule; repeating navigation,
-  menu, report, and tab rows remain flat.
+  menu, Notification, and tab rows remain flat.
 - Header and footer chrome stays tight to the viewport edges.
 - The sidebar edge uses a warm blur and fade treatment.
 - World shows a CLI structural path, Notifications, and View in one compact header.
@@ -1076,12 +1102,14 @@ Platform host
   order. `All X agents` appears at three or more agents, has no trailing count badge,
   and expands all active agents inline with the same row treatment.
 - Agent selection focuses and follows that agent in the world only by explicit action.
-- Templates renders default-khoros@1.0.0 with all nine object, package, and placement
-  definitions.
+- Templates renders current default-khoros@1.1.0 with all nine object, artifact-lineage,
+  and placement definitions. Exact default-khoros@1.0.0 and the legacy Marketplace
+  artifact remain hidden compatibility lineage; a missing trusted artifact surfaces
+  `world_template.migration_artifact_missing` rather than substituting current bytes.
 - Template status and application collect their exact world within the action.
 - Object interfaces derive from ObjectManagementInterface and the runtime-owned base
   interface.
-- Agent Manager, Inventory, Packages, Templates, and Settings render their typed
+- Agent Manager, Inventory, Templates, and Settings render their typed
   domain projections before any action is chosen. Agent equipment links open exact
   object interfaces; Wallet, Messenger, and object-management features remain with
   their selected objects.

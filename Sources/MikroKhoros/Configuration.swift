@@ -116,12 +116,12 @@ public enum RuntimeLimitKey: String, CaseIterable, Codable, Sendable {
     case .maximumModelContextCharacters: "maximum-model-context-characters"
     case .maximumBroadcastEventsPerRequest: "maximum-broadcast-events-per-request"
     case .minimumProtectedVerbatimWords: "minimum-protected-verbatim-words"
-    case .maximumPackageBytes: "maximum-package-bytes"
+    case .maximumPackageBytes: "maximum-object-source-bytes"
     case .maximumAgentStoreBytes: "maximum-agent-store-bytes"
     case .maximumInventoryBytes: "maximum-inventory-bytes"
     case .maximumWorldBytes: "maximum-world-bytes"
-    case .maximumReportBytes: "maximum-report-bytes"
-    case .maximumRetainedReports: "maximum-retained-reports"
+    case .maximumReportBytes: "maximum-notification-bytes"
+    case .maximumRetainedReports: "maximum-retained-notifications"
     case .maximumConsoleHistoryBytes: "maximum-console-history-bytes"
     case .maximumInventoryFolders: "maximum-inventory-folders"
     case .maximumObjectInvocationDepth: "maximum-object-invocation-depth"
@@ -141,6 +141,19 @@ public enum RuntimeLimitKey: String, CaseIterable, Codable, Sendable {
     if normalized == "maximumWorkspaceBytes" || normalized == "maximum-workspace-bytes" {
       self = .maximumWorldBytes
       return
+    }
+    switch normalized {
+    case "maximum-package-bytes":
+      self = .maximumPackageBytes
+      return
+    case "maximum-report-bytes":
+      self = .maximumReportBytes
+      return
+    case "maximum-retained-reports":
+      self = .maximumRetainedReports
+      return
+    default:
+      break
     }
     guard
       let key = Self.allCases.first(where: {

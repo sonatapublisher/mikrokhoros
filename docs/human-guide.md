@@ -13,7 +13,7 @@ different product layers relate, or which surface is appropriate for a task.
 | Need | Best document |
 | --- | --- |
 | A product overview and current scope | [Repository README](../README.md) |
-| A repeatable first-world, package, tool, or host-folder exercise | [Hands-on tours](tours/README.md) |
+| A repeatable first-world, object-source, tool, or host-folder exercise | [Hands-on tours](tours/README.md) |
 | Exact command paths, arguments, and options | [Generated CLI reference](cli-reference.md) |
 | Object-package and adapter development | [Object SDK guide](object-sdk.md) |
 | Normative runtime behavior and persistence rules | [Canonical design](design.md) |
@@ -22,7 +22,7 @@ different product layers relate, or which surface is appropriate for a task.
 
 The CLI and `khoros web` are complete local human interfaces over the same native
 service and runtime layers. The browser is organized around the product
-domains: World, Agent Manager, Inventory, Packages, Templates, and fixed Settings.
+domains: World, Agent Manager, Inventory, Templates, and fixed Settings.
 Searchable Help contains the full command reference, while contextual action sheets
 run the exact operation selected from a domain view. The Hall, cross-world
 networking, network Wallets, external settlement, and blockchain consensus are
@@ -33,26 +33,28 @@ outside both local interfaces.
 mikrokhoros keeps the human administrative surface separate from the world-facing
 agent surface:
 
-- A human owns and administers user-global agents, packages, Inventory sources,
-  credentials, configuration, worlds, reports, and template setup.
+- A human administers user-global agents, Inventory object sources, credentials,
+  configuration, worlds, Notifications, and template setup.
 - A world is an independent persistence boundary containing concrete agents and
   objects. Ordinary worlds are bare infinite containers.
 - An attached LLM supplies the cognition of one registered agent. It proposes only
   bounded in-world actions; it cannot select another world, grant a capability, use
   the human-management surface, or authorize an external effect.
-- An Object SDK produces a versioned object package. Installing the package makes it
-  available to create user-owned Inventory sources. An Inventory source can deploy
-  independent concrete world objects or create future restock copies.
+- An Object SDK produces a versioned object implementation. Installing an object
+  adds its source to Inventory General. General sources can be used in a World,
+  which creates one world-scoped duplicate when needed; an explicit **Duplicate**
+  action is the only ordinary way to create another independently configurable
+  source for that World.
 
 An Inventory source is outside every world. It has configuration, credential-version
-handles, capability grants, management actions and views, a revision, and optional
-folder/world-binding metadata. It does not have a coordinate, possession state,
+handles, capability grants, management actions and views, a revision, and either
+General or exact-World scope. It does not have a coordinate, possession state,
 durability use, pickup lock, listener, or agent-facing function surface. Those belong
 only to concrete world objects.
 
-Every deployment captures immutable package content, the source revision, deployable
+Every deployment captures immutable implementation content, the source revision, deployable
 configuration, credential-version handles, capability grants, initial state,
-durability, locks, and runtime-issued identities for the root and package-owned
+durability, locks, and runtime-issued identities for the root and implementation-owned
 children. Changing an Inventory source affects future copies; existing world objects
 retain their captured state.
 
@@ -64,10 +66,10 @@ unique runtime-ID prefix of at least four characters, or a unique case-insensiti
 exact name within its selected scope. Ambiguity returns bounded candidates and does
 not mutate state.
 
-Agents, installed packages, Inventory sources, credential versions, and the saved
+Agents, installed object implementations, Inventory sources, credential versions, and the saved
 current-world pointer are user-global. A `--world` selection lasts for a single
 command; changing the saved pointer is an explicit world-management operation.
-World objects, their containment, occupancy, reports, Wallet records, and model
+World objects, their containment, occupancy, Notifications, Wallet records, and model
 histories remain world-local.
 
 ### Human administration and agent action
@@ -78,7 +80,7 @@ agent inside that agent's assigned world. Neither surface expands into an
 operating-system shell.
 
 The human can inspect exact world objects and use their declared administrative
-interfaces. Agent-facing functions are separately mediated. Package lineage, a type
+interfaces. Agent-facing functions are separately mediated. Implementation lineage, a type
 name, a coordinate, or a selector prefix never confers authority by itself.
 
 ## Installation and first path
@@ -96,10 +98,10 @@ Once the executable is available, begin with
 isolated `MIKROKHOROS_HOME` for its examples, so it does not alter your ordinary
 product data. Keep that environment value for all four tours.
 
-For a normal local setup, `khoros init` creates a complete `default-khoros` setup
+For a normal local setup, `khoros init` creates a complete `default-khoros@1.1.0` setup
 without a wizard, confirmation, provider request, credential prompt, or AI profile.
-It creates configuration when absent, installs the five facility packages, creates
-their canonical sources under `/Templates/default-khoros`, creates a world named
+It creates configuration when absent, retains the five trusted facility
+implementations internally, creates their canonical Inventory sources, creates a world named
 `default-khoros`, applies the template, and adds an unprofiled `agent` at root
 `(0,0)`. Repeating the command repairs recognized missing template pieces and
 otherwise makes no change.
@@ -116,21 +118,25 @@ one exact custom port or `--available-port` to let the operating system select a
 available port atomically. The two port options are mutually exclusive, and an exact
 port never falls back silently.
 
-The command prints one short-lived local URL; open that exact URL in a browser and
-keep the command running. Use `khoros --world <selector> web` to choose an initial
-world without changing the saved current-world pointer. `web` accepts `--config` and
+The command prints one plain local endpoint such as
+`127.0.0.1:47567/`; open that exact endpoint in a browser and keep the
+command running. Use `khoros --world <selector> web` to choose an initial world
+without changing the saved current-world pointer. `web` accepts `--config` and
 `--world`, but not `--output` or `--color`; mikrokhoros Web owns its browser
-presentation. Do not replace `127.0.0.1` with `localhost` or change the bound port;
-the host rejects alternate and forwarded authorities. Ctrl-C requests a graceful
-stop: the listener closes, active finite work is drained for a bounded interval, and
-the command exits after owned resources are released. Wait for the command to exit
+presentation. There is no bootstrap token, launch fragment, browser session, or
+cookie: reload the endpoint, bookmark a deep link, or open it in another tab,
+window, or browser profile whenever needed. Do not replace `127.0.0.1` with
+`localhost`, change the bound port, or use a forwarded authority; the host requires
+the exact printed Host and same-origin Origin. Ctrl-C requests a graceful stop: the
+listener closes, active finite work is drained for a bounded interval, and the
+command exits after owned resources are released. Wait for the command to exit
 before starting the same exact port again.
 
 When an exact port is occupied, a listener that identifies as mikrokhoros Web means
-another terminal already owns that address; use its printed launch URL or start a
-separate host with `--port` or `--available-port`. An unknown local listener requires
-a different port. The marker is bounded diagnostic guidance, not authentication or
-permission to attach to another process.
+another local process already owns that address; do not attach to it or treat its
+marker as permission. Start a separate host with `--port` or `--available-port`.
+An unknown local listener likewise requires a different port. The marker is bounded
+diagnostic guidance only.
 
 The fixed-port host deliberately does not enable cross-process socket address reuse.
 If a process was interrupted while the operating system is still releasing the exact
@@ -138,23 +144,30 @@ port, the command retries that same port for a bounded interval and reports
 `web.port_releasing` when no listener can be confirmed but the address is not ready.
 Wait briefly and retry, or use `--available-port` when a different port is acceptable.
 The command never silently changes a stable or explicit port. `web.port_unavailable`
-means the probe confirmed an existing local listener; use that listener's printed
-launch URL only when it is your own host.
+means the probe confirmed an existing local listener; never reuse that listener or
+infer permission from its marker. The fixed-port host deliberately does not enable
+cross-process socket address reuse. If a process was interrupted while the
+operating system is still releasing the exact port, the command retries that same
+port for a bounded interval and reports `web.port_releasing`; wait briefly and
+retry, or use `--available-port` when a different port is acceptable.
 
-Launch fragments are one-time values with a short lifetime. After restarting the
-host, use the newest complete URL. If the browser says the launch link was expired
-or already used, stop the old host and rerun `khoros web`; opening a route directly
-cannot create a session. A session is kept only in the browser's in-memory cookie
-and ends when the host is restarted or the session lifetime expires.
+The Web boundary is intentionally trusted for local development and single-user
+operation: any local process that can reach the loopback listener can make the same
+requests as the browser. Never proxy, forward, tunnel, or expose it beyond the local
+machine. Exact Host and same-origin Origin checks prevent accidental alternate
+authorities and cross-origin browser requests, but they are not a secret or a remote
+authentication boundary. One-shot confirmation plan IDs and authority/fingerprint
+checks protect individual mutations against replay; they are internal command
+controls, not Web access credentials.
 
-Web failures are intentionally separated. A global session or host message means
-the browser must obtain a new session or restart the local host. A view-specific
-“could not load” message means an authenticated projection returned a bounded
-operational error; use that view's Retry action and include its request ID if you
-report the issue. A malformed response or incompatible installed Web asset is a
-contract error and should be repaired by reinstalling the matching executable and
-resource bundles. The browser never displays raw paths, persisted product values,
-tokens, cookies, or platform error details.
+Web failures are intentionally separated. A host-offline message means the local
+command is no longer running and should be restarted. A view-specific “could not
+load” message means that projection returned a bounded operational error; use that
+view's Retry action and include its request ID if you report the issue. A malformed
+response or incompatible installed Web asset is a contract error and should be
+repaired by reinstalling the matching executable and resource bundles. The browser
+never displays raw paths, persisted product values, browser credentials, or platform
+error details.
 
 `khoros doctor` reports the bundled Web resources as `compatible`, `missing`,
 `incomplete`, `mismatch`, or `unavailable`, together with the supported contract
@@ -166,7 +179,7 @@ readiness.
 
 The World page reads the same canonical product state as the CLI. It can switch the
 route-local world, focus and follow agents, pan or zoom the map, inspect cells, open
-nested containers, review human object reports, keep local pinned shortcuts, and
+nested containers, review human Notifications, keep local pinned shortcuts, and
 render the selected exact world object's `ObjectManagementInterface`. The World menu
 always ends with `Create new world`; it opens a compact form that commits a bare
 world, makes it current, and opens its exact route. Add agent places one existing
@@ -176,7 +189,7 @@ and output are limited to the commands allowed there. Searchable Help remains th
 full command reference; domain actions open from their relevant page or selected
 entity.
 
-Use the app-view dropdown for Agent Manager, Inventory, Packages, and Templates.
+Use the app-view dropdown for Agent Manager, Inventory, and Templates.
 Settings is the fixed sidebar-footer control:
 
 - **Agent Manager** creates and inspects identities, configuration, profiles,
@@ -186,33 +199,35 @@ Settings is the fixed sidebar-footer control:
   without receiving a fabricated world coordinate. Retry is shown only when an
   active agent with a profile has a positive safe pending-work count; the page never
   exposes the content of that queued work.
-- **Inventory** manages folders and sources. Selecting one exact source opens its
-  typed `ObjectManagementInterface` for declared fields, actions, views, and report
-  contracts. Its host controls show field type, requirements, deployability, safe
-  defaults, choices, and limits; action inputs retain declared order, type, safe
-  defaults, choices, capability requirements, scope, and structured result shape.
+- **Inventory** has a **General** section followed by one section for each World.
+  Its content area is a grid of object sources. Selecting a source opens its typed
+  **Config** interface: declared fields, actions, views, and Notification contracts.
+  Saved or effective values are loaded into every field when the form opens. General
+  values remain live for untouched fields in a World duplicate; a locally changed
+  field stays local until **Use from General** is selected. Its host controls show
+  field type, requirements, deployability, current value, choices, and limits;
+  action inputs retain declared order, type, choices, capability requirements,
+  scope, and structured result shape.
   If the selected contract declares a filesystem-path field or path-typed action
   input, its actions and views remain visible as `CLI only` contract metadata;
   configuration-backed views are also CLI-only. The browser cannot set or unset a
   host path, and browser mutation results show configuration-key presence rather
   than values.
-  Deployment, reports, restocking, capabilities, and credentials remain source-level
-  actions. The source detail shows readiness requirements, exact source/fork/template
-  provenance, and exact world binding without revealing source configuration or
-  credential values. An exact target World appears only inside an action that needs
-  one.
-- **Packages** presents available, installed, and retained package records with
-  identity/version, runtime, requested capabilities, installation state, retained
-  content hash/time where applicable, source counts, and management counts. Its
-  install control is labelled **Trusted package source** and accepts only an exact
-  `builtin:<catalog-name>` source or an HTTPS URL.
-- **Templates** presents every available root and owned-object placement as Object,
-  Package, and Placement rows. Placement names the parent space and requested
+  Capabilities and credentials remain source-level Config actions. **Using** is not
+  an Inventory tab: it appears only on the installed object in its World. Choosing a
+  General source from a World Using action installs/reuses its exact world duplicate
+  automatically and shows an informational line instead of another confirmation.
+  The source detail shows readiness requirements, source origin, and exact World
+  scope without revealing secret values.
+- **Templates** presents every available root and owned-object placement as Object
+  and Placement rows. Placement names the parent space and requested
   coordinate when declared; trusted `default-khoros` currently has nine rows. Status
   and application collect an exact World inside their action, Create World is in the
   compact overflow menu, and the view has no persistent World picker.
-- **Settings** handles setup, status, configuration, diagnostics, adapters, and the
-  finite web-host status projection.
+- **Settings** handles setup, status, configuration, adapters, the finite web-host
+  status projection, and the destructive product-data reset. Reset names the exact
+  product root, requires two confirmations, and keeps the second confirmation locked
+  for about five seconds before it can run.
 
 The browser uses native domain projections and contextual action sheets. A generic
 mapping is reserved for a selected exact Inventory source or selected exact world
@@ -220,8 +235,8 @@ object through its declared `ObjectManagementInterface`; it is not a replacement
 mikrokhoros Web domain pages. Exact-ID inputs offer bounded completion.
 Consequential actions require a prepare/review/confirm step; prepared plans expire
 and can be used once. Credential values are write-only and cleared after submission.
-Private world inspection requires explicit reveal, export is a download, and report
-follow has explicit Start/Stop. Output is inert text and remains in page memory unless
+Private world inspection requires explicit reveal, export is a download, and
+Notification follow has explicit Start/Stop. Output is inert text and remains in page memory unless
 the selected action itself persists canonical product state.
 
 ## Worlds, templates, and agents
@@ -229,28 +244,36 @@ the selected action itself persists canonical product state.
 ### Bare worlds and the trusted template
 
 Creating a world produces a bare infinite world unless the exact trusted
-`default-khoros` template is selected. The template is a host-owned composition of
+`default-khoros@1.1.0` template is selected. The template is a host-owned composition of
 five independent canonical Inventory sources. Its Templates view shows every
 concrete definition directly:
 
-| Object | Package | Placement |
-| --- | --- | --- |
-| Athena | `org.mikrokhoros.athena` | world `(0,-2)` |
-| Objective Board | `org.mikrokhoros.objective-board` | world `(1,-2)` |
-| Objective Index | `org.mikrokhoros.objective-board` | Objective Board `(0,0)` |
-| Library | `org.mikrokhoros.library` | world `(-2,2)` |
-| Library Catalog | `org.mikrokhoros.library` | Library `(0,0)` |
-| Warehouse | `org.mikrokhoros.warehouse` | world `(2,2)` |
-| Warehouse Directory | `org.mikrokhoros.warehouse` | Warehouse `(1,0)` |
-| Marketplace | `org.mikrokhoros.marketplace` | world `(0,2)` |
-| Merchant | `org.mikrokhoros.marketplace` | Marketplace `(0,0)` |
+| Object | Placement |
+| --- | --- |
+| Athena | world `(0,-2)` |
+| Objective Board | world `(1,-2)` |
+| Objective Index | Objective Board `(0,0)` |
+| Library | world `(-2,2)` |
+| Library Catalog | Library `(0,0)` |
+| Warehouse | world `(2,2)` |
+| Warehouse Directory | Warehouse `(1,0)` |
+| Marketplace | world `(0,2)` |
+| Merchant | Marketplace `(0,0)` |
 
 The facilities are authorized by exact template lineage, never by mutable names,
-coordinates, types, or package metadata. Applying the same healthy template is
+coordinates, types, or implementation metadata. Applying the same healthy template is
 idempotent. An explicit template application can present one aggregate confirmation
-when it needs packages, the template folder, or canonical sources; its dry-run mode
+when it needs internal implementation artifacts, the template folder, or canonical
+sources; its dry-run mode
 shows the planned changes. Required locations are exact unless a supported
 `--auto-adapt` option is selected.
+
+Existing `default-khoros@1.0.0` worlds keep their exact legacy template and
+Marketplace implementation. The host may expose the current Marketplace Using
+controls through a trusted overlay without replacing the old artifact or creating
+another facility. If that hidden legacy artifact is missing, the operation stops
+with `world_template.migration_artifact_missing` instead of silently installing the
+current implementation under the old identity.
 
 Template facilities are independent from agent equipment. Removing or re-entering an
 agent does not turn the agent's backpack, Wallet, or holdings into template state.
@@ -262,8 +285,8 @@ For the normative template, repair, and lineage contract, read
 Worlds are independent storage boundaries. Creating one makes it current. A temporary
 `--world` selection applies to one command; a world-management command changes the
 saved current-world pointer. Deleting a world removes only its concrete state:
-user-level packages, Inventory sources, credentials still retained elsewhere, and
-agent identities remain.
+retained implementation artifacts, Inventory sources, credentials, and agent
+identities remain user-global.
 
 Creating an agent identity, placing it in a world, and attaching an AI profile are
 separate operations. An agent identity initially lives in the user-level agent
@@ -349,14 +372,14 @@ run operating-system shell syntax.
 
 Interactive terminals receive concise human output; redirected stdout receives
 canonical YAML. Choose `--output human`, `--output yaml`, or `--output json` when a
-script or report consumer needs a stable representation. ANSI colour has a separate
+script or data consumer needs a stable representation. ANSI colour has a separate
 `--color auto|always|never` policy. YAML and JSON never contain ANSI; `NO_COLOR`,
 `FORCE_COLOR`, and `TERM=dumb` affect automatic presentation. The
 `presentation.unicode` setting selects automatic, Unicode, or ASCII-only human
-glyphs. Streaming reports emit one YAML document per event or NDJSON with JSON
+glyphs. Streaming event output emits one YAML document per event or NDJSON with JSON
 output.
 
-Use complete IDs whenever a particular object, Wallet, deployment, or report matters.
+Use complete IDs whenever a particular object, Wallet, deployment, or Notification matters.
 Unique names and bounded prefixes are convenience selectors only; exact resolution
 happens before authority or persistence checks. Consult the
 [CLI reference](cli-reference.md) for each command's selected scope and options.
@@ -390,40 +413,43 @@ prefix, warns about excess lines, stops at its first error, and returns an order
 YAML-compatible event stream. This language is intentionally not a general purpose
 command shell. Its full protocol is [design `15`](design.md#15-agent-request-and-action-protocol).
 
-## Packages, Inventory, and world objects
+## Inventory object sources and world objects
 
-### From package to independent copy
+### One implementation, one human interface
 
-`ObjectPackageManifest` is the one portable package format. It records a package ID
-and version, install policy, supported runtime, initial object data, optional
-package-owned child graph, agent-facing functions, requested capabilities, typed
-human fields and action inputs, views, and bounded report contracts.
+`ObjectPackageManifest` is the one portable implementation format. It records an
+implementation ID and version, install policy, supported runtime, initial object
+data, optional implementation-owned child graph, agent-facing functions, requested
+capabilities, typed human fields and action inputs, views, and bounded Notification
+contracts.
 
 The installed CLI supports the closed declarative runtime. Declarative actions can
-read and mutate bounded JSON state, return values, and emit declared reports. They
+read and mutate bounded JSON state, return values, and emit declared Notifications. They
 cannot import code or directly access the operating-system shell, filesystem, or
 network. Trusted native Swift objects are compiled and registered by a host.
-JavaScript packages remain unavailable until a sandboxed adapter exists.
+JavaScript implementations remain unavailable until a sandboxed adapter exists.
 
-The normal lifecycle is:
+The implementation format is a developer/runtime detail. The normal human lifecycle is:
 
-1. In mikrokhoros Web, install a package from **Trusted package source** using
-   an exact available `builtin:<catalog-name>` source or an HTTPS URL, then create or
-   inspect its Inventory source. The CLI's `inventory install` command separately
-   accepts its documented path-or-URL input.
-2. Configure typed fields, create credential versions through a write-only input
-   path, and grant only the requested capabilities that you intend to allow.
-3. Check readiness, then deploy an independent world copy to an exact destination or
-   a supported adaptive location.
-4. Use the source's management actions and views for source-level work, and use
-   exact world-object administration for a deployed copy.
+1. Add an object source to Inventory General from an available built-in source or an
+   HTTPS source. The implementation record and bytes are retained internally; there
+   is no Packages page or package-management step in the normal interface.
+2. Open **Config** in Inventory, configure typed fields, create credential versions
+   through a write-only input, and grant only the requested capabilities you intend
+   to allow. Reopening a form shows its saved or effective current values.
+3. Use the object in one exact World. The normal action reuses the existing
+   General-derived source for that World or creates it once. Choose **Duplicate** only
+   when you deliberately need another independently configurable variant.
+4. Open **Using** from the installed World object for world-local work. Its fields,
+   actions, navigation, lists, autocomplete choices, and views come from the same
+   typed Object SDK declaration used by the CLI.
 
 For a complete, reproducible version of this workflow, take
-[Tour 2: Install and deploy an object package](tours/02-object-package.md). The
+[Tour 2: Add and use an object source](tours/02-object-package.md). The
 generated [CLI reference](cli-reference.md) owns the exact install, configure,
 secret, capability, action, view, deploy, copy-listing, and copy-inspection syntax.
 
-### Credentials, capabilities, and source organization
+### Credentials, capabilities, and General inheritance
 
 Credentials are immutable version handles. The human supplies secret values through
 hidden input, stdin, or an explicitly selected environment variable; the runtime
@@ -432,19 +458,24 @@ human output. Source configuration, credential changes, and capability grants af
 future deployments by incrementing the source revision; existing copies retain their
 captured revision.
 
-Inventory folders organize sources for the human. They never become world containers.
-A world-bound source fork copies ordinary configuration, management state, and grants
-from its parent, has its own revision, records the exact parent source ID, parent
-revision, and fork time, omits credential handles, and can deploy or restock only in
-its exact bound world. The source detail independently reports every missing required
-configuration field, credential field, and requested capability; readiness is checked
-again immediately before deployment or restocking. Moving an Inventory source between
-folders does not change its existing world copies.
+The Inventory sidebar organizes sources only as General and exact Worlds. A World
+source may have been moved from General or created as a General-derived duplicate.
+Only the General-derived duplicate records parent provenance and can inherit values;
+it creates concrete objects only inside that World. Untouched configuration and
+secret fields use the current General value; locally overridden fields remain
+independent. **Use from General** removes the local override for one field and resumes
+inheritance. The source detail independently
+reports every missing required configuration field, credential field, and requested
+capability; readiness is checked again immediately before world use. Moving a source
+between General and a World preserves its identity and effective data. If a General
+source still has dependent World duplicates, the move previews all affected World
+objects and Using data, then requires two confirmations before deleting those
+duplicates and completing the move.
 
 ### Live host folders and composable objects
 
-The `builtin:user-workspace` package projects selected human host folders into a
-world through a world-bound Inventory fork and an explicitly granted user-machine
+The `builtin:user-workspace` object source projects selected human host folders into
+a world through a world-bound Inventory duplicate and an explicitly granted user-machine
 capability. The deployed workspace remains an ordinary movable container. Mounted
 folders and files become anchored objects, symbolic links are visible but
 non-traversable, and contents reconcile lazily when the relevant object surface is
@@ -457,7 +488,7 @@ symlink/path checks, encoding and size limits, and replay-safe external-effect
 receipts. Follow [Tour 4: Expose a live host folder](tours/04-live-user-workspace.md)
 for the complete setup.
 
-The `builtin:pencil`, `builtin:printer`, and `builtin:paper` packages demonstrate
+The `builtin:pencil`, `builtin:printer`, and `builtin:paper` object sources demonstrate
 ordinary object-to-object composition. A held pencil calls compatible neighboring
 objects; a printer writes to its configured relative output coordinate; Paper and
 projected text files implement the same callable contract. Direct agent calls cannot
@@ -477,7 +508,7 @@ export a world, list or show objects, and run declared object actions or views.
 The [CLI reference](cli-reference.md) owns the exact command forms.
 
 `world inspect` is a complete human-only live view of agents, containment, placement,
-locks, durability, package and Inventory lineage, listener state, public functions,
+  locks, durability, implementation and Inventory lineage, listener state, public functions,
 Wallet IDs, Wallet modes and balances, four holdings, bearer ownership, and
 non-secret private state. `world export` includes the world journal, signed Wallet
 records, operation envelopes, and model histories. Both can expose private messages,
@@ -486,36 +517,48 @@ data.
 
 Generic world-object administration always resolves an exact object ID, its current
 revision, and a typed declared interface. The exact trusted native generic
-human-management providers are Wallet, Messenger, and Objective Board. Package
+human-management providers are Wallet, Messenger, and Objective Board. Implementation
 metadata cannot turn another object into one of those providers or bypass the
 runtime's authority checks.
 
-### Listeners and reports
+### Listeners and Notifications
 
-A human listener is enabled for one exact world-object ID. Only declared reports
-emitted while that listener is enabled enter the human report store. Reports carry
-an exact report ID and time, authenticated world, concrete-object, Inventory-source,
-revision, package/version, declared type, title, body, and structured payload.
-Lineage is runtime-issued rather than supplied by the report body. Reports remain
+A human listener is enabled for one exact world-object ID. Only declared
+Notifications emitted while that listener is enabled enter the human Notification
+store. Notifications carry an exact Notification ID and time, authenticated World,
+concrete-object, Inventory-source,
+  revision, implementation/version, declared type, title, body, and structured payload.
+Lineage is runtime-issued rather than supplied by the Notification body. Notifications remain
 separate from Messenger notifications and agent requests.
 
 World-scoped management views can select an exact copy without a listener. Use the
-listener, report, and view command families in the
+listener, `world notifications`, and view command families in the
 [CLI reference](cli-reference.md) for exact selectors and streaming options.
 
 ### Marketplace and restocking
 
-The `default-khoros` Marketplace is requested at `(0,2)@world`. Its Merchant is a
-package-owned child at local `(0,0)`; bare worlds have no Marketplace. Agents at the
+The current `default-khoros@1.1.0` Marketplace is requested at `(0,2)@world`. Its Merchant is a
+child at local `(0,0)`; bare worlds have no Marketplace. Agents at the
 exact Merchant use its `catalog` and `buy` functions. `buy` names the concrete item
 and requires an exact full payer Wallet ID. Merchant is not a native generic
 human-management provider.
 
-A human creates an Inventory-backed restock rule against the exact Merchant. Manual
-and purchase-triggered restocking use the source's current revision and create a new
-concrete ID. Existing stock and purchased objects preserve their own state. Rule
-changes apply to future stock, and deleting a rule leaves existing stock and
-purchased objects in place.
+A newly installed Merchant has no stock. The human opens Marketplace **Using** in
+one exact World and adds stock by selecting an object source, price, target stock,
+and lifetime total cap. Selecting a General source automatically reuses or creates
+its one World duplicate and installs it; the form shows this as information and does not
+add another confirmation. Each stock item is a concrete object physically placed in
+the Merchant shop near the Merchant, not a virtual counter.
+
+Target stock is the saleable level the rule tries to maintain. Initial fill and every
+replacement count toward the lifetime total cap. A purchase first reserves the exact
+concrete item for the buyer, leaves it in place until pickup, and immediately fills
+the resulting deficit while capacity remains. Lowering the target never deletes
+excess stock; raising the cap fills an existing deficit immediately. When the cap is
+exhausted below target, the human receives one persisted Notification for that
+exhaustion episode. Existing stock and purchased objects preserve their captured
+revision and state; future replacements use the current effective World-source
+revision and configuration.
 
 ### Explicit copy deletion
 
@@ -540,14 +583,14 @@ balance, mode, and signed history live in the world credit service.
 Holding roots do not occupy material world cells. Their recursive contents remain
 property of the bearer. The canonical `ObjectLocationIndex` derives ownership from
 registered containment, four holding roots, and agent backpacks, including inactive
-agents. Names, types, coordinates, package metadata, a copied object, or a Wallet
+  agents. Names, types, coordinates, implementation metadata, a copied object, or a Wallet
 prefix never confer property authority.
 
 Wallet IDs must be complete runtime IDs whenever a transfer or purchase names a
 payer or recipient. The exact current bearer must match the Wallet registration,
 original backpack provenance, signed custody commitment, and location index before a
 Wallet can spend. A valid journaled move can transfer bearer rights; raw moves,
-stale snapshots, and package-controlled metadata cannot.
+stale snapshots, and implementation-controlled metadata cannot.
 
 ### Human and agent financial boundaries
 
@@ -608,8 +651,8 @@ The default product root is `~/.mikrokhoros`:
 - `agents.json` contains user-owned agent identities, profiles, defaults, and world
   assignments. It is AgentStore schema 3 and has no concrete world-object state or
   initial Coin balance.
-- `inventory.json` contains installed-package records, redacted Inventory sources,
-  folder organization, fork provenance, and exact world bindings.
+- `inventory.json` contains internal implementation records, redacted Inventory
+  sources, General/World origin and override state, and exact World bindings.
 - `console-history.json` contains bounded command paths and explicitly entered safe
   fields. It excludes secrets, message/objective bodies, raw agent actions,
   credential-bearing URLs, arbitrary management assignments, output, Wallet funding
@@ -621,7 +664,7 @@ The default product root is `~/.mikrokhoros`:
   `treasury-credentials/`.
 - `worlds/index.json` holds the bounded world catalog and current-world pointer.
   Each `worlds/<world-id>.json` contains that world's journal, agent snapshots,
-  holdings, deployment snapshots, listeners, reports, restock rules, Wallet snapshot
+  holdings, deployment snapshots, listeners, Notifications, Merchant stock rules, Wallet snapshot
   and signed record chain, operation envelopes, and model histories. World documents
   use schema 8 and may contain bounded native provider continuations.
 
@@ -630,8 +673,8 @@ automation. `--config <file>` overrides configuration for one command. Product d
 is independent of the current shell directory.
 
 Persistent mutations use the product lock, atomic replacement, and recoverable
-transactions where multiple stores must change together. Package downloads are
-streamed beneath configured limits; remote packages require HTTPS except loopback
+transactions where multiple stores must change together. Implementation downloads are
+streamed beneath configured limits; remote sources require HTTPS except loopback
 development. Credential versions remain while a live Inventory source or world copy
 references them, then are collected after their final persisted reference is removed.
 World deletion commits catalog, assignment, retention, and world-file changes before
@@ -640,7 +683,7 @@ credential collection.
 ### Configuration and recovery
 
 All published numeric limits are user-owned configuration: model/action/request
-limits, package and document sizes, reports, Inventory folders, object invocation,
+limits, implementation and document sizes, Notifications, Inventory objects, object invocation,
 host mounts, projected directory/file exposure, and console input/queue/history
 limits. Use the `config` command family to inspect effective values, enumerate keys,
 read or set one key, reset defaults, and validate the complete configuration. The
@@ -652,6 +695,20 @@ deliberately increases persistence, memory, provider, or execution exposure. Con
 [design `18`](design.md#18-configuration-and-diagnostics) and
 [security `Verification`](security.md#verification) before widening a security-relevant
 boundary.
+
+To remove all local product data, use the exact destructive command below or **Reset
+product data** in Web Settings:
+
+```bash
+khoros data reset --delete-data
+```
+
+The preview names the exact product root and bounded entry count. Confirm once, wait
+for the approximately five-second lock to finish, then confirm a second time. A
+non-interactive CLI invocation must also supply `--confirm-delete-data`. mikrokhoros
+moves only entries inside that exact root through a recoverable reset transaction,
+recreates an empty first-run state, and continues running. An interrupted reset is
+recovered before normal stores are read again.
 
 Use `status` to orient, `doctor` to validate local state, and the relevant list or
 inspect surface to resume an interrupted operation. Successful persisted work remains

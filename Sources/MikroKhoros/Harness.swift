@@ -41,7 +41,24 @@ public struct PurchaseResult {
   public let item: MikroObject
   public let price: Decimal
   public let restocked: MikroObject?
+  /// Every concrete object created by the purchase's immediate refill. The
+  /// legacy `restocked` accessor remains the first item for older callers.
+  public let restockedObjects: [MikroObject]
   public let creditRecord: SignedCreditRecord
+
+  public init(
+    item: MikroObject,
+    price: Decimal,
+    restocked: MikroObject?,
+    restockedObjects: [MikroObject]? = nil,
+    creditRecord: SignedCreditRecord
+  ) {
+    self.item = item
+    self.price = price
+    self.restockedObjects = restockedObjects ?? restocked.map { [$0] } ?? []
+    self.restocked = self.restockedObjects.first
+    self.creditRecord = creditRecord
+  }
 }
 
 private struct WalletCustodyState {
@@ -1261,21 +1278,15 @@ public final class Harness {
       throw MikroKhorosError.runtime(
         "purchase.item_moved", "the item is no longer inside this shop")
     }
-    let purchaseClaim = ObjectLock(
-      mode: .allowOnly,
-      authority: .system,
-      owner: merchant.hash,
-      reason: "purchased_claim",
-      allowedAgentIDs: [agent.hash],
-      clearsOnPickup: true
+    let purchaseClaim = MerchantObject.purchasedClaimLock(
+      for: merchant.hash,
+      agentID: agent.hash
     )
-    let inventoryAvailable =
-      item.lockInfo
-      == ObjectLock(
-        authority: .system,
-        owner: merchant.hash,
-        reason: "shop_inventory"
-      )
+    let inventoryAvailable = MerchantObject.isSaleableItem(
+      item,
+      in: shop,
+      merchantID: merchant.hash
+    )
     guard inventoryAvailable || (replayRecord != nil && item.lockInfo == purchaseClaim) else {
       throw MikroKhorosError.runtime(
         "purchase.item_unavailable",
@@ -1296,16 +1307,15 @@ public final class Harness {
     }
 
     let walletMode = try creditService.mode(for: walletID)
-    var replacement: MikroObject?
-    var replacementCoordinate: Coordinate?
-    var replacementPrice = price
+    var replacements: [MikroObject] = []
     var restockPlan: InventoryRestockPlan?
+    var standaloneReplacement: (object: MikroObject, coordinate: Coordinate)?
     if let replayRecord {
       guard replayRecord.unsigned.sourceWalletID == walletID,
         replayRecord.unsigned.sourceWalletOwner == agent.hash,
         replayRecord.unsigned.causalMerchantIDs == [merchant.hash],
         replayRecord.unsigned.causalFunctionIDs.contains("merchant.buy"),
-        replayRecord.unsigned.causalFunctionIDs.count <= 2,
+        replayRecord.unsigned.causalFunctionIDs.count <= 10_001,
         replayRecord.unsigned.nominalPurchaseAmount?.minorUnits == amount.minorUnits,
         replayRecord.unsigned.appliedPurchaseAmount?.minorUnits
           == (walletMode == .unlimited ? 0 : amount.minorUnits)
@@ -1317,27 +1327,31 @@ public final class Harness {
       let replacementIDs = replayRecord.unsigned.causalObjectIDs.filter {
         $0 != item.hash && $0 != walletID
       }
-      guard replacementIDs.count <= 1,
+      guard Set(replacementIDs).count == replacementIDs.count,
         Set(replayRecord.unsigned.causalObjectIDs)
-          == Set([item.hash, walletID] + replacementIDs)
+          == Set([item.hash, walletID] + replacementIDs),
+        replacementIDs.count == replayRecord.unsigned.causalObjectIDs.count - 2
       else {
         throw MikroKhorosError.persistence(
           "purchase replay contains an invalid signed replacement identity"
         )
       }
-      replacement = replacementIDs.first.flatMap { findObject($0) }
-      if replacementIDs.first != nil, replacement == nil {
+      replacements = replacementIDs.compactMap { findObject($0) }
+      if replacements.count != replacementIDs.count {
         throw MikroKhorosError.persistence(
           "purchase replay replacement is missing from the world graph"
         )
       }
     } else if item.lineage?.restockRuleID != nil {
       restockPlan = try inventoryRestockHandler?(item, merchant)
-      replacement = restockPlan?.object
-      replacementCoordinate = restockPlan?.coordinate
-      replacementPrice = restockPlan?.price ?? price
+      replacements = restockPlan?.objects ?? []
     } else if merchant.autoRestock {
-      guard inventoryRestockHandler == nil || activeCreditOperation?.actor != .agent else {
+      // Merchant autoRestock is retained only for a standalone Harness which
+      // has no Inventory restock callback and therefore has no durable world
+      // journal to protect.  WorldRuntime always installs the callback, so a
+      // persistent world rejects this unjournaled fresh-copy path regardless
+      // of whether the caller is an agent, human, or system operation.
+      guard inventoryRestockHandler == nil else {
         throw MikroKhorosError.runtime(
           "purchase.restock_not_durable",
           "automatic restock requires an Inventory-backed restock rule in a persistent world",
@@ -1345,20 +1359,33 @@ public final class Harness {
         )
       }
       let fresh = try item.freshCopy(hash: nextRuntimeIdentity())
-      try fresh.lock(authority: .system, owner: merchant.hash, reason: "shop_inventory")
-      replacement = fresh
-      replacementCoordinate = nearestAvailableCoordinate(
+      try fresh.lock(MerchantObject.shopInventoryLock(for: merchant.hash))
+      let coordinate = nearestAvailableCoordinate(
         in: shop.container!, around: .origin, excluding: nil
       )
+      standaloneReplacement = (fresh, coordinate)
+      replacements = [fresh]
     }
 
     var causalFunctionIDs = ["merchant.buy"]
-    if let replacement, let lineage = replacement.lineage,
-      let restockRuleID = lineage.restockRuleID,
-      let coordinate = replacementCoordinate ?? replacement.coordinate,
-      let resolvedPrice = replayRecord == nil
-        ? Optional(replacementPrice) : merchant.prices[replacement.hash]
-    {
+    for (index, replacement) in replacements.enumerated() {
+      guard let lineage = replacement.lineage,
+        let restockRuleID = lineage.restockRuleID
+      else {
+        // Ephemeral standalone-Harness compatibility is intentionally not a
+        // persisted replacement mutation.
+        continue
+      }
+      let plannedEntry =
+        restockPlan?.entries.indices.contains(index) == true
+        ? restockPlan?.entries[index] : nil
+      guard let coordinate = plannedEntry?.coordinate ?? replacement.coordinate,
+        let resolvedPrice = plannedEntry?.price ?? merchant.prices[replacement.hash]
+      else {
+        throw MikroKhorosError.persistence(
+          "purchase replacement has no durable coordinate or price"
+        )
+      }
       let replacementAmount = try MerchantObject.creditAmount(for: resolvedPrice)
       let mutation = WorldPurchaseRestockMutation(
         objectID: replacement.hash,
@@ -1376,17 +1403,11 @@ public final class Harness {
     let creditCheckpoint = creditService.snapshot()
     do {
       if item.lockInfo != purchaseClaim {
-        try item.claimPickup(
-          for: agent.hash,
-          authority: .system,
-          owner: merchant.hash,
-          reason: "purchased_claim",
-          clearsOnPickup: true
-        )
+        try item.lock(purchaseClaim)
       }
       let causalObjectIDs =
         replayRecord?.unsigned.causalObjectIDs
-        ?? [item.hash, walletID] + (replacement.map { [$0.hash] } ?? [])
+        ?? [item.hash, walletID] + replacements.map(\.hash)
       _ = try creditService.deduct(
         walletID: walletID,
         amount: amount,
@@ -1404,25 +1425,52 @@ public final class Harness {
         causalMerchantIDs: [merchant.hash],
         causalItemIDs: [item.hash]
       )
-      if let replacement, let replacementCoordinate {
-        try place(replacement, at: replacementCoordinate, in: shop.container!)
-        try merchant.addPrice(replacementPrice, for: replacement.hash)
+      if replayRecord == nil, let restockPlan {
+        for entry in restockPlan.entries {
+          try place(entry.object, at: entry.coordinate, in: shop.container!)
+          try merchant.addPrice(entry.price, for: entry.object.hash)
+        }
+      }
+      if replayRecord == nil, let standaloneReplacement {
+        try place(
+          standaloneReplacement.object,
+          at: standaloneReplacement.coordinate,
+          in: shop.container!
+        )
+        try merchant.addPrice(price, for: standaloneReplacement.object.hash)
       }
       restockPlan?.commit()
     } catch {
       let operationError = error
+      var rollbackErrors: [String] = []
       item.restoreLock(previousLock)
-      if let replacement {
+      for replacement in replacements.reversed() {
         merchant.removePrice(for: replacement.hash)
         if replacement.parentSpace != nil {
-          try? removeObject(replacement)
+          do {
+            try removeObject(replacement)
+          } catch {
+            // A replacement can already be absent after a partial commit, but
+            // a real removal failure must remain visible.  Silently ignoring
+            // it can leave a concrete, saleable-looking object without a
+            // matching journal record.
+            rollbackErrors.append("\(replacement.hash): \(error)")
+          }
         }
       }
       do {
         try creditService.restore(creditCheckpoint)
       } catch {
-        throw MikroKhorosError.persistence(
-          "purchase rollback could not restore the signed credit checkpoint"
+        rollbackErrors.append("credit checkpoint: \(error)")
+      }
+      guard rollbackErrors.isEmpty else {
+        throw MikroKhorosError.runtime(
+          "purchase.rollback_failed",
+          "the purchase failed and its rollback is incomplete",
+          details: ["failures": rollbackErrors.joined(separator: "; ")],
+          suggestions: [
+            "stop using the affected world until its persisted transaction is recovered"
+          ]
         )
       }
       throw operationError
@@ -1441,7 +1489,8 @@ public final class Harness {
     return PurchaseResult(
       item: item,
       price: price,
-      restocked: replacement,
+      restocked: replacements.first,
+      restockedObjects: replacements,
       creditRecord: creditRecord
     )
   }

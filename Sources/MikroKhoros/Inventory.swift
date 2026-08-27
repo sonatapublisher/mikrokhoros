@@ -103,6 +103,177 @@ public struct InventoryWorldBinding: Codable, Equatable, Sendable {
   }
 }
 
+/// An immutable audit of one identity-preserving Inventory scope transition.
+///
+/// Scope moves coordinate more than one durable document: the Inventory
+/// record changes in one file while a world cleanup event is written in
+/// another.  Keeping the exact pre-move package/lineage tuple on the source
+/// gives replay a cross-file proof that a cleanup event belongs to this
+/// source's move, even after a fork's active provenance has been cleared on a
+/// move back to General.
+public struct InventoryScopeMoveAudit: Codable, Equatable, Sendable {
+  public let id: String
+  public let from: InventoryObjectScope
+  public let to: InventoryObjectScope
+  public let sourceRevision: Int
+  public let packageID: String
+  public let packageVersion: String
+  public let packageHash: String
+  public let forkParentInventoryObjectID: String?
+  public let forkParentRevision: Int?
+
+  public init(
+    id: String = InventoryIdentity.make(),
+    from: InventoryObjectScope,
+    to: InventoryObjectScope,
+    sourceRevision: Int,
+    packageID: String,
+    packageVersion: String,
+    packageHash: String,
+    forkParentInventoryObjectID: String? = nil,
+    forkParentRevision: Int? = nil
+  ) {
+    self.id = id
+    self.from = from
+    self.to = to
+    self.sourceRevision = sourceRevision
+    self.packageID = packageID
+    self.packageVersion = packageVersion
+    self.packageHash = packageHash
+    self.forkParentInventoryObjectID = forkParentInventoryObjectID
+    self.forkParentRevision = forkParentRevision
+  }
+}
+
+/// The human-facing location of an Inventory object.
+///
+/// A General object is reusable and can be forked into any number of worlds.
+/// A world object is visible only in the selected world.  The existing
+/// `worldBinding` field remains the persisted source of truth; this value type
+/// gives callers a single, explicit vocabulary for querying and moving those
+/// objects without making them understand that storage detail.
+public enum InventoryObjectScope: Equatable, Sendable {
+  case general
+  case world(String)
+
+  public var worldID: String? {
+    guard case .world(let worldID) = self else { return nil }
+    return worldID
+  }
+
+  public var isGeneral: Bool {
+    if case .general = self { return true }
+    return false
+  }
+
+  public static func worldID(_ worldID: String) -> Self {
+    .world(worldID)
+  }
+}
+
+extension InventoryObjectScope: Codable {
+  private enum CodingKeys: String, CodingKey {
+    case kind
+    case worldID = "world_id"
+  }
+
+  public init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    switch try container.decode(String.self, forKey: .kind) {
+    case "general":
+      self = .general
+    case "world":
+      self = .world(try container.decode(String.self, forKey: .worldID))
+    default:
+      throw DecodingError.dataCorruptedError(
+        forKey: .kind,
+        in: container,
+        debugDescription: "Inventory object scope must be general or world"
+      )
+    }
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    switch self {
+    case .general:
+      try container.encode("general", forKey: .kind)
+    case .world(let worldID):
+      try container.encode("world", forKey: .kind)
+      try container.encode(worldID, forKey: .worldID)
+    }
+  }
+}
+
+/// Describes whether a world object is a direct installation or a fork of a
+/// reusable General object.  This is derived from the durable lineage fields
+/// on `InventoryObjectRecord`, so old documents automatically acquire the
+/// same explicit vocabulary when decoded.
+public enum InventoryObjectOrigin: Equatable, Sendable {
+  case general
+  case worldDirect
+  case forkedFromGeneral(parentInventoryObjectID: String)
+
+  /// Compatibility spelling for callers that use “standalone” for a General
+  /// source.  It deliberately aliases the canonical `.general` case.
+  public static var standalone: Self { .general }
+
+  public var parentInventoryObjectID: String? {
+    guard case .forkedFromGeneral(let id) = self else { return nil }
+    return id
+  }
+}
+
+/// How a world fork resolves one declared secret field.  The map is sparse
+/// for backwards compatibility: an absent entry on a legacy fork means the
+/// old isolated behavior, while new forks explicitly mark every declared
+/// secret as inherited.  `cleared` is a durable mask, not the same as an
+/// absent credential.
+public enum InventorySecretInheritanceMode: String, Codable, Equatable, Sendable {
+  case inherited
+  case cleared
+}
+
+extension InventoryObjectOrigin: Codable {
+  private enum CodingKeys: String, CodingKey {
+    case kind
+    case parentInventoryObjectID = "parent_inventory_object_id"
+  }
+
+  public init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    switch try container.decode(String.self, forKey: .kind) {
+    case "general":
+      self = .general
+    case "world_direct":
+      self = .worldDirect
+    case "forked_from_general":
+      self = .forkedFromGeneral(
+        parentInventoryObjectID: try container.decode(String.self, forKey: .parentInventoryObjectID)
+      )
+    default:
+      throw DecodingError.dataCorruptedError(
+        forKey: .kind,
+        in: container,
+        debugDescription: "Inventory object origin is invalid"
+      )
+    }
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    switch self {
+    case .general:
+      try container.encode("general", forKey: .kind)
+    case .worldDirect:
+      try container.encode("world_direct", forKey: .kind)
+    case .forkedFromGeneral(let parentInventoryObjectID):
+      try container.encode("forked_from_general", forKey: .kind)
+      try container.encode(parentInventoryObjectID, forKey: .parentInventoryObjectID)
+    }
+  }
+}
+
 public struct InventoryTemplateSourceProvenance: Codable, Equatable, Sendable {
   public let templateID: String
   public let templateVersion: String
@@ -131,12 +302,32 @@ public struct InventoryObjectRecord: Codable, Equatable, Sendable {
   public var revision: Int
   public var configuration: [String: JSONValue]
   public var credentialHandles: [String: String]
+  /// Per-secret inheritance mode for world forks.  General/world-direct
+  /// records keep this empty.  A missing key in old persisted records is
+  /// intentionally treated as legacy isolated behavior.
+  public var credentialInheritance: [String: InventorySecretInheritanceMode]
   public let requestedCapabilities: Set<ObjectCapability>
   public var grantedCapabilities: Set<ObjectCapability>
   public var managementState: [String: JSONValue]
+  /// A snapshot of the currently effective non-secret configuration.
+  ///
+  /// For a fork this is retained for compatibility with older deployment
+  /// callers and as a fallback if its General parent is unavailable.  Use
+  /// `InventoryStore.effectiveConfiguration(of:)` when reading a fork: that
+  /// method overlays `configurationOverrides` on the live General source.
   public var folderID: String
-  public let forkProvenance: InventoryForkProvenance?
-  public let worldBinding: InventoryWorldBinding?
+  public var forkProvenance: InventoryForkProvenance?
+  public var worldBinding: InventoryWorldBinding?
+  /// Values explicitly changed on this fork.  General and world-direct
+  /// objects always have an empty map.  Documents written before this field
+  /// existed decode a fork's complete configuration as overrides, preserving
+  /// the old fork-isolated behavior.
+  public var configurationOverrides: [String: JSONValue]
+  /// Immutable product-level scope transitions for replay authentication.
+  /// The setter is internal so only the trusted Inventory mutation path can
+  /// append an audit; human/package callers can inspect it but cannot rewrite
+  /// the relation through the public API.
+  public internal(set) var scopeMoveHistory: [InventoryScopeMoveAudit]
   public let templateSource: InventoryTemplateSourceProvenance?
   public let createdAt: Date
   public var updatedAt: Date
@@ -151,6 +342,7 @@ public struct InventoryObjectRecord: Codable, Equatable, Sendable {
     revision: Int = 1,
     configuration: [String: JSONValue] = [:],
     credentialHandles: [String: String] = [:],
+    credentialInheritance: [String: InventorySecretInheritanceMode] = [:],
     requestedCapabilities: Set<ObjectCapability> = [],
     grantedCapabilities: Set<ObjectCapability> = [],
     managementState: [String: JSONValue] = [:],
@@ -160,7 +352,8 @@ public struct InventoryObjectRecord: Codable, Equatable, Sendable {
     templateSource: InventoryTemplateSourceProvenance? = nil,
     createdAt: Date = Date(),
     updatedAt: Date = Date(),
-    deleted: Bool = false
+    deleted: Bool = false,
+    configurationOverrides: [String: JSONValue]? = nil
   ) {
     self.id = id
     self.name = name
@@ -170,12 +363,16 @@ public struct InventoryObjectRecord: Codable, Equatable, Sendable {
     self.revision = revision
     self.configuration = configuration
     self.credentialHandles = credentialHandles
+    self.credentialInheritance = credentialInheritance
     self.requestedCapabilities = requestedCapabilities
     self.grantedCapabilities = grantedCapabilities
     self.managementState = managementState
     self.folderID = folderID
     self.forkProvenance = forkProvenance
     self.worldBinding = worldBinding
+    self.configurationOverrides =
+      configurationOverrides ?? (forkProvenance == nil ? [:] : configuration)
+    self.scopeMoveHistory = []
     self.templateSource = templateSource
     self.createdAt = createdAt
     self.updatedAt = updatedAt
@@ -184,12 +381,28 @@ public struct InventoryObjectRecord: Codable, Equatable, Sendable {
 
   private enum CodingKeys: String, CodingKey {
     case id, name, packageID, packageVersion, packageHash, revision, configuration
-    case credentialHandles, requestedCapabilities, grantedCapabilities, managementState
-    case folderID, forkProvenance, worldBinding, templateSource, createdAt, updatedAt, deleted
+    case credentialHandles, credentialInheritance, requestedCapabilities, grantedCapabilities
+    case managementState
+    case folderID, forkProvenance, worldBinding, configurationOverrides, scopeMoveHistory
+    case templateSource
+    case createdAt, updatedAt, deleted
   }
 
   public init(from decoder: Decoder) throws {
     let container = try decoder.container(keyedBy: CodingKeys.self)
+    let configuration = try container.decode([String: JSONValue].self, forKey: .configuration)
+    let forkProvenance = try container.decodeIfPresent(
+      InventoryForkProvenance.self, forKey: .forkProvenance)
+    let configurationOverrides: [String: JSONValue]
+    if container.contains(.configurationOverrides) {
+      configurationOverrides = try container.decode(
+        [String: JSONValue].self, forKey: .configurationOverrides)
+    } else {
+      // Before field-level inheritance existed, a fork copied its complete
+      // configuration and was isolated from its parent.  Treat every copied
+      // value as an explicit override during migration.
+      configurationOverrides = forkProvenance == nil ? [:] : configuration
+    }
     self.init(
       id: try container.decode(String.self, forKey: .id),
       name: try container.decode(String.self, forKey: .name),
@@ -197,8 +410,12 @@ public struct InventoryObjectRecord: Codable, Equatable, Sendable {
       packageVersion: try container.decode(String.self, forKey: .packageVersion),
       packageHash: try container.decode(String.self, forKey: .packageHash),
       revision: try container.decode(Int.self, forKey: .revision),
-      configuration: try container.decode([String: JSONValue].self, forKey: .configuration),
+      configuration: configuration,
       credentialHandles: try container.decode([String: String].self, forKey: .credentialHandles),
+      credentialInheritance: try container.decodeIfPresent(
+        [String: InventorySecretInheritanceMode].self,
+        forKey: .credentialInheritance
+      ) ?? [:],
       requestedCapabilities: try container.decode(
         Set<ObjectCapability>.self, forKey: .requestedCapabilities),
       grantedCapabilities: try container.decode(
@@ -214,8 +431,34 @@ public struct InventoryObjectRecord: Codable, Equatable, Sendable {
         InventoryTemplateSourceProvenance.self, forKey: .templateSource),
       createdAt: try container.decode(Date.self, forKey: .createdAt),
       updatedAt: try container.decode(Date.self, forKey: .updatedAt),
-      deleted: try container.decode(Bool.self, forKey: .deleted)
+      deleted: try container.decode(Bool.self, forKey: .deleted),
+      configurationOverrides: configurationOverrides
     )
+    self.scopeMoveHistory =
+      try container.decodeIfPresent(
+        [InventoryScopeMoveAudit].self,
+        forKey: .scopeMoveHistory
+      ) ?? []
+  }
+
+  /// The explicit Inventory scope backed by the durable world binding.
+  public var scope: InventoryObjectScope {
+    get { worldBinding.map { .world($0.worldID) } ?? .general }
+    set { worldBinding = newValue.worldID.map(InventoryWorldBinding.init(worldID:)) }
+  }
+
+  /// The durable origin of this object in the Inventory hierarchy.
+  public var origin: InventoryObjectOrigin {
+    if let forkProvenance {
+      return .forkedFromGeneral(parentInventoryObjectID: forkProvenance.parentInventoryObjectID)
+    }
+    return worldBinding == nil ? .general : .worldDirect
+  }
+
+  public var isFork: Bool { forkProvenance != nil }
+
+  public var inheritsConfigurationFromGeneral: Bool {
+    isFork && configurationOverrides.isEmpty
   }
 }
 
@@ -542,8 +785,21 @@ public struct RestockRule: Codable, Equatable, Sendable {
   public let requestedCoordinate: Coordinate
   public let autoAdapt: Bool
   public var createdObjects: [RestockStockRecord]
+  /// The number of saleable concrete objects the merchant should maintain.
+  /// This is a level, not a one-shot quantity: a sale or claim below this
+  /// level causes an immediate refill when the lifetime cap permits it.
+  public var targetStock: Int
+  /// The lifetime supply ceiling. Every concrete deployment counts against
+  /// this value, including the initial fill and objects which were later sold,
+  /// picked up, or removed from the world.
+  public var totalCap: Int
+  /// Prevents a cap-exhaustion notification from being emitted repeatedly
+  /// while the same deficit remains unresolved. It is persisted with the
+  /// rule so a reload cannot reset the episode.
+  public var exhaustionNotified: Bool
 
   public var createdObjectIDs: [String] { createdObjects.map(\.objectID) }
+  public var totalCreated: Int { createdObjects.count }
 
   public init(
     id: String = InventoryIdentity.make(),
@@ -553,7 +809,10 @@ public struct RestockRule: Codable, Equatable, Sendable {
     enabled: Bool = true,
     requestedCoordinate: Coordinate = .origin,
     autoAdapt: Bool = true,
-    createdObjects: [RestockStockRecord] = []
+    createdObjects: [RestockStockRecord] = [],
+    targetStock: Int = 1,
+    totalCap: Int = Int.max,
+    exhaustionNotified: Bool = false
   ) {
     self.id = id
     self.inventoryObjectID = inventoryObjectID
@@ -563,6 +822,41 @@ public struct RestockRule: Codable, Equatable, Sendable {
     self.requestedCoordinate = requestedCoordinate
     self.autoAdapt = autoAdapt
     self.createdObjects = createdObjects
+    self.targetStock = targetStock
+    self.totalCap = totalCap
+    self.exhaustionNotified = exhaustionNotified
+  }
+
+  private enum CodingKeys: String, CodingKey {
+    case id, inventoryObjectID, merchantID, price, enabled, requestedCoordinate, autoAdapt
+    case createdObjects, targetStock, totalCap, exhaustionNotified
+  }
+
+  /// Restock rules were persisted before target/cap existed. Missing values
+  /// intentionally decode to the old one-item/unbounded behaviour so existing
+  /// worlds remain loadable while all newly written rules use the durable
+  /// level-and-cap model.
+  public init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    self.init(
+      id: try container.decode(String.self, forKey: .id),
+      inventoryObjectID: try container.decode(String.self, forKey: .inventoryObjectID),
+      merchantID: try container.decode(String.self, forKey: .merchantID),
+      price: try container.decode(Decimal.self, forKey: .price),
+      enabled: try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? true,
+      requestedCoordinate: try container.decodeIfPresent(
+        Coordinate.self, forKey: .requestedCoordinate
+      ) ?? .origin,
+      autoAdapt: try container.decodeIfPresent(Bool.self, forKey: .autoAdapt) ?? true,
+      createdObjects: try container.decodeIfPresent(
+        [RestockStockRecord].self, forKey: .createdObjects
+      ) ?? [],
+      targetStock: try container.decodeIfPresent(Int.self, forKey: .targetStock) ?? 1,
+      totalCap: try container.decodeIfPresent(Int.self, forKey: .totalCap) ?? Int.max,
+      exhaustionNotified: try container.decodeIfPresent(
+        Bool.self, forKey: .exhaustionNotified
+      ) ?? false
+    )
   }
 }
 
@@ -573,6 +867,82 @@ public struct RestockStockRecord: Codable, Equatable, Sendable {
   public init(objectID: String, price: Decimal) {
     self.objectID = objectID
     self.price = price
+  }
+}
+
+/// A durable human-facing notice emitted when a merchant's lifetime supply
+/// cap prevents the configured target from being restored.  This is kept
+/// separate from object-package notifications: the host owns the stock rule
+/// and can therefore emit the notice even when no concrete object is currently
+/// listening.  One record is written per exhaustion episode.
+public struct RestockNotification: Codable, Equatable, Sendable {
+  public let id: String
+  public let timestamp: Date
+  public let worldID: String
+  public let restockRuleID: String
+  public let inventoryObjectID: String
+  public let merchantID: String
+  public let targetStock: Int
+  public let totalCap: Int
+  public let totalCreated: Int
+  public let saleableStock: Int
+  public let title: String
+  public let body: String
+  public let payload: JSONValue
+
+  public init(
+    id: String,
+    timestamp: Date,
+    worldID: String,
+    restockRuleID: String,
+    inventoryObjectID: String,
+    merchantID: String,
+    targetStock: Int,
+    totalCap: Int,
+    totalCreated: Int,
+    saleableStock: Int,
+    title: String,
+    body: String,
+    payload: JSONValue = .null
+  ) {
+    self.id = id
+    self.timestamp = timestamp
+    self.worldID = worldID
+    self.restockRuleID = restockRuleID
+    self.inventoryObjectID = inventoryObjectID
+    self.merchantID = merchantID
+    self.targetStock = targetStock
+    self.totalCap = totalCap
+    self.totalCreated = totalCreated
+    self.saleableStock = saleableStock
+    self.title = title
+    self.body = body
+    self.payload = payload
+  }
+}
+
+/// A read-only description of an Inventory scope move.  Moving a General
+/// source that already has world forks has consequences outside the single
+/// Inventory document; callers must inspect this plan and perform their own
+/// user-confirmed dependent-fork deletion transaction before retrying.
+public struct InventoryObjectMovePlan: Codable, Equatable, Sendable {
+  public let objectID: String
+  public let from: InventoryObjectScope
+  public let to: InventoryObjectScope
+  public let dependentForkIDs: [String]
+
+  public var requiresDependentForkCleanup: Bool { !dependentForkIDs.isEmpty }
+
+  public init(
+    objectID: String,
+    from: InventoryObjectScope,
+    to: InventoryObjectScope,
+    dependentForkIDs: [String] = []
+  ) {
+    self.objectID = objectID
+    self.from = from
+    self.to = to
+    self.dependentForkIDs = dependentForkIDs.sorted()
   }
 }
 
@@ -592,11 +962,39 @@ public struct WorldCopyDeletionPreview: Equatable, Sendable {
   }
 }
 
-public struct InventoryRestockPlan {
+public struct InventoryRestockEntry {
   public let object: MikroObject
   public let coordinate: Coordinate
   public let price: Decimal
+
+  public init(object: MikroObject, coordinate: Coordinate, price: Decimal) {
+    self.object = object
+    self.coordinate = coordinate
+    self.price = price
+  }
+}
+
+/// Prepared material stock which is committed by the world purchase mutation.
+/// The entry array is deliberately batch-shaped: an inventory rule may need to
+/// refill several missing saleable objects after one purchase.
+public struct InventoryRestockPlan {
+  public let entries: [InventoryRestockEntry]
   let commit: () -> Void
+
+  public var objects: [MikroObject] { entries.map(\.object) }
+  public var coordinates: [Coordinate] { entries.map(\.coordinate) }
+  public var prices: [Decimal] { entries.map(\.price) }
+
+  /// Compatibility accessors for callers which only understand the legacy
+  /// one-object plan. A valid plan produced by the runtime is never empty.
+  public var object: MikroObject? { entries.first?.object }
+  public var coordinate: Coordinate? { entries.first?.coordinate }
+  public var price: Decimal? { entries.first?.price }
+
+  public init(entries: [InventoryRestockEntry], commit: @escaping () -> Void) {
+    self.entries = entries
+    self.commit = commit
+  }
 
   public init(
     object: MikroObject,
@@ -604,11 +1002,13 @@ public struct InventoryRestockPlan {
     price: Decimal,
     commit: @escaping () -> Void
   ) {
-    self.object = object
-    self.coordinate = coordinate
-    self.price = price
+    self.entries = [
+      InventoryRestockEntry(object: object, coordinate: coordinate, price: price)
+    ]
     self.commit = commit
   }
+
+  public func commitPrepared() { commit() }
 }
 
 public protocol CredentialStore: Sendable {
@@ -762,6 +1162,123 @@ public final class InventoryStore: @unchecked Sendable {
 
   public func allInventoryObjects(includeDeleted: Bool = false) -> [InventoryObjectRecord] {
     document.objects.filter { includeDeleted || !$0.deleted }.sorted { $0.id < $1.id }
+  }
+
+  /// Returns objects in the explicit General or world scope.  This is the
+  /// canonical query for the Inventory sidebar; `allInventoryObjects()` is
+  /// retained for compatibility with diagnostics and storage maintenance.
+  public func objects(
+    in scope: InventoryObjectScope,
+    includeDeleted: Bool = false
+  ) throws -> [InventoryObjectRecord] {
+    try validate(scope: scope)
+    return document.objects.filter { object in
+      (includeDeleted || !object.deleted) && object.scope == scope
+    }.sorted { $0.id < $1.id }
+  }
+
+  public func generalObjects(includeDeleted: Bool = false) -> [InventoryObjectRecord] {
+    (try? objects(in: .general, includeDeleted: includeDeleted)) ?? []
+  }
+
+  public func worldObjects(
+    worldID: String,
+    includeDeleted: Bool = false
+  ) throws -> [InventoryObjectRecord] {
+    try objects(in: .world(worldID), includeDeleted: includeDeleted)
+  }
+
+  /// All world-bound forks of a General source, across every world.
+  public func dependentForks(
+    of generalObjectID: String,
+    includeDeleted: Bool = false
+  ) throws -> [InventoryObjectRecord] {
+    let source = try resolve(generalObjectID, includeDeleted: includeDeleted)
+    guard source.origin == .general else {
+      throw MikroKhorosError.runtime(
+        "inventory.fork_source_not_general",
+        "dependent forks can only be queried for a General object"
+      )
+    }
+    return document.objects.filter { object in
+      (includeDeleted || !object.deleted)
+        && object.forkProvenance?.parentInventoryObjectID == source.id
+    }.sorted { $0.id < $1.id }
+  }
+
+  public func forks(
+    of generalObjectID: String,
+    in worldID: String? = nil,
+    includeDeleted: Bool = false
+  ) throws -> [InventoryObjectRecord] {
+    let all = try dependentForks(of: generalObjectID, includeDeleted: includeDeleted)
+    guard let worldID else { return all }
+    try validate(scope: .world(worldID))
+    return all.filter { $0.worldBinding?.worldID == worldID }
+  }
+
+  /// Resolves a fork's configuration against the current General source.
+  ///
+  /// A newly created fork stores a snapshot plus an empty override map.  The
+  /// snapshot keeps old deployment/replay callers safe, while this method is
+  /// the authoritative read path that makes untouched fields follow later
+  /// General edits.  Legacy forks decode with all copied values as overrides,
+  /// so their historical isolated behavior is preserved.
+  public func effectiveConfiguration(of object: InventoryObjectRecord) -> [String: JSONValue] {
+    effectiveConfiguration(of: object, visited: [])
+  }
+
+  public func effectiveConfiguration(of id: String, includeDeleted: Bool = false) throws
+    -> [String: JSONValue]
+  {
+    effectiveConfiguration(of: try resolve(id, includeDeleted: includeDeleted))
+  }
+
+  /// Resolves the effective credential handle set for a source. New world
+  /// forks explicitly inherit declared secrets from General; local values
+  /// override an inherited handle and `cleared` masks it. Legacy forks have
+  /// an empty mode map and therefore retain their historical isolated
+  /// behavior instead of silently gaining access to a parent credential.
+  public func effectiveCredentialHandles(
+    of object: InventoryObjectRecord
+  ) -> [String: String] {
+    effectiveCredentialHandles(of: object, visited: [])
+  }
+
+  public func effectiveCredentialHandles(
+    of id: String,
+    includeDeleted: Bool = false
+  ) throws -> [String: String] {
+    effectiveCredentialHandles(
+      of: try resolve(id, includeDeleted: includeDeleted)
+    )
+  }
+
+  /// The revision that a newly deployed concrete object must capture.
+  ///
+  /// World forks intentionally keep their own local revision for overrides,
+  /// while fields that are still inherited from General follow the parent's
+  /// current configuration.  A concrete deployment therefore cannot use the
+  /// fork record's local revision alone: after a General edit it would carry
+  /// a stale lineage revision even though its effective values are current.
+  /// The effective revision is the monotonic maximum of the source record and
+  /// every live General ancestor.  Historical concrete objects retain the
+  /// value captured at their own deployment boundary; this method is only
+  /// used when creating a new object or validating that a captured value is
+  /// not from the future.
+  public func effectiveRevision(of object: InventoryObjectRecord) -> Int {
+    effectiveRevision(of: object, visited: [])
+  }
+
+  public func effectiveRevision(of id: String, includeDeleted: Bool = false) throws -> Int {
+    effectiveRevision(of: try resolve(id, includeDeleted: includeDeleted))
+  }
+
+  public func inheritsFromGeneral(
+    _ object: InventoryObjectRecord,
+    fieldID: String
+  ) -> Bool {
+    object.isFork && object.configurationOverrides[fieldID] == nil
   }
 
   public func templateSource(
@@ -1013,9 +1530,17 @@ public final class InventoryStore: @unchecked Sendable {
     id: String,
     worldID: String,
     name: String? = nil,
-    folder query: String? = nil
+    folder query: String? = nil,
+    persist: Bool = true
   ) throws -> InventoryObjectRecord {
     let parent = try resolve(id)
+    guard parent.origin == .general else {
+      throw MikroKhorosError.runtime(
+        "inventory.fork_source_not_general",
+        "only objects in General can be forked into a world",
+        suggestions: ["select the original General object instead of a world fork"]
+      )
+    }
     let package = try package(contentHash: parent.packageHash)
     guard package.manifest.installation.additionalInventoryObjects == .allow else {
       throw MikroKhorosError.runtime(
@@ -1032,12 +1557,18 @@ public final class InventoryStore: @unchecked Sendable {
     let destinationFolder = try query.map(resolveFolder) ?? resolveFolder(parent.folderID)
     let resolvedName = name ?? "\(parent.name) fork"
     try Self.validateInventoryName(resolvedName)
+    let inheritedSecrets = Dictionary(
+      uniqueKeysWithValues: package.manifest.management.fields
+        .filter { $0.kind == .secret }
+        .map { ($0.id, InventorySecretInheritanceMode.inherited) }
+    )
     let fork = InventoryObjectRecord(
       name: resolvedName,
       packageID: parent.packageID,
       packageVersion: parent.packageVersion,
       packageHash: parent.packageHash,
       configuration: parent.configuration,
+      credentialInheritance: inheritedSecrets,
       requestedCapabilities: parent.requestedCapabilities,
       grantedCapabilities: parent.grantedCapabilities,
       managementState: parent.managementState,
@@ -1046,14 +1577,275 @@ public final class InventoryStore: @unchecked Sendable {
         parentInventoryObjectID: parent.id,
         parentRevision: parent.revision
       ),
-      worldBinding: InventoryWorldBinding(worldID: worldID)
+      worldBinding: InventoryWorldBinding(worldID: worldID),
+      configurationOverrides: [:]
     )
     document.objects.append(fork)
-    do { try save() } catch {
+    do {
+      try validateDocument()
+      if persist { try save() }
+    } catch {
       document.objects.removeAll { $0.id == fork.id }
       throw error
     }
     return fork
+  }
+
+  /// Removes a just-created world fork when the surrounding host operation
+  /// fails before it can install the fork or persist a Using rule.  Ordinary
+  /// user deletion deliberately remains tombstoned through `delete(id:)`; this
+  /// narrow rollback hook is only valid for an uncommitted fork in the exact
+  /// world supplied by the caller, so a failed composite operation cannot
+  /// leave an active orphan source behind.
+  @discardableResult
+  func discardUncommittedFork(
+    id: String,
+    worldID: String,
+    persist: Bool = true
+  ) throws -> InventoryObjectRecord {
+    let fork = try resolve(id, includeDeleted: true)
+    guard fork.isFork,
+      !fork.deleted,
+      fork.worldBinding?.worldID == worldID
+    else {
+      throw MikroKhorosError.persistence(
+        "only an active fork bound to the requested world can be rolled back"
+      )
+    }
+    let previousObjects = document.objects
+    document.objects.removeAll { $0.id == fork.id }
+    do {
+      try validateDocument()
+      if persist { try save(garbageCollectCredentials: false) }
+    } catch {
+      document.objects = previousObjects
+      throw error
+    }
+    return fork
+  }
+
+  /// Describes the consequences of moving an Inventory object between
+  /// General and a world.  The plan is intentionally side-effect free so a
+  /// UI or CLI can present the dependent-fork warning before asking for the
+  /// required confirmations.
+  public func planMove(
+    id: String,
+    to scope: InventoryObjectScope
+  ) throws -> InventoryObjectMovePlan {
+    let object = try resolve(id)
+    try validate(scope: scope)
+    let dependents: [String]
+    if object.scope.isGeneral && !scope.isGeneral {
+      // A tombstoned fork can still retain its world binding and a durable
+      // world projection (for example after an interrupted composite
+      // operation).  The product-level move service must see those records so
+      // it can clean the projection before changing the General source.  The
+      // low-level move remains conservative and rejects the non-empty
+      // dependent set until the service has handled it.
+      dependents = try dependentForks(of: object.id, includeDeleted: true).map(\.id)
+    } else {
+      dependents = []
+    }
+    return InventoryObjectMovePlan(
+      objectID: object.id,
+      from: object.scope,
+      to: scope,
+      dependentForkIDs: dependents
+    )
+  }
+
+  /// Moves an object while preserving its identity and revision.  A General
+  /// source with existing forks is rejected until its caller has explicitly
+  /// handled those dependents; deleting forks is deliberately outside this
+  /// single-document API and belongs to the product transaction layer.
+  @discardableResult
+  public func move(id: String, to scope: InventoryObjectScope) throws
+    -> InventoryObjectRecord
+  {
+    try move(id: id, to: scope, persist: true)
+  }
+
+  /// Moves an object with optional persistence for a product-level
+  /// transaction.  The default public `move(id:to:)` remains an immediate
+  /// single-document operation; callers coordinating Inventory and one or
+  /// more World documents pass `persist: false`, save all documents together,
+  /// and let `ProductStateTransaction` commit or restore the files as one
+  /// unit.
+  @discardableResult
+  public func move(
+    id: String,
+    to scope: InventoryObjectScope,
+    persist: Bool
+  ) throws -> InventoryObjectRecord {
+    try move(
+      id: id,
+      to: scope,
+      persist: persist,
+      allowingDeletedDependentIDs: []
+    )
+  }
+
+  /// Completes the Inventory half of a product scope move after the caller
+  /// has prepared and removed every dependent fork projection in the same
+  /// product transaction.  The dependent set must be exact and every record
+  /// must already be tombstoned; this narrow hook avoids weakening the public
+  /// single-document move guard while preserving immutable fork provenance.
+  @discardableResult
+  func moveAfterDependentCleanup(
+    id: String,
+    to scope: InventoryObjectScope,
+    dependentForkIDs: [String],
+    persist: Bool = false
+  ) throws -> InventoryObjectRecord {
+    let plan = try planMove(id: id, to: scope)
+    guard Set(plan.dependentForkIDs) == Set(dependentForkIDs) else {
+      throw MikroKhorosError.runtime(
+        "inventory.move_dependent_set_changed",
+        "the dependent Inventory fork set changed before the source move"
+      )
+    }
+    for dependentID in dependentForkIDs {
+      let dependent = try resolve(dependentID, includeDeleted: true)
+      guard dependent.deleted,
+        dependent.isFork,
+        dependent.forkProvenance?.parentInventoryObjectID == id,
+        dependent.worldBinding != nil
+      else {
+        throw MikroKhorosError.runtime(
+          "inventory.move_dependent_not_cleaned",
+          "a dependent Inventory fork was not tombstoned after its world projection cleanup",
+          details: ["fork": dependentID]
+        )
+      }
+    }
+    return try move(
+      id: id,
+      to: scope,
+      persist: persist,
+      allowingDeletedDependentIDs: Set(dependentForkIDs)
+    )
+  }
+
+  private func move(
+    id: String,
+    to scope: InventoryObjectScope,
+    persist: Bool,
+    allowingDeletedDependentIDs: Set<String>
+  ) throws -> InventoryObjectRecord {
+    let plan = try planMove(id: id, to: scope)
+    let source = try resolve(plan.objectID)
+    guard source.templateSource == nil else {
+      throw MikroKhorosError.runtime(
+        "inventory.move_template_source",
+        "a canonical world-template source cannot be moved through ordinary Inventory scope management",
+        details: ["object": source.id]
+      )
+    }
+    guard plan.from != plan.to else { return try resolve(id) }
+    let unresolvedDependents = plan.dependentForkIDs.filter { dependentID in
+      !allowingDeletedDependentIDs.contains(dependentID)
+        || (try? resolve(dependentID, includeDeleted: true).deleted) != true
+    }
+    guard unresolvedDependents.isEmpty else {
+      throw MikroKhorosError.runtime(
+        "inventory.move_has_dependent_forks",
+        "moving this General object would invalidate installed world forks",
+        details: [
+          "object": plan.objectID,
+          "dependent_forks": unresolvedDependents.joined(separator: ","),
+        ],
+        suggestions: ["confirm dependent-fork deletion before moving this object"]
+      )
+    }
+    let audit = InventoryScopeMoveAudit(
+      from: plan.from,
+      to: scope,
+      sourceRevision: source.revision,
+      packageID: source.packageID,
+      packageVersion: source.packageVersion,
+      packageHash: source.packageHash,
+      forkParentInventoryObjectID: source.forkProvenance?.parentInventoryObjectID,
+      forkParentRevision: source.forkProvenance?.parentRevision
+    )
+    // Resolve inheritance before entering `mutateWithoutSaving`.  That
+    // method holds an inout access to the Inventory store; calling back into
+    // `self` from its closure would create an overlapping access trap when a
+    // fork is moved back to General.
+    let movedForkConfiguration: [String: JSONValue]? =
+      scope.isGeneral && source.isFork
+      ? effectiveConfiguration(of: source)
+      : nil
+    let movedForkCredentials: [String: String]? =
+      scope.isGeneral && source.isFork
+      ? effectiveCredentialHandles(of: source)
+      : nil
+    let change: (inout InventoryObjectRecord) throws -> Void = { object in
+      if scope.isGeneral && object.isFork {
+        // A move is a true relocation, not a new fork.  Once the object is
+        // back in General it becomes an independent source carrying the
+        // fork's current effective values and no stale world inheritance.
+        object.configuration = movedForkConfiguration ?? object.configuration
+        object.configurationOverrides = [:]
+        object.credentialHandles = movedForkCredentials ?? object.credentialHandles
+        object.credentialInheritance = [:]
+        object.forkProvenance = nil
+      }
+      object.scope = scope
+      object.scopeMoveHistory.append(audit)
+      object.updatedAt = Date()
+    }
+    return try persist ? mutate(id, change: change) : mutateWithoutSaving(id, change: change)
+  }
+
+  /// Compatibility spelling used by command boundaries that model moves as a
+  /// file operation.  It has the same identity-preserving semantics as
+  /// `move(id:to:)`.
+  @discardableResult
+  public func moveInventoryObject(_ id: String, to scope: InventoryObjectScope) throws
+    -> InventoryObjectRecord
+  {
+    try move(id: id, to: scope)
+  }
+
+  /// Tombstones a batch of Inventory objects without saving between records.
+  /// Product-level scope moves use this to remove every dependent world fork
+  /// only after their world copies and Using data have been prepared.  The
+  /// caller can defer credential garbage collection until its encompassing
+  /// product transaction has committed.
+  @discardableResult
+  public func tombstoneObjects(
+    _ ids: [String],
+    persist: Bool = true,
+    garbageCollectCredentials: Bool = true
+  ) throws -> [InventoryObjectRecord] {
+    let uniqueIDs = Array(Set(ids)).sorted()
+    guard !uniqueIDs.isEmpty else { return [] }
+    let previous = document.objects
+    do {
+      for id in uniqueIDs {
+        guard let index = document.objects.firstIndex(where: { $0.id == id }) else {
+          throw MikroKhorosError.runtime(
+            "inventory.object_not_found",
+            "the Inventory object does not exist",
+            details: ["object": id]
+          )
+        }
+        // Tombstoning is intentionally idempotent for product transactions:
+        // a previously deleted dependent fork may still need its world
+        // projection cleaned, but it must not receive another revision bump.
+        guard !document.objects[index].deleted else { continue }
+        document.objects[index].deleted = true
+        document.objects[index].credentialHandles = [:]
+        document.objects[index].revision += 1
+        document.objects[index].updatedAt = Date()
+      }
+      try validateDocument()
+      if persist { try save(garbageCollectCredentials: garbageCollectCredentials) }
+      return uniqueIDs.compactMap { id in document.objects.first(where: { $0.id == id }) }
+    } catch {
+      document.objects = previous
+      throw error
+    }
   }
 
   public func package(
@@ -1083,6 +1875,67 @@ public final class InventoryStore: @unchecked Sendable {
       throw MikroKhorosError.runtime(
         "object_package.content_unavailable",
         "the retained package content is unavailable",
+        details: ["content_hash": contentHash]
+      )
+    }
+    return package
+  }
+
+  /// Resolves a retained package by hash and verifies that the bytes retained
+  /// on disk still hash to the same immutable package identity.  Hidden
+  /// packages are deliberately included: old template lineages may retain an
+  /// exact package artifact after it has been hidden from normal installation
+  /// lists, and replay must validate those bytes rather than substitute a
+  /// newer visible version.
+  public func validatedPackage(contentHash: String) throws -> InstalledObjectPackage {
+    let package = try package(contentHash: contentHash)
+    let packageURL = packageDirectory.appendingPathComponent("\(contentHash).json")
+    guard FileManager.default.fileExists(atPath: packageURL.path) else {
+      throw MikroKhorosError.runtime(
+        "object_package.content_unavailable",
+        "the retained object package content is unavailable",
+        details: ["content_hash": contentHash]
+      )
+    }
+    let data: Data
+    do {
+      data = try BoundedPackageFile.read(
+        packageURL,
+        maximumBytes: limits.maximumPackageBytes
+      )
+    } catch let error as MikroKhorosError {
+      // Preserve the bounded-reader's explicit too-large failure.  Mapping
+      // it to “unavailable” would hide a retained-artifact limit violation
+      // and make callers unable to distinguish corruption from oversize.
+      throw error
+    } catch {
+      throw MikroKhorosError.runtime(
+        "object_package.content_unavailable",
+        "the retained object package content could not be read",
+        details: ["content_hash": contentHash]
+      )
+    }
+    guard SHA256Digest.hex(data) == contentHash else {
+      throw MikroKhorosError.runtime(
+        "object_package.content_corrupt",
+        "the retained object package content hash does not match its Inventory record",
+        details: ["content_hash": contentHash]
+      )
+    }
+    let manifest: ObjectPackageManifest
+    do {
+      manifest = try JSONDecoder().decode(ObjectPackageManifest.self, from: data)
+    } catch {
+      throw MikroKhorosError.runtime(
+        "object_package.content_corrupt",
+        "the retained object package manifest could not be decoded",
+        details: ["content_hash": contentHash]
+      )
+    }
+    guard manifest == package.manifest else {
+      throw MikroKhorosError.runtime(
+        "object_package.content_corrupt",
+        "the retained object package manifest does not match its Inventory record",
         details: ["content_hash": contentHash]
       )
     }
@@ -1266,7 +2119,9 @@ public final class InventoryStore: @unchecked Sendable {
     version: String,
     name: String,
     folderID: String,
-    provenance: InventoryTemplateSourceProvenance
+    provenance: InventoryTemplateSourceProvenance,
+    expectedPackageHash: String? = nil,
+    includeHiddenPackage: Bool = false
   ) throws -> InventoryObjectRecord {
     if let existing = try templateSource(
       templateID: provenance.templateID,
@@ -1275,7 +2130,31 @@ public final class InventoryStore: @unchecked Sendable {
     ) {
       return existing
     }
-    let package = try package(id: packageID, version: version)
+    let package: InstalledObjectPackage
+    if let expectedPackageHash {
+      let retained = try self.package(contentHash: expectedPackageHash)
+      guard retained.manifest.id == packageID,
+        retained.manifest.version == version,
+        includeHiddenPackage || retained.visible
+      else {
+        throw MikroKhorosError.runtime(
+          "world_template.migration_artifact_missing",
+          "the exact retained package required by this template source is unavailable",
+          details: [
+            "package": packageID,
+            "version": version,
+            "content_hash": expectedPackageHash,
+          ]
+        )
+      }
+      package = retained
+    } else {
+      package = try self.package(
+        id: packageID,
+        version: version,
+        includeHidden: includeHiddenPackage
+      )
+    }
     guard document.folders.contains(where: { $0.id == folderID }) else {
       throw MikroKhorosError.runtime(
         "inventory.folder_not_found",
@@ -1293,6 +2172,7 @@ public final class InventoryStore: @unchecked Sendable {
       revision: object.revision,
       configuration: object.configuration,
       credentialHandles: object.credentialHandles,
+      credentialInheritance: object.credentialInheritance,
       requestedCapabilities: object.requestedCapabilities,
       grantedCapabilities: object.grantedCapabilities,
       managementState: object.managementState,
@@ -1321,6 +2201,22 @@ public final class InventoryStore: @unchecked Sendable {
     }
   }
 
+  /// Reloads the authoritative Inventory document from disk without
+  /// disturbing references held by live WorldRuntime owners.  Product-level
+  /// recovery calls this immediately after `ProductStateTransaction` restores
+  /// files so an already-open store cannot plan a move from stale memory.
+  public func reloadFromDisk() throws {
+    let prior = document
+    let loaded = try Self.loadDocument(from: url, maximumBytes: limits.maximumInventoryBytes)
+    document = loaded
+    do {
+      try validateDocument()
+    } catch {
+      document = prior
+      throw error
+    }
+  }
+
   @discardableResult
   public func configure(
     id: String,
@@ -1329,7 +2225,11 @@ public final class InventoryStore: @unchecked Sendable {
   ) throws -> InventoryObjectRecord {
     let current = try resolve(id)
     let package = try package(contentHash: current.packageHash)
-    var next = current.configuration
+    let isFork = current.isFork
+    var next = effectiveConfiguration(of: current)
+    var overrides = current.configurationOverrides
+    var credentialHandles = current.credentialHandles
+    var credentialInheritance = current.credentialInheritance
     for fieldID in values.keys {
       guard let field = package.manifest.management.fields.first(where: { $0.id == fieldID }) else {
         throw MikroKhorosError.runtime(
@@ -1345,7 +2245,9 @@ public final class InventoryStore: @unchecked Sendable {
           details: ["field": fieldID]
         )
       }
-      next[fieldID] = try validatedInventoryValue(values[fieldID]!, for: field)
+      let value = try validatedInventoryValue(values[fieldID]!, for: field)
+      next[fieldID] = value
+      if isFork { overrides[fieldID] = value }
     }
     for fieldID in fields {
       guard let field = package.manifest.management.fields.first(where: { $0.id == fieldID }) else {
@@ -1355,18 +2257,182 @@ public final class InventoryStore: @unchecked Sendable {
           details: ["field": fieldID]
         )
       }
-      guard field.kind != .secret else {
-        throw MikroKhorosError.runtime(
-          "inventory.secret_requires_secret_command",
-          "secret fields must be cleared through the secret command",
-          details: ["field": fieldID]
-        )
+      if field.kind == .secret {
+        // The guided console represents “Use from General” as the existing
+        // `--unset` field action.  On a fork that action must mean “resume
+        // inheritance”, not “delete the secret”; the latter remains the
+        // explicit clearSecret API and records a `.cleared` mask.  General
+        // objects still require the dedicated secret command.
+        guard isFork else {
+          throw MikroKhorosError.runtime(
+            "inventory.secret_requires_secret_command",
+            "secret fields must be cleared through the secret command",
+            details: ["field": fieldID]
+          )
+        }
+        credentialHandles.removeValue(forKey: fieldID)
+        credentialInheritance[fieldID] = .inherited
+        continue
       }
+      if isFork {
+        overrides.removeValue(forKey: fieldID)
+        let parentValue = parentEffectiveValue(for: current, fieldID: fieldID)
+        if let parentValue {
+          next[fieldID] = parentValue
+        } else {
+          next.removeValue(forKey: fieldID)
+        }
+      } else {
+        next.removeValue(forKey: fieldID)
+      }
+    }
+    try validateKnownConfiguration(next, manifest: package.manifest)
+    try validateKnownConfiguration(overrides, manifest: package.manifest)
+    let changedFieldIDs = Set(values.keys).union(fields)
+    return try mutate(
+      id,
+      afterChange: {
+        // A General edit is inherited by every active fork that has not
+        // overridden the changed field. Persisting a bump on those forks is
+        // what makes their deployment revision a real monotonic source
+        // version; computing `max(parent, fork)` alone loses an edit whenever
+        // local fork configuration has already advanced further.
+        if !isFork {
+          try self.bumpInheritedForkRevisions(
+            from: current.id,
+            changedFieldIDs: changedFieldIDs
+          )
+        }
+      },
+      change: { object in
+        object.configuration = next
+        object.configurationOverrides = isFork ? overrides : [:]
+        object.credentialHandles = credentialHandles
+        object.credentialInheritance = isFork ? credentialInheritance : [:]
+        object.revision += 1
+        object.updatedAt = Date()
+      }
+    )
+  }
+
+  /// Removes one local fork override and resumes following the current value
+  /// from General.  This is intentionally distinct from an empty-string or
+  /// blank input: an inherited field can still have a real empty value in the
+  /// General object.
+  @discardableResult
+  public func useFromGeneral(id: String, fieldID: String) throws -> InventoryObjectRecord {
+    let current = try resolve(id)
+    guard current.isFork, let provenance = current.forkProvenance else {
+      throw MikroKhorosError.runtime(
+        "inventory.general_value_unavailable",
+        "only a world fork can use a value from General"
+      )
+    }
+    let package = try package(contentHash: current.packageHash)
+    guard let field = package.manifest.management.fields.first(where: { $0.id == fieldID }) else {
+      throw MikroKhorosError.runtime(
+        "inventory.field_unknown",
+        "the configuration field is not declared by this package",
+        details: ["field": fieldID]
+      )
+    }
+    guard
+      let parent = document.objects.first(where: {
+        $0.id == provenance.parentInventoryObjectID && !$0.deleted
+      })
+    else {
+      throw MikroKhorosError.runtime(
+        "inventory.fork_parent_not_found",
+        "the General source for this fork no longer exists",
+        details: ["parent": provenance.parentInventoryObjectID]
+      )
+    }
+    if field.kind == .secret {
+      return try mutate(id) { object in
+        object.credentialHandles.removeValue(forKey: fieldID)
+        object.credentialInheritance[fieldID] = .inherited
+        object.revision += 1
+        object.updatedAt = Date()
+      }
+    }
+    let parentValues = effectiveConfiguration(of: parent)
+    var next = effectiveConfiguration(of: current)
+    var overrides = current.configurationOverrides
+    overrides.removeValue(forKey: fieldID)
+    if let value = parentValues[fieldID] {
+      next[fieldID] = value
+    } else {
       next.removeValue(forKey: fieldID)
     }
     try validateKnownConfiguration(next, manifest: package.manifest)
     return try mutate(id) { object in
       object.configuration = next
+      object.configurationOverrides = overrides
+      object.revision += 1
+      object.updatedAt = Date()
+    }
+  }
+
+  /// Batch form used by a settings screen that lets a user revert several
+  /// fields in one save.  It performs one persistence mutation and therefore
+  /// cannot leave a partially reverted fork if validation or saving fails.
+  @discardableResult
+  public func useFromGeneral(id: String, fieldIDs: Set<String>) throws
+    -> InventoryObjectRecord
+  {
+    let current = try resolve(id)
+    guard current.isFork, let provenance = current.forkProvenance else {
+      throw MikroKhorosError.runtime(
+        "inventory.general_value_unavailable",
+        "only a world fork can use a value from General"
+      )
+    }
+    let package = try package(contentHash: current.packageHash)
+    guard
+      let parent = document.objects.first(where: {
+        $0.id == provenance.parentInventoryObjectID && !$0.deleted
+      })
+    else {
+      throw MikroKhorosError.runtime(
+        "inventory.fork_parent_not_found",
+        "the General source for this fork no longer exists",
+        details: ["parent": provenance.parentInventoryObjectID]
+      )
+    }
+    let parentValues = effectiveConfiguration(of: parent)
+    var next = effectiveConfiguration(of: current)
+    var overrides = current.configurationOverrides
+    var credentialInheritance = current.credentialInheritance
+    var credentialHandles = current.credentialHandles
+    for fieldID in fieldIDs.sorted() {
+      guard let field = package.manifest.management.fields.first(where: { $0.id == fieldID }) else {
+        throw MikroKhorosError.runtime(
+          "inventory.field_unknown",
+          "the configuration field is not declared by this package",
+          details: ["field": fieldID]
+        )
+      }
+      overrides.removeValue(forKey: fieldID)
+      if field.kind == .secret {
+        credentialHandles.removeValue(forKey: fieldID)
+        credentialInheritance[fieldID] = .inherited
+        continue
+      }
+      if let value = parentValues[fieldID] {
+        next[fieldID] = value
+      } else {
+        next.removeValue(forKey: fieldID)
+      }
+    }
+    try validateKnownConfiguration(next, manifest: package.manifest)
+    return try mutate(id) { object in
+      object.configuration = next
+      object.configurationOverrides = overrides
+      // Secret fields are resolved through `credentialInheritance` above;
+      // the map is copied in one mutation so mixed config + secret changes
+      // remain atomic.
+      object.credentialHandles = credentialHandles
+      object.credentialInheritance = credentialInheritance
       object.revision += 1
       object.updatedAt = Date()
     }
@@ -1396,11 +2462,28 @@ public final class InventoryStore: @unchecked Sendable {
     _ = try validatedManagementValue(.string(secretText), for: field)
     let handle = try credentialStore.put(value)
     do {
-      return try mutate(id) { object in
-        object.credentialHandles[fieldID] = handle
-        object.revision += 1
-        object.updatedAt = Date()
-      }
+      return try mutate(
+        id,
+        afterChange: {
+          if !current.isFork {
+            try self.bumpInheritedForkRevisions(
+              from: current.id,
+              secretFieldIDs: [fieldID]
+            )
+          }
+        },
+        change: { object in
+          object.credentialHandles[fieldID] = handle
+          if object.isFork {
+            // A local secret replaces any inherited value for this field. The
+            // absent mode is deliberate: it records the local choice without
+            // retaining a redundant inherited marker.
+            object.credentialInheritance.removeValue(forKey: fieldID)
+          }
+          object.revision += 1
+          object.updatedAt = Date()
+        }
+      )
     } catch {
       try? credentialStore.remove(handle: handle)
       throw error
@@ -1422,11 +2505,27 @@ public final class InventoryStore: @unchecked Sendable {
         details: ["field": fieldID]
       )
     }
-    return try mutate(id) { object in
-      object.credentialHandles.removeValue(forKey: fieldID)
-      object.revision += 1
-      object.updatedAt = Date()
-    }
+    return try mutate(
+      id,
+      afterChange: {
+        if !current.isFork {
+          try self.bumpInheritedForkRevisions(
+            from: current.id,
+            secretFieldIDs: [fieldID]
+          )
+        }
+      },
+      change: { object in
+        object.credentialHandles.removeValue(forKey: fieldID)
+        if object.isFork {
+          // Keep a durable mask so a later General secret update cannot
+          // unexpectedly reappear on this fork.
+          object.credentialInheritance[fieldID] = .cleared
+        }
+        object.revision += 1
+        object.updatedAt = Date()
+      }
+    )
   }
 
   @discardableResult
@@ -1464,12 +2563,14 @@ public final class InventoryStore: @unchecked Sendable {
 
   public func readiness(of record: InventoryObjectRecord) throws -> InventoryReadiness {
     let package = try package(contentHash: record.packageHash)
+    let configuration = effectiveConfiguration(of: record)
     let missingConfiguration = package.manifest.management.fields.filter {
-      $0.required && $0.kind != .secret && record.configuration[$0.id] == nil
+      $0.required && $0.kind != .secret && configuration[$0.id] == nil
     }.map(\.id)
     let missingCredentials = package.manifest.management.fields.filter {
       $0.required && $0.kind == .secret
-        && (record.credentialHandles[$0.id].map(credentialStore.contains(handle:)) != true)
+        && (effectiveCredentialHandles(of: record)[$0.id]
+          .map(credentialStore.contains(handle:)) != true)
     }.map(\.id)
     let missingCapabilities = record.requestedCapabilities
       .subtracting(record.grantedCapabilities).map { $0 }
@@ -1542,6 +2643,7 @@ public final class InventoryStore: @unchecked Sendable {
         )
       }
       var updatedRecord = current
+      updatedRecord.configuration = effectiveConfiguration(of: current)
       let output = try adapter.runInventoryAction(
         action,
         inputs: inputs,
@@ -1565,7 +2667,7 @@ public final class InventoryStore: @unchecked Sendable {
     let output = try Self.applyManagementAction(
       action.action,
       inputs: inputs,
-      configuration: current.configuration,
+      configuration: effectiveConfiguration(of: current),
       state: &nextState
     )
     try Self.validateStructuredResult(
@@ -1613,9 +2715,11 @@ public final class InventoryStore: @unchecked Sendable {
           "use the concrete world-object view interface for this runtime"
         )
       }
+      var resolvedObject = object
+      resolvedObject.configuration = effectiveConfiguration(of: object)
       let output = try runtimeRegistry.adapter(for: package.manifest).renderInventoryView(
         view,
-        record: object,
+        record: resolvedObject,
         limits: limits
       )
       try Self.validateStructuredResult(
@@ -1662,14 +2766,15 @@ public final class InventoryStore: @unchecked Sendable {
     of object: InventoryObjectRecord,
     manifest: ObjectPackageManifest? = nil
   ) -> [String: JSONValue] {
-    var result = object.configuration
+    var result = effectiveConfiguration(of: object)
     let fields =
       manifest?.management.fields
       ?? (try? package(contentHash: object.packageHash).manifest.management.fields) ?? []
+    let credentials = effectiveCredentialHandles(of: object)
     for field in fields where field.kind == .secret {
       result[field.id] = .object([
         "present": .bool(
-          object.credentialHandles[field.id].map(credentialStore.contains(handle:)) == true)
+          credentials[field.id].map(credentialStore.contains(handle:)) == true)
       ])
     }
     return result
@@ -1680,6 +2785,7 @@ public final class InventoryStore: @unchecked Sendable {
     return try mutate(id) { object in
       object.deleted = true
       object.credentialHandles = [:]
+      object.credentialInheritance = [:]
       object.revision += 1
       object.updatedAt = Date()
     }
@@ -1696,10 +2802,19 @@ public final class InventoryStore: @unchecked Sendable {
     )
   }
 
+  /// Releases the transient reference set owned by a WorldRuntime.  These
+  /// references are intentionally not part of the persisted Inventory
+  /// document; retaining an owner after a short-lived preview would otherwise
+  /// keep package content and credential versions alive indefinitely.
+  public func removeRuntimeReferences(owner: String) {
+    transientReferences.removeValue(forKey: owner)
+  }
+
   public func synchronizeWorldReferences(
     worldID: String,
     credentialHandles: Set<String>,
-    packageHashes: Set<String>
+    packageHashes: Set<String>,
+    persist: Bool = true
   ) throws {
     guard InventoryIdentity.isValid(worldID) else {
       throw MikroKhorosError.persistence("Inventory received an invalid world reference")
@@ -1710,7 +2825,11 @@ public final class InventoryStore: @unchecked Sendable {
       packageHashes: packageHashes
     )
     do {
-      try save()
+      if persist {
+        try save()
+      } else {
+        try validateDocument()
+      }
     } catch {
       document.worldReferences[worldID] = previous
       throw error
@@ -1834,6 +2953,162 @@ public final class InventoryStore: @unchecked Sendable {
     )
   }
 
+  private func effectiveConfiguration(
+    of object: InventoryObjectRecord,
+    visited: Set<String>
+  ) -> [String: JSONValue] {
+    guard object.isFork,
+      let provenance = object.forkProvenance,
+      object.worldBinding != nil,
+      !visited.contains(object.id),
+      let parent = document.objects.first(where: {
+        $0.id == provenance.parentInventoryObjectID && !$0.deleted
+      })
+    else {
+      return object.configuration
+    }
+
+    var result = effectiveConfiguration(of: parent, visited: visited.union([object.id]))
+    for (fieldID, value) in object.configurationOverrides {
+      result[fieldID] = value
+    }
+    return result
+  }
+
+  private func effectiveCredentialHandles(
+    of object: InventoryObjectRecord,
+    visited: Set<String>
+  ) -> [String: String] {
+    guard object.isFork,
+      let provenance = object.forkProvenance,
+      object.worldBinding != nil,
+      !visited.contains(object.id),
+      !object.credentialInheritance.isEmpty,
+      let parent = document.objects.first(where: {
+        $0.id == provenance.parentInventoryObjectID && !$0.deleted
+      })
+    else {
+      return object.credentialHandles
+    }
+
+    let parentHandles = effectiveCredentialHandles(
+      of: parent,
+      visited: visited.union([object.id])
+    )
+    var result: [String: String] = [:]
+    for (fieldID, mode) in object.credentialInheritance {
+      switch mode {
+      case .inherited:
+        if let handle = parentHandles[fieldID] {
+          result[fieldID] = handle
+        }
+      case .cleared:
+        result.removeValue(forKey: fieldID)
+      }
+    }
+    // A local value always wins over the inherited parent value. Local
+    // handles are copied last so an explicit fork value cannot be hidden by
+    // a stale parent or mode entry.
+    for (fieldID, handle) in object.credentialHandles {
+      result[fieldID] = handle
+    }
+    return result
+  }
+
+  private func effectiveRevision(
+    of object: InventoryObjectRecord,
+    visited: Set<String>
+  ) -> Int {
+    guard object.revision > 0 else { return object.revision }
+    guard object.isFork,
+      let provenance = object.forkProvenance,
+      object.worldBinding != nil,
+      !visited.contains(object.id),
+      let parent = document.objects.first(where: {
+        $0.id == provenance.parentInventoryObjectID && !$0.deleted
+      })
+    else {
+      return object.revision
+    }
+    let parentRevision = effectiveRevision(of: parent, visited: visited.union([object.id]))
+    // New forks persist a revision bump whenever an inherited field changes
+    // on their General source, so their own revision is the canonical
+    // effective version. Keep the parent maximum only as a deterministic
+    // compatibility fallback for old documents written before propagation.
+    return max(object.revision, parentRevision)
+  }
+
+  private func bumpInheritedForkRevisions(
+    from parentID: String,
+    changedFieldIDs: Set<String>
+  ) throws {
+    guard !changedFieldIDs.isEmpty else { return }
+    for index in document.objects.indices {
+      let fork = document.objects[index]
+      guard !fork.deleted,
+        fork.isFork,
+        fork.forkProvenance?.parentInventoryObjectID == parentID,
+        changedFieldIDs.contains(where: { fork.configurationOverrides[$0] == nil })
+      else { continue }
+      guard fork.revision < Int.max else {
+        throw MikroKhorosError.runtime(
+          "inventory.revision_exhausted",
+          "the Inventory source revision cannot be increased further",
+          details: ["object": fork.id]
+        )
+      }
+      document.objects[index].revision += 1
+      document.objects[index].updatedAt = Date()
+    }
+  }
+
+  private func bumpInheritedForkRevisions(
+    from parentID: String,
+    secretFieldIDs: Set<String>
+  ) throws {
+    guard !secretFieldIDs.isEmpty else { return }
+    for index in document.objects.indices {
+      let fork = document.objects[index]
+      guard !fork.deleted,
+        fork.isFork,
+        fork.forkProvenance?.parentInventoryObjectID == parentID,
+        secretFieldIDs.contains(where: {
+          fork.credentialInheritance[$0] == .inherited
+        })
+      else { continue }
+      guard fork.revision < Int.max else {
+        throw MikroKhorosError.runtime(
+          "inventory.revision_exhausted",
+          "the Inventory source revision cannot be increased further",
+          details: ["object": fork.id]
+        )
+      }
+      document.objects[index].revision += 1
+      document.objects[index].updatedAt = Date()
+    }
+  }
+
+  private func parentEffectiveValue(
+    for object: InventoryObjectRecord,
+    fieldID: String
+  ) -> JSONValue? {
+    guard let parentID = object.forkProvenance?.parentInventoryObjectID,
+      let parent = document.objects.first(where: { $0.id == parentID && !$0.deleted })
+    else { return nil }
+    return effectiveConfiguration(of: parent)[fieldID]
+  }
+
+  private func validate(scope: InventoryObjectScope) throws {
+    if case .world(let worldID) = scope {
+      guard InventoryIdentity.isValid(worldID) else {
+        throw MikroKhorosError.runtime(
+          "world.id_invalid",
+          "the selected world identity is invalid"
+        )
+      }
+    }
+  }
+
   private func validateKnownConfiguration(
     _ configuration: [String: JSONValue],
     manifest: ObjectPackageManifest
@@ -1882,6 +3157,7 @@ public final class InventoryStore: @unchecked Sendable {
 
   private func mutate(
     _ id: String,
+    afterChange: (() throws -> Void)? = nil,
     change: (inout InventoryObjectRecord) throws -> Void
   ) throws -> InventoryObjectRecord {
     guard let index = document.objects.firstIndex(where: { $0.id == id && !$0.deleted }) else {
@@ -1890,13 +3166,35 @@ public final class InventoryStore: @unchecked Sendable {
         "the Inventory object does not exist"
       )
     }
-    let prior = document.objects[index]
+    let prior = document
     do {
       try change(&document.objects[index])
+      try afterChange?()
       try save()
       return document.objects[index]
     } catch {
-      document.objects[index] = prior
+      document = prior
+      throw error
+    }
+  }
+
+  private func mutateWithoutSaving(
+    _ id: String,
+    change: (inout InventoryObjectRecord) throws -> Void
+  ) throws -> InventoryObjectRecord {
+    guard let index = document.objects.firstIndex(where: { $0.id == id && !$0.deleted }) else {
+      throw MikroKhorosError.runtime(
+        "inventory.object_not_found",
+        "the Inventory object does not exist"
+      )
+    }
+    let prior = document
+    do {
+      try change(&document.objects[index])
+      try validateDocument()
+      return document.objects[index]
+    } catch {
+      document = prior
       throw error
     }
   }
@@ -2040,11 +3338,85 @@ public final class InventoryStore: @unchecked Sendable {
       else {
         throw MikroKhorosError.persistence("Inventory contains invalid package lineage")
       }
+      guard object.scopeMoveHistory.count <= 10_000 else {
+        throw MikroKhorosError.persistence("Inventory contains too many scope-move audits")
+      }
+      var auditIDs = Set<String>()
+      var previousAudit: InventoryScopeMoveAudit?
+      for audit in object.scopeMoveHistory {
+        guard InventoryIdentity.isValid(audit.id),
+          auditIDs.insert(audit.id).inserted,
+          audit.sourceRevision > 0,
+          audit.sourceRevision <= object.revision,
+          audit.from != audit.to,
+          audit.packageID == object.packageID,
+          audit.packageVersion == object.packageVersion,
+          audit.packageHash == object.packageHash
+        else {
+          throw MikroKhorosError.persistence(
+            "Inventory contains an invalid scope-move audit"
+          )
+        }
+        try validate(scope: audit.from)
+        try validate(scope: audit.to)
+        if let previousAudit {
+          guard previousAudit.to == audit.from else {
+            throw MikroKhorosError.persistence(
+              "Inventory scope-move audits are not a continuous lineage"
+            )
+          }
+        }
+        if let parentID = audit.forkParentInventoryObjectID {
+          guard InventoryIdentity.isValid(parentID),
+            let parentRevision = audit.forkParentRevision,
+            parentRevision > 0
+          else {
+            throw MikroKhorosError.persistence(
+              "Inventory scope-move audit has invalid fork provenance"
+            )
+          }
+        } else {
+          guard audit.forkParentRevision == nil else {
+            throw MikroKhorosError.persistence(
+              "Inventory scope-move audit has a parent revision without a parent"
+            )
+          }
+        }
+        previousAudit = audit
+      }
+      if let previousAudit {
+        guard previousAudit.to == object.scope else {
+          throw MikroKhorosError.persistence(
+            "Inventory scope-move audit does not end at the object's current scope"
+          )
+        }
+      }
       if let provenance = object.forkProvenance {
         guard InventoryIdentity.isValid(provenance.parentInventoryObjectID),
-          provenance.parentRevision > 0
+          provenance.parentRevision > 0,
+          object.worldBinding != nil
         else {
           throw MikroKhorosError.persistence("Inventory contains invalid fork provenance")
+        }
+        if let parent = document.objects.first(where: {
+          $0.id == provenance.parentInventoryObjectID
+        }) {
+          // Deleted forks retain immutable provenance for audit/replay even
+          // after their General parent is moved into a world.  Active forks
+          // still require a General parent; only the tombstone is allowed to
+          // outlive that parent scope.
+          guard object.deleted || (parent.forkProvenance == nil && parent.worldBinding == nil)
+          else {
+            throw MikroKhorosError.persistence(
+              "Inventory fork provenance must point to a General object"
+            )
+          }
+        }
+      } else {
+        guard object.configurationOverrides.isEmpty else {
+          throw MikroKhorosError.persistence(
+            "Inventory non-fork objects cannot contain configuration overrides"
+          )
         }
       }
       if let binding = object.worldBinding {
@@ -2065,9 +3437,15 @@ public final class InventoryStore: @unchecked Sendable {
         }
       }
       try validateKnownConfiguration(object.configuration, manifest: package.manifest)
+      try validateKnownConfiguration(object.configurationOverrides, manifest: package.manifest)
       let secretFields = Set(
         package.manifest.management.fields.filter { $0.kind == .secret }.map(\.id))
       guard Set(object.credentialHandles.keys).isSubset(of: secretFields),
+        object.isFork || object.credentialInheritance.isEmpty,
+        object.credentialInheritance.keys.allSatisfy(secretFields.contains),
+        Set(object.credentialHandles.keys).isDisjoint(
+          with: Set(object.credentialInheritance.keys)
+        ),
         object.credentialHandles.values.allSatisfy(InventoryIdentity.isValid)
       else {
         throw MikroKhorosError.persistence("Inventory contains invalid credential handles")
@@ -2162,10 +3540,10 @@ public final class InventoryStore: @unchecked Sendable {
       let value = !(state[action.key!]?.boolValue ?? false)
       state[action.key!] = .bool(value)
       return .bool(value)
-    case .report:
+    case .notification, .report:
       throw MikroKhorosError.runtime(
         "inventory.action_invalid",
-        "Inventory management actions cannot emit world-object reports"
+        "Inventory management actions cannot emit world-object notifications"
       )
     }
   }
@@ -2248,7 +3626,7 @@ public final class InventoryStore: @unchecked Sendable {
 enum BoundedPackageFile {
   static func read(_ url: URL, maximumBytes: Int) throws -> Data {
     guard maximumBytes > 0 else {
-      throw MikroKhorosError.configuration("maximum-package-bytes must be positive")
+      throw MikroKhorosError.configuration("maximum-object-source-bytes must be positive")
     }
     let handle: FileHandle
     do {
@@ -2256,7 +3634,7 @@ enum BoundedPackageFile {
     } catch {
       throw MikroKhorosError.runtime(
         "object_package.read_failed",
-        "the local object package could not be opened"
+        "the local object source could not be opened"
       )
     }
     defer { try? handle.close() }
@@ -2386,7 +3764,7 @@ public enum ObjectPackageDownloader {
     sessionConfiguration: URLSessionConfiguration
   ) async throws -> Data {
     guard maximumBytes > 0 else {
-      throw MikroKhorosError.configuration("maximum-package-bytes must be positive")
+      throw MikroKhorosError.configuration("maximum-object-source-bytes must be positive")
     }
     try acquisitionPolicy.validate(url)
     return try await BoundedPackageDownload(
@@ -2565,8 +3943,48 @@ public enum ProductStateLockError: Error, Equatable, Sendable {
 }
 
 public final class ProductStateLock {
+  private static let legacyLockStaleAge: TimeInterval = 300
   private let url: URL
   private var acquired = false
+
+  /// The canonical product root protected by this lock.  Exposing the root
+  /// lets a composite mutation prove that the lock and its transaction cover
+  /// the same product tree instead of accepting an arbitrary lock object.
+  public var protectedRoot: URL {
+    url.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
+  }
+
+  /// Whether this lock instance still owns its lock directory.  A lock is
+  /// intentionally a class so callers can pass the same ownership proof
+  /// through a synchronous mutation without manufacturing a second lock.
+  public var isHeld: Bool { acquired }
+
+  /// Validates that this acquired lock protects exactly `root`.
+  ///
+  /// Composite Inventory + World mutations use this as their capability
+  /// boundary.  Comparing canonical paths prevents a caller from holding a
+  /// lock for one product tree while saving documents in another tree.
+  public func validate(protecting root: URL) throws {
+    let expected = root.resolvingSymlinksInPath().standardizedFileURL
+    guard acquired else {
+      throw MikroKhorosError.runtime(
+        "persistence.lock_not_held",
+        "the product lock is no longer held for this mutation",
+        suggestions: ["acquire ProductStateLock for the exact product root"]
+      )
+    }
+    guard protectedRoot == expected else {
+      throw MikroKhorosError.runtime(
+        "persistence.lock_scope_mismatch",
+        "the product lock protects a different product root",
+        details: [
+          "lock_root": protectedRoot.path,
+          "requested_root": expected.path,
+        ],
+        suggestions: ["hold the lock created for the runtime's product root"]
+      )
+    }
+  }
 
   public convenience init(root: URL = MikroKhorosPaths.root) throws {
     do {
@@ -2631,7 +4049,30 @@ public final class ProductStateLock {
       let pid = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)),
       pid > 0,
       !processIsRunning(pid)
-    else { return false }
+    else {
+      // A process can crash between mkdir and writing its owner marker.  Such
+      // an empty lock has no safe PID to inspect, so only an old empty
+      // directory is eligible for removal; a fresh directory remains a live
+      // lock.
+      let manager = FileManager.default
+      guard !manager.fileExists(atPath: ownerURL.path),
+        let values = try? url.resourceValues(forKeys: [.contentModificationDateKey]),
+        let modified = values.contentModificationDate,
+        Date().timeIntervalSince(modified) >= legacyLockStaleAge,
+        let children = try? manager.contentsOfDirectory(
+          at: url,
+          includingPropertiesForKeys: nil,
+          options: [.skipsHiddenFiles]
+        ),
+        children.isEmpty
+      else { return false }
+      do {
+        try manager.removeItem(at: url)
+        return true
+      } catch {
+        return false
+      }
+    }
     do {
       try FileManager.default.removeItem(at: url)
       return true
@@ -2655,6 +4096,11 @@ public final class ProductStateLock {
 }
 
 public enum AtomicFileStore {
+  /// A sidecar lock created by an interrupted write may outlive its writer.
+  /// New locks carry an owner PID, while the age fallback only handles an
+  /// empty legacy sidecar after a deliberately conservative interval.
+  private static let legacyLockStaleAge: TimeInterval = 300
+
   public static func write(_ data: Data, to url: URL, lockURL: URL) throws {
     let manager = FileManager.default
     let directory = url.deletingLastPathComponent()
@@ -2728,9 +4174,20 @@ public enum AtomicFileStore {
     for _ in 0..<100 {
       do {
         try manager.createDirectory(at: url, withIntermediateDirectories: false)
+        let ownerURL = url.appendingPathComponent("owner", isDirectory: false)
+        do {
+          try Data(String(ProcessInfo.processInfo.processIdentifier).utf8).write(
+            to: ownerURL,
+            options: [.atomic]
+          )
+        } catch {
+          try? manager.removeItem(at: url)
+          throw error
+        }
         acquired = true
         break
       } catch {
+        if Self.removeAbandonedLock(at: url) { continue }
         Thread.sleep(forTimeInterval: 0.05)
       }
     }
@@ -2739,6 +4196,58 @@ public enum AtomicFileStore {
     }
     defer { try? manager.removeItem(at: url) }
     return try body()
+  }
+
+  private static func removeAbandonedLock(at url: URL) -> Bool {
+    let manager = FileManager.default
+    let ownerURL = url.appendingPathComponent("owner", isDirectory: false)
+    if let data = try? Data(contentsOf: ownerURL),
+      let text = String(data: data, encoding: .utf8),
+      let pid = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)),
+      pid > 0,
+      !processIsRunning(pid)
+    {
+      do {
+        try manager.removeItem(at: url)
+        return true
+      } catch {
+        return false
+      }
+    }
+
+    // Sidecars created by versions before the owner marker was introduced
+    // cannot be attributed to a process.  Never remove a populated or fresh
+    // directory: only an empty, old directory is eligible for cleanup.
+    guard !manager.fileExists(atPath: ownerURL.path),
+      let values = try? url.resourceValues(forKeys: [.contentModificationDateKey]),
+      let modified = values.contentModificationDate,
+      Date().timeIntervalSince(modified) >= legacyLockStaleAge,
+      let children = try? manager.contentsOfDirectory(
+        at: url,
+        includingPropertiesForKeys: nil,
+        options: [.skipsHiddenFiles]
+      ),
+      children.isEmpty
+    else { return false }
+    do {
+      try manager.removeItem(at: url)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  private static func processIsRunning(_ pid: Int32) -> Bool {
+    #if os(Windows)
+      let process = OpenProcess(DWORD(PROCESS_QUERY_LIMITED_INFORMATION), false, DWORD(pid))
+      guard let process else { return false }
+      defer { CloseHandle(process) }
+      var code: DWORD = 0
+      return GetExitCodeProcess(process, &code) && code == STILL_ACTIVE
+    #else
+      if kill(pid, 0) == 0 { return true }
+      return errno == EPERM
+    #endif
   }
 }
 

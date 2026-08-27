@@ -15,79 +15,71 @@
 import { test, expect, openFresh, selectWebView, waitForRequestCount } from "./fixtures.mjs";
 
 test.describe("local Web reliability contract", () => {
-  test("exchanges a fresh fragment once, removes it, and carries the cookie to projections", async ({ page, host }) => {
-    const token = host.installBootstrapToken();
-
-    await openFresh(page, host, { token });
+  test("opens the direct loopback URL without a bootstrap exchange, cookie, or fragment", async ({ page, host }) => {
+    await openFresh(page, host);
 
     expect(new URL(page.url()).hash).toBe("");
     expect(await page.evaluate(() => window.location.hash)).toBe("");
-
-    const cookies = await page.context().cookies(host.baseURL);
-    const sessionCookie = cookies.find((cookie) => cookie.name === "khoros_session_browser_test");
-    expect(sessionCookie?.httpOnly).toBe(true);
-    expect(sessionCookie?.value).toMatch(/^[0-9a-f]{64}$/);
-
-    const sessionRequest = host.requests({ path: "/api/v1/session", method: "POST" })[0];
-    expect(JSON.parse(sessionRequest.body).token).toBe(token);
-    const worldRequest = host.requests({ path: "/api/v1/world", method: "GET" })[0];
-    expect(worldRequest.headers.cookie).toContain(`${sessionCookie.name}=${sessionCookie.value}`);
-    expect(worldRequest.response.status).toBe(200);
+    expect(await page.context().cookies(host.baseURL)).toEqual([]);
+    expect(host.requestCount("/api/v1/session", "POST")).toBe(0);
+    expect(host.transportViolations()).toEqual([]);
+    expect(host.requestCount("/api/v1/world", "GET")).toBeGreaterThan(0);
+    expect(host.requestCount("/api/v1/web/capabilities", "GET")).toBeGreaterThan(0);
   });
 
-  test("replaying the same link in its browser context is idempotent and retains the same cookie", async ({ page, host }) => {
-    const token = host.installBootstrapToken();
-    const launch = host.launchURL(token);
+  test("normalizes an obsolete fragment without treating its value as authentication", async ({ page, host }) => {
+    await page.goto(`${host.url()}#obsolete-fragment-value`);
+    await expect(page.locator("#globalWebState")).toBeHidden();
+    await expect(page.locator("#worldStatus")).toBeHidden();
+    expect(new URL(page.url()).hash).toBe("");
+    expect(host.requestCount("/api/v1/session", "POST")).toBe(0);
+    expect(host.transportViolations()).toEqual([]);
+  });
 
-    await openFresh(page, host, { token });
-    const firstCookie = (await page.context().cookies(host.baseURL))
-      .find((cookie) => cookie.name === "khoros_session_browser_test");
-    expect(firstCookie).toBeTruthy();
+  test("does not send legacy loopback cookies to direct API requests", async ({ page, host }) => {
+    const parsed = new URL(host.baseURL);
+    await page.context().addCookies([{
+      name: "legacy_khoros_session",
+      value: "stale",
+      domain: parsed.hostname,
+      path: "/",
+    }]);
+    await openFresh(page, host);
+    expect(await page.context().cookies(host.baseURL)).toHaveLength(1);
+    expect(host.transportViolations()).toEqual([]);
+    expect(host.requests().filter((request) => request.path.startsWith("/api/")).every((request) => !request.headers.cookie)).toBe(true);
+  });
 
-    await page.goto(launch);
+  test("reloads and opens a deep link in new tabs and browser profiles", async ({ page, browser, host }) => {
+    await openFresh(page, host);
+    await page.reload();
     await expect(page.locator("#globalWebState")).toBeHidden();
     await expect(page.locator("#worldStatus")).toBeHidden();
 
-    const secondCookie = (await page.context().cookies(host.baseURL))
-      .find((cookie) => cookie.name === "khoros_session_browser_test");
-    expect(secondCookie?.value).toBe(firstCookie?.value);
-    expect(host.requestCount("/api/v1/session", "POST")).toBe(2);
-    const sessionResponses = host.requests({ path: "/api/v1/session", method: "POST" })
-      .map((request) => request.response?.status);
-    expect(sessionResponses).toEqual([200, 200]);
-  });
+    const deepLink = host.url("view=inventory");
+    await page.goto(deepLink);
+    await expect(page.locator("#workspaceTitle")).toHaveText("Inventory");
+    await expect(page.locator("#globalWebState")).toBeHidden();
+    expect(new URL(page.url()).hash).toBe("");
 
-  test("rejects a consumed launch token in a separate browser context", async ({ page, browser, host }) => {
-    const token = host.installBootstrapToken();
-    const launch = host.launchURL(token);
-    await openFresh(page, host, { token });
+    const secondPage = await page.context().newPage();
+    await secondPage.goto(deepLink);
+    await expect(secondPage.locator("#workspaceTitle")).toHaveText("Inventory");
+    await expect(secondPage.locator("#globalWebState")).toBeHidden();
+    await secondPage.close();
 
     const secondContext = await browser.newContext();
-    const secondPage = await secondContext.newPage();
+    const profilePage = await secondContext.newPage();
     try {
-      await secondPage.goto(launch);
-      const globalState = secondPage.locator("#globalWebState");
-      await expect(globalState).toBeVisible();
-      await expect(globalState).toContainText("Launch link unavailable");
-      await expect(globalState).toContainText("already used in another browser");
-      expect(new URL(secondPage.url()).hash).toBe("");
-      expect(host.requests({ path: "/api/v1/session", method: "POST" })
-        .at(-1).response.status).toBe(401);
+      await profilePage.goto(host.url("view=packages"));
+      await expect(profilePage.locator("#workspaceTitle")).toHaveText("Inventory");
+      await expect(profilePage.locator("#globalWebState")).toBeHidden();
+      expect(await secondContext.cookies(host.baseURL)).toEqual([]);
     } finally {
       await secondContext.close();
     }
-  });
-
-  test("turns a projection 401 into a global session-ended state", async ({ page, host }) => {
-    await openFresh(page, host);
-    host.expireSessions();
-
-    await page.reload();
-    const globalState = page.locator("#globalWebState");
-    await expect(globalState).toBeVisible();
-    await expect(globalState).toContainText("Session ended");
-    await expect(globalState).toContainText("This local session has ended");
-    await expect(page.locator("#worldCommandInput")).toBeDisabled();
+    expect(host.requestCount("/api/v1/session", "POST")).toBe(0);
+    expect(host.transportViolations()).toEqual([]);
   });
 
   test("keeps stale view data and exposes a request ID after a bounded 503 refresh", async ({ page, host }) => {
@@ -118,7 +110,7 @@ test.describe("local Web reliability contract", () => {
       failureBody: { error: "projection_unavailable" },
       failureRequestID: "world-retry-budget",
     });
-    await page.goto(host.launchURL(host.installBootstrapToken()));
+    await page.goto(host.url());
 
     await expect(page.locator("#worldStatus h1")).toHaveText("This world could not be opened");
     await expect(page.locator("#worldStatus")).toContainText("Retry");
@@ -134,7 +126,7 @@ test.describe("local Web reliability contract", () => {
       failureClose: true,
       failureRequestID: "network-refused",
     });
-    await page.goto(host.launchURL(host.installBootstrapToken()));
+    await page.goto(host.url());
 
     const globalState = page.locator("#globalWebState");
     await expect(globalState).toBeVisible();
@@ -152,7 +144,7 @@ test.describe("local Web reliability contract", () => {
 
   test("renders a global contract-mismatch state for a malformed successful response", async ({ page, host }) => {
     host.setRoute("capabilities", { body: { ok: true } });
-    await page.goto(host.launchURL(host.installBootstrapToken()));
+    await page.goto(host.url());
 
     const globalState = page.locator("#globalWebState");
     await expect(globalState).toBeVisible();
@@ -163,7 +155,7 @@ test.describe("local Web reliability contract", () => {
 
   test("treats malformed World JSON as a global contract mismatch", async ({ page, host }) => {
     host.setRoute("world", { body: "{malformed" });
-    await page.goto(host.launchURL(host.installBootstrapToken()));
+    await page.goto(host.url());
 
     const globalState = page.locator("#globalWebState");
     await expect(globalState).toBeVisible();
@@ -182,13 +174,13 @@ test.describe("local Web reliability contract", () => {
           state: "degraded",
           issues: [
             { code: "world_objects_unavailable", scope: "world_objects", subjectID: "0123456789abcdef0123456789abcdef" },
-            { code: "world_reports_unavailable", scope: "reports" },
+            { code: "world_notifications_unavailable", scope: "notifications" },
           ],
         },
       },
     });
 
-    await page.goto(host.launchURL(host.installBootstrapToken()));
+    await page.goto(host.url());
     await expect(page.locator("#globalWebState")).toBeHidden();
 
     const status = page.locator("#worldStatus");
@@ -196,7 +188,7 @@ test.describe("local Web reliability contract", () => {
     await expect(status.locator("h1")).toHaveText("World partially available");
     await expect(status).toContainText("Some World details could not be loaded");
     await expect(status).toContainText("World objects unavailable (World objects)");
-    await expect(status).toContainText("World reports unavailable (Reports)");
+    await expect(status).toContainText("World notifications unavailable (Notifications)");
     await expect(page.locator("#globalWebState")).toBeHidden();
     await expect(page.locator("#entityLayer .world-cell").first()).toBeVisible();
     await expect(page.locator("#worldCommandInput")).toBeEnabled();
@@ -207,7 +199,7 @@ test.describe("local Web reliability contract", () => {
     const malformed = { ...current.body };
     delete malformed.container;
     host.setRoute("world", { body: malformed });
-    await page.goto(host.launchURL(host.installBootstrapToken()));
+    await page.goto(host.url());
 
     const globalState = page.locator("#globalWebState");
     await expect(globalState).toBeVisible();
@@ -226,7 +218,7 @@ test.describe("local Web reliability contract", () => {
         },
       },
     });
-    await page.goto(host.launchURL(host.installBootstrapToken()));
+    await page.goto(host.url());
 
     await expect(page.locator("#globalWebState")).toBeVisible();
     await expect(page.locator("#globalWebState")).toContainText("Web assets need reinstalling");
@@ -250,7 +242,7 @@ test.describe("local Web reliability contract", () => {
   test("navigates across every Web domain view and back to World with valid projections", async ({ page, host }) => {
     await openFresh(page, host);
 
-    for (const view of ["agentManager", "inventory", "packages", "templates", "settings"]) {
+    for (const view of ["agentManager", "inventory", "templates", "settings"]) {
       await selectWebView(page, view);
       await expect(page.locator("#workspaceState")).toBeHidden();
       await expect(page.locator("#workspaceContent")).not.toBeEmpty();
@@ -262,10 +254,12 @@ test.describe("local Web reliability contract", () => {
     await expect(page.locator("#workspaceMain")).toBeHidden();
     await expect(page.locator("#worldStatus")).toBeHidden();
 
-    for (const path of ["/api/v1/agents", "/api/v1/inventory", "/api/v1/packages", "/api/v1/templates", "/api/v1/settings"]) {
+    for (const path of ["/api/v1/agents", "/api/v1/inventory", "/api/v1/templates", "/api/v1/settings"]) {
       expect(host.requestCount(path, "GET")).toBeGreaterThan(0);
       expect(host.requests({ path, method: "GET" }).every((request) => request.response?.status === 200)).toBe(true);
     }
+    const packagesResponse = await page.request.get(`${host.baseURL}/api/v1/packages`);
+    expect(packagesResponse.status()).toBe(404);
   });
 
   test("does not automatically retry a failed World mutation", async ({ page, host }) => {

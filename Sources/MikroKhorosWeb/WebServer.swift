@@ -35,11 +35,11 @@ private let webMaximumRequestLineCharacters = 8_192
 private let webMaximumHeaderBytes = 16_384
 private let webMaximumWorldCreationBytes = 512
 private let webMaximumAgentAdditionBytes = 1_024
+private let webMaximumInventoryScopeMoveBytes = 2_048
 private let webMaximumCommandRequestBytes = 8_192
 private let webMaximumCommandSourceCharacters = 4_096
 private let webMaximumCapabilityRequestBytes = 64 * 1_024
 private let webMaximumCapabilityStreamChunkBytes = 256 * 1_024 + 128
-private let webTokenLifetime: TimeInterval = 90
 private let webRequestIDHeader = "x-mikrokhoros-request-id"
 private let webBindRetryDelaysMilliseconds: [Int64] = [50, 100, 200, 400, 800]
 private let webListenerProbeTimeoutMilliseconds: Int64 = 250
@@ -116,10 +116,14 @@ private func webMillisecondsRemaining(until deadline: ContinuousClock.Instant) -
 }
 
 private let webRouteKeys: Set<String> = [
-  "view", "world", "container", "focus", "agent", "source", "folder", "package", "version",
+  "view", "world", "container", "focus", "agent", "source", "folder", "inventoryGroup", "package",
+  "version",
   "template", "setting",
 ]
 private let webViews: Set<String> = [
+  // `packages` is accepted only so an older bookmark can reach the app and
+  // be redirected to the canonical Inventory surface. It is not advertised
+  // by the primary Web navigation or capability catalog.
   "world", "agentManager", "inventory", "packages", "templates", "settings",
 ]
 private let webRouteIdentityKeys: Set<String> = ["world", "container", "focus"]
@@ -238,7 +242,7 @@ private final class WebStreamLifetime: @unchecked Sendable {
   }
 }
 
-private struct WebSessionBoundStream: Sendable {
+private struct WebBoundStream: Sendable {
   let stream: AsyncThrowingStream<String, Error>
   let lifetime: WebStreamLifetime
 }
@@ -261,19 +265,35 @@ public final class KhorosWebRouter: @unchecked Sendable {
   private let webProjections: WebProjectionService
   private let commandConsole: (any WorldCommandConsoleServing)?
   private let webCapabilities: (any WebCapabilityServing)?
-  private let sessions: WebSessionStore
+  /// The dedicated product-data reset service is intentionally held by the
+  /// router, rather than exposed as a generic capability.  Its state machine
+  /// therefore remains the single authority for the two confirmations and
+  /// the delayed second confirmation.
+  private let productDataReset: ProductDataResetService?
+  /// The scope-move service owns the short-lived confirmation map.  Keep one
+  /// service per local Web router so a browser can perform preview -> first
+  /// confirmation -> delayed second confirmation across separate requests.
+  /// Its own confirmation lock remains the authority for token transitions;
+  /// this lock only protects lazy service construction.
+  private let inventoryScopeMoveStateLock = NSLock()
+  private var inventoryScopeMoveService: InventoryScopeMoveService?
   private let assets: WebAssetStore
+  /// A router is the native authority boundary for one host instance.  The
+  /// capability layer still needs a private action context to bind prepared
+  /// plans and command requests, but that value never comes from browser
+  /// input.
+  private let actionContextID: String
   private let stateLock = NSLock()
+  private let productDataResetLock = NSLock()
   private var expectedHost = "127.0.0.1:0"
   private var expectedOrigin = "http://127.0.0.1:0"
-  private var expectedSessionCookieName = "khoros_session_0"
 
   public init(
     projection: WorldProjectionService,
     commandConsole: (any WorldCommandConsoleServing)? = nil,
     webCapabilities: (any WebCapabilityServing)? = nil,
     assets: WebAssetStore = WebAssetStore(),
-    sessions: WebSessionStore = WebSessionStore()
+    productDataReset: ProductDataResetService? = nil
   ) {
     self.projection = projection
     worldCreation = WorldCreationService(layout: projection.layout)
@@ -281,20 +301,20 @@ public final class KhorosWebRouter: @unchecked Sendable {
     webProjections = WebProjectionService(layout: projection.layout)
     self.commandConsole = commandConsole
     self.webCapabilities = webCapabilities
+    self.productDataReset =
+      productDataReset
+      ?? (try? ProductDataResetService(
+        root: projection.layout.canonicalRoot
+      ))
     self.assets = assets
-    self.sessions = sessions
+    actionContextID = WebRandomToken.make()
   }
 
   public func setEndpoint(port: Int) {
     stateLock.lock()
     expectedHost = "127.0.0.1:\(port)"
     expectedOrigin = "http://127.0.0.1:\(port)"
-    expectedSessionCookieName = "khoros_session_\(port)"
     stateLock.unlock()
-  }
-
-  public func installBootstrapToken() -> String {
-    sessions.installBootstrapToken()
   }
 
   public func route(_ request: KhorosWebRequest) -> KhorosWebResponse {
@@ -338,14 +358,13 @@ public final class KhorosWebRouter: @unchecked Sendable {
 
   fileprivate func requiresStreamingRoute(_ request: KhorosWebRequest) -> Bool {
     guard let target = parseTarget(request.uri) else { return false }
-    return target.path == "/api/v1/web/report-follow"
+    return target.path == "/api/v1/web/notification-follow"
+      || target.path == "/api/v1/web/report-follow"
   }
 
   /// Produces the terminal response used when a decoded request arrives after
-  /// the listener has entered graceful shutdown.  Authentication still uses
-  /// the ordinary host/port-bound cookie check: an authenticated caller gets a
-  /// safe operational envelope, while an unauthenticated caller retains the
-  /// generic pre-authentication response.
+  /// the listener has entered graceful shutdown.  Authority is established by
+  /// the exact loopback Host/Origin pair; no browser credential is involved.
   fileprivate func serviceStoppingResponse(
     for request: KhorosWebRequest
   ) -> KhorosWebResponse {
@@ -353,10 +372,8 @@ public final class KhorosWebRouter: @unchecked Sendable {
     let response: KhorosWebResponse
     if !validHost(request.headers) || !validOrigin(request.headers, method: request.method) {
       response = failure(400)
-    } else if authenticatedSession(request.headers) != nil {
-      response = operationalFailure(503, code: "service_stopping", cause: "service_stopping")
     } else {
-      response = failure(400)
+      response = operationalFailure(503, code: "service_stopping", cause: "service_stopping")
     }
     return headResponseIfNeeded(
       finalize(
@@ -407,12 +424,10 @@ public final class KhorosWebRouter: @unchecked Sendable {
       else { return .response(failure(400)) }
     }
     guard let target = parseTarget(request.uri), target.query.isEmpty,
-      target.path == "/api/v1/web/report-follow"
+      target.path == "/api/v1/web/notification-follow"
+        || target.path == "/api/v1/web/report-follow"
     else { return .response(failure(400)) }
     guard request.method.uppercased() == "POST" else { return .response(failure(405)) }
-    guard let sessionID = authenticatedSession(request.headers) else {
-      return .response(failure(401))
-    }
     guard request.headers["content-type"]?.count == 1,
       request.headers["content-type"]?.first == "application/json"
     else { return .response(failure(415)) }
@@ -422,32 +437,32 @@ public final class KhorosWebRouter: @unchecked Sendable {
     guard let webCapabilities else {
       return .response(operationalFailure(503, code: "capability_unavailable"))
     }
-    let context = webCapabilityContext(sessionID: sessionID)
+    let context = webCapabilityContext()
     do {
+      // Keep already-open clients on the old report spelling working, while
+      // validating and executing the canonical notification capability.
+      let operationID = canonicalNotificationCapabilityID(body.operationID)
+      let descriptor = try webCapabilities.descriptors(in: context)
+        .first(where: { $0.id == operationID })
       guard
-        try webCapabilities.descriptors(in: context)
-          .first(where: { $0.id == body.operationID })?.interaction == .reportStream
+        descriptor?.interaction == .notificationStream
+          || descriptor?.interaction == .reportStream
       else { return .response(failure(400)) }
-      let stream = try await webCapabilities.reportStream(
+      let stream = try await webCapabilities.notificationStream(
         WebCapabilityRequest(
-          capabilityID: body.operationID,
+          capabilityID: operationID,
           fields: body.fields,
           exactWorldID: body.worldID,
-          sessionID: sessionID,
-          interaction: .reportStream
+          sessionID: actionContextID,
+          interaction: .notificationStream
         ),
         in: context
       )
-      guard let sessionExpiry = sessions.expiration(for: sessionID) else {
-        return .response(failure(401))
-      }
       var headers = securityHeaders
       headers["content-type"] = "text/plain; charset=utf-8"
       headers["transfer-encoding"] = "chunked"
-      let bounded = sessionBoundStream(
-        stream,
-        sessionID: sessionID,
-        expiresAt: sessionExpiry
+      let bounded = lifetimeBoundStream(
+        stream
       )
       return .stream(
         headers: headers,
@@ -478,11 +493,11 @@ public final class KhorosWebRouter: @unchecked Sendable {
 
     guard let target = parseTarget(request.uri) else { return failure(400) }
     let method = request.method.uppercased()
-    if method == "POST" && target.path == "/api/v1/session" {
-      return session(request: request, target: target)
-    }
+    // Browser bootstrap/session exchange was intentionally removed.  The
+    // local listener is already the authority boundary and serves its API
+    // directly after the exact Host/Origin check above.
+    if target.path == "/api/v1/session" { return failure(404) }
     if method == "POST" {
-      guard authenticatedSession(request.headers) != nil else { return failure(401) }
       switch target.path {
       case "/api/v1/worlds":
         return createWorld(request: request, target: target)
@@ -493,8 +508,12 @@ public final class KhorosWebRouter: @unchecked Sendable {
       case "/api/v1/web/completions", "/api/v1/web/execute",
         "/api/v1/web/prepare", "/api/v1/web/commit",
         "/api/v1/web/secret", "/api/v1/web/agent-controller",
-        "/api/v1/web/report-follow":
+        "/api/v1/web/notification-follow", "/api/v1/web/report-follow":
         return operationalFailure(503, code: "capability_unavailable")
+      case "/api/v1/settings/data-reset":
+        return productDataResetMutation(request: request, target: target)
+      case "/api/v1/inventory/scope-move":
+        return inventoryScopeMoveMutation(request: request, target: target)
       default:
         return failure(405)
       }
@@ -519,19 +538,20 @@ public final class KhorosWebRouter: @unchecked Sendable {
       )
     }
     guard target.path.hasPrefix("/api/v1/") else { return failure(404) }
-    guard let sessionID = authenticatedSession(request.headers) else { return failure(401) }
     guard
       target.query.isEmpty || target.path == "/api/v1/world"
         || target.path == "/api/v1/object" || target.path == "/api/v1/world-agents"
     else { return failure(400) }
     switch target.path {
     case "/api/v1/web/capabilities":
-      return webCapabilityCatalog(sessionID: sessionID, headOnly: headOnly)
-    case "/api/v1/agents", "/api/v1/inventory",
-      "/api/v1/packages", "/api/v1/templates",
+      return webCapabilityCatalog(headOnly: headOnly)
+    case "/api/v1/agents", "/api/v1/inventory", "/api/v1/templates",
       "/api/v1/settings":
       guard target.query.isEmpty else { return failure(400) }
       return webProjection(target.path, headOnly: headOnly)
+    case "/api/v1/settings/data-reset":
+      guard target.query.isEmpty else { return failure(400) }
+      return productDataResetStatus(headOnly: headOnly)
     case "/api/v1/world":
       return world(target: target, headOnly: headOnly)
     case "/api/v1/object":
@@ -540,12 +560,17 @@ public final class KhorosWebRouter: @unchecked Sendable {
       return worldAgentOptions(target: target, headOnly: headOnly)
     case "/api/v1/worlds":
       return failure(405)
+    case "/api/v1/packages":
+      // Package storage is an implementation detail behind Inventory. Keep
+      // the old URL an explicit tombstone so it can never become a discoverable
+      // projection by accident when new API cases are added.
+      return failure(404)
     case "/api/v1/world-command/completions", "/api/v1/world-command/execute":
       return failure(405)
     case "/api/v1/web/completions", "/api/v1/web/execute",
       "/api/v1/web/prepare", "/api/v1/web/commit",
       "/api/v1/web/secret", "/api/v1/web/agent-controller",
-      "/api/v1/web/report-follow":
+      "/api/v1/web/notification-follow", "/api/v1/web/report-follow":
       return failure(405)
     default:
       return failure(404)
@@ -572,15 +597,13 @@ public final class KhorosWebRouter: @unchecked Sendable {
       return failure(400)
     }
     guard request.method.uppercased() == "POST" else { return failure(405) }
-    guard let sessionID = authenticatedSession(request.headers) else { return failure(401) }
     guard request.headers["content-type"]?.count == 1,
       request.headers["content-type"]?.first == "application/json"
     else { return failure(415) }
     if target.path.hasPrefix("/api/v1/web/") {
       return await webCapabilityRoute(
         request,
-        target: target,
-        sessionID: sessionID
+        target: target
       )
     }
     guard request.body.count <= webMaximumCommandRequestBytes else { return failure(413) }
@@ -629,7 +652,6 @@ public final class KhorosWebRouter: @unchecked Sendable {
   }
 
   private func webCapabilityCatalog(
-    sessionID: String,
     headOnly: Bool
   ) -> KhorosWebResponse {
     guard let webCapabilities else {
@@ -637,8 +659,15 @@ public final class KhorosWebRouter: @unchecked Sendable {
     }
     do {
       let descriptors = try webCapabilities.descriptors(
-        in: webCapabilityContext(sessionID: sessionID)
-      )
+        in: webCapabilityContext()
+      ).filter { descriptor in
+        // The browser catalog is canonical by construction. Package storage
+        // and the old report-stream spelling remain accepted only as hidden
+        // compatibility paths for clients that already know them.
+        descriptor.placement != .packages
+          && descriptor.interaction != .reportStream
+          && descriptor.id != "inventoryReportsFollow"
+      }
       guard descriptors.map(\.id).count == Set(descriptors.map(\.id)).count else {
         return operationalFailure(
           503,
@@ -669,8 +698,6 @@ public final class KhorosWebRouter: @unchecked Sendable {
         return try json(webProjections.agents(), headOnly: headOnly)
       case "/api/v1/inventory":
         return try json(webProjections.inventory(), headOnly: headOnly)
-      case "/api/v1/packages":
-        return try json(webProjections.packages(), headOnly: headOnly)
       case "/api/v1/templates":
         return try json(webProjections.templates(), headOnly: headOnly)
       case "/api/v1/settings":
@@ -693,10 +720,448 @@ public final class KhorosWebRouter: @unchecked Sendable {
     }
   }
 
+  /// Resolves a typed ObjectSDK management field through the exact selected
+  /// World's human-host service.  The browser supplies only bounded identity
+  /// and entered values; it never receives a runtime or Inventory reference.
+  /// Objects that do not expose a host resolver simply return no dynamic
+  /// options and remain ordinary free-form controls.
+  private func resolveObjectManagementOptions(
+    objectID: String,
+    actionID: String,
+    fieldID: String,
+    query: String,
+    enteredValues: [String: JSONValue],
+    worldID: String
+  ) throws -> [ObjectManagementOption] {
+    let context = try ProductReadContext(layout: projection.layout)
+    let runtime = try context.withCanonicalRoot {
+      try context.worldRuntime(worldID: worldID)
+    }
+    guard let object = runtime.harness.findObject(objectID), object !== runtime.harness.world,
+      let host = try runtime.humanUsingHostService(for: object)
+    else { return [] }
+    let request = try ObjectManagementOptionRequest(
+      worldID: worldID,
+      objectID: objectID,
+      actionID: actionID,
+      fieldID: fieldID,
+      query: query,
+      enteredValues: enteredValues
+    )
+    return try context.withCanonicalRoot {
+      try host.resolveManagementOptions(request)
+    }
+  }
+
+  private func productDataResetStatus(headOnly: Bool) -> KhorosWebResponse {
+    guard let productDataReset else {
+      return operationalFailure(
+        503,
+        code: "capability_unavailable",
+        cause: "product_data_reset_unavailable"
+      )
+    }
+    productDataResetLock.lock()
+    defer { productDataResetLock.unlock() }
+    do {
+      try productDataReset.recoverPending()
+      return try json(
+        productDataResetResponse(includeToken: false),
+        headOnly: headOnly
+      )
+    } catch {
+      return operationalFailure(
+        503,
+        code: "capability_unavailable",
+        cause: "product_data_reset_status_failed"
+      )
+    }
+  }
+
+  private func productDataResetMutation(
+    request: KhorosWebRequest,
+    target: ParsedTarget
+  ) -> KhorosWebResponse {
+    guard target.query.isEmpty else { return failure(400) }
+    guard request.headers["content-type"]?.count == 1,
+      request.headers["content-type"]?.first == "application/json"
+    else { return failure(415) }
+    guard let body = StrictProductDataResetBody.decode(request.body) else {
+      return failure(400)
+    }
+    guard let productDataReset else {
+      return operationalFailure(
+        503,
+        code: "capability_unavailable",
+        cause: "product_data_reset_unavailable"
+      )
+    }
+
+    productDataResetLock.lock()
+    defer { productDataResetLock.unlock() }
+    do {
+      switch body.action {
+      case "preview":
+        try productDataReset.recoverPending()
+      case "confirm_first":
+        try productDataReset.recoverPending()
+        _ = try productDataReset.confirmFirst()
+      case "confirm_second":
+        try productDataReset.recoverPending()
+        guard let token = body.token else { return failure(400) }
+        _ = try productDataReset.confirmSecond(token: token)
+      case "cancel":
+        // Cancellation is also a startup/recovery boundary.  If a previous
+        // reset crashed after staging, restore that state before clearing the
+        // in-memory challenge so this endpoint cannot leave partial data
+        // behind.
+        try productDataReset.recoverPending()
+        productDataReset.cancelConfirmation()
+      default:
+        return failure(400)
+      }
+      return try json(productDataResetResponse(includeToken: body.action == "confirm_first"))
+    } catch {
+      return productDataResetFailure(error)
+    }
+  }
+
+  private func productDataResetResponse(
+    includeToken: Bool
+  ) throws -> WebProductDataResetResponse {
+    guard let productDataReset else {
+      throw MikroKhorosError.runtime(
+        "product.reset_unavailable",
+        "product data reset is unavailable"
+      )
+    }
+    let preview = try productDataReset.preview()
+    switch productDataReset.confirmationState {
+    case .awaitingFirstConfirmation:
+      return WebProductDataResetResponse(
+        state: "awaiting_first_confirmation",
+        root: preview.root.path,
+        dataEntryCount: preview.dataEntryCount,
+        emptyState: preview.dataEntryCount == 0 ? "first_run_empty" : nil,
+        challengeID: nil,
+        token: nil,
+        issuedAt: nil,
+        unlocksAt: nil,
+        expiresAt: nil,
+        secondsUntilUnlock: nil,
+        secondsUntilExpiry: nil,
+        removedExistingData: nil,
+        completedAt: nil
+      )
+    case .waitingForSecondConfirmation(let challenge):
+      let now = Date()
+      return WebProductDataResetResponse(
+        state: "waiting_for_second_confirmation",
+        root: challenge.root.path,
+        dataEntryCount: preview.dataEntryCount,
+        emptyState: nil,
+        challengeID: challenge.id,
+        token: includeToken ? challenge.token : nil,
+        issuedAt: challenge.issuedAt,
+        unlocksAt: challenge.unlocksAt,
+        expiresAt: challenge.expiresAt,
+        secondsUntilUnlock: challenge.secondsUntilUnlocked(at: now),
+        secondsUntilExpiry: challenge.secondsUntilExpiry(at: now),
+        removedExistingData: nil,
+        completedAt: nil
+      )
+    case .completed(let result):
+      return WebProductDataResetResponse(
+        state: "completed",
+        root: result.root.path,
+        dataEntryCount: 0,
+        emptyState: "first_run_empty",
+        challengeID: nil,
+        token: nil,
+        issuedAt: nil,
+        unlocksAt: nil,
+        expiresAt: nil,
+        secondsUntilUnlock: 0,
+        secondsUntilExpiry: nil,
+        removedExistingData: result.removedExistingData,
+        completedAt: result.completedAt
+      )
+    }
+  }
+
+  private func productDataResetFailure(_ error: Error) -> KhorosWebResponse {
+    guard let runtimeError = error as? MikroKhorosError else {
+      return operationalFailure(
+        503,
+        code: "capability_unavailable",
+        cause: "product_data_reset_failed"
+      )
+    }
+    let issue = runtimeError.issue
+    let conflictCodes: Set<String> = [
+      "product.reset_confirmation_required",
+      "product.reset_confirmation_invalid",
+      "product.reset_confirmation_locked",
+      "product.reset_confirmation_expired",
+      "product.reset_busy",
+      "product.reset_recovery_required",
+    ]
+    guard conflictCodes.contains(issue.code) else {
+      return operationalFailure(
+        503,
+        code: "capability_unavailable",
+        cause: "product_data_reset_failed"
+      )
+    }
+    let secondsRemaining = issue.details["seconds_remaining"].flatMap(Int.init)
+    let response = WebProductDataResetErrorResponse(
+      error: issue.code,
+      message: productDataResetMessage(for: issue.code),
+      secondsRemaining: secondsRemaining
+    )
+    return (try? json(response, statusCode: 409)) ?? failure(409)
+  }
+
+  /// Routes the dedicated Inventory scope operation.  This is intentionally
+  /// not a generic Web capability: moving an object between General and a
+  /// World has a product-level transaction and, when dependent installations
+  /// exist, a host-owned two-confirmation protocol.
+  private func inventoryScopeMoveMutation(
+    request: KhorosWebRequest,
+    target: ParsedTarget
+  ) -> KhorosWebResponse {
+    guard target.query.isEmpty else { return failure(400) }
+    guard request.body.count <= webMaximumInventoryScopeMoveBytes else {
+      return failure(413)
+    }
+    guard request.headers["content-type"]?.count == 1,
+      request.headers["content-type"]?.first == "application/json"
+    else { return failure(415) }
+    guard let body = StrictInventoryScopeMoveBody.decode(request.body) else {
+      return failure(400)
+    }
+
+    do {
+      switch body.action {
+      case "preview", "begin":
+        guard let objectID = body.objectID, let destination = body.destination else {
+          return failure(400)
+        }
+        let scope = try inventoryScopeMoveDestination(destination)
+        if body.action == "preview" {
+          return try withInventoryScopeMoveRead { service in
+            let preview = try service.preview(id: objectID, to: scope)
+            return try json(WebInventoryScopeMoveResponse.preview(preview))
+          }
+        }
+        // Read the preview under the product lock, then let the service own
+        // the actual harmless move or challenge creation. Calling move from
+        // inside the read helper would try to acquire the same product lock a
+        // second time and deadlock the local Web request.
+        let (service, preview) = try withInventoryScopeMoveRead { service in
+          (service, try service.preview(id: objectID, to: scope))
+        }
+        if !preview.requiresConfirmation {
+          let result = try service.move(id: objectID, to: scope)
+          return try json(
+            WebInventoryScopeMoveResponse.completed(
+              preview: preview,
+              result: result
+            )
+          )
+        }
+        let challenge = try service.beginMove(id: objectID, to: scope)
+        return try json(WebInventoryScopeMoveResponse.awaitingFirst(challenge))
+      case "confirm_first":
+        guard let token = body.token else { return failure(400) }
+        return try withInventoryScopeMoveRead { service in
+          let challenge = try service.confirmFirst(token: token)
+          return try json(WebInventoryScopeMoveResponse.waitingForSecond(challenge))
+        }
+      case "confirm_second":
+        guard let token = body.token else { return failure(400) }
+        guard let service = existingInventoryScopeMoveService() else {
+          return inventoryScopeMoveFailure(
+            MikroKhorosError.runtime(
+              "inventory.move_confirmation_required",
+              "the Inventory move requires a valid first confirmation"
+            )
+          )
+        }
+        let result = try service.confirmSecond(token: token)
+        return try json(
+          WebInventoryScopeMoveResponse.completed(
+            preview: nil,
+            result: result
+          )
+        )
+      case "cancel":
+        existingInventoryScopeMoveService()?.cancelConfirmation(token: body.token)
+        return try json(WebInventoryScopeMoveResponse.cancelled)
+      default:
+        return failure(400)
+      }
+    } catch {
+      return inventoryScopeMoveFailure(error)
+    }
+  }
+
+  /// Preview and first-confirmation requests are read phases.  Hold the
+  /// product lock while loading/recovering and calling the service so the
+  /// preview cannot combine an Inventory document from one generation with a
+  /// World catalog from another.  The second confirmation deliberately does
+  /// not use this helper: ``InventoryScopeMoveService.confirmSecond`` acquires
+  /// the product lock for its atomic commit.
+  private func withInventoryScopeMoveRead<T>(
+    _ body: (InventoryScopeMoveService) throws -> T
+  ) throws -> T {
+    let lock = try ProductStateLock(
+      root: projection.layout.canonicalRoot,
+      acquisitionTimeout: ProductReadContext.webReadLockTimeout,
+      retryInterval: ProductReadContext.webReadLockRetryInterval
+    )
+    defer { withExtendedLifetime(lock) {} }
+    try ProductDataResetService.recoverPending(
+      root: projection.layout.canonicalRoot,
+      whileHolding: lock
+    )
+    try ProductStateTransaction.recoverPending(root: projection.layout.canonicalRoot)
+    let service = try inventoryScopeMoveServiceAssumingLocked()
+    try service.inventory.reloadFromDisk()
+    return try body(service)
+  }
+
+  /// Lazy construction happens only after the caller has taken the product
+  /// lock.  The service is retained by the router so its bounded challenge
+  /// state survives the individual HTTP requests in a Web confirmation flow.
+  private func inventoryScopeMoveServiceAssumingLocked() throws
+    -> InventoryScopeMoveService
+  {
+    inventoryScopeMoveStateLock.lock()
+    defer { inventoryScopeMoveStateLock.unlock() }
+    if let inventoryScopeMoveService { return inventoryScopeMoveService }
+    let configuration = try ConfigurationStore.load(
+      from: projection.layout.configurationURL
+    )
+    let inventory = try InventoryStore(
+      url: projection.layout.inventoryURL,
+      packageDirectory: projection.layout.packagesDirectoryURL,
+      limits: configuration.runtime,
+      runtimeRegistry: .installedCLI()
+    )
+    let service = try InventoryScopeMoveService(
+      inventory: inventory,
+      root: projection.layout.canonicalRoot,
+      configuration: configuration
+    )
+    inventoryScopeMoveService = service
+    return service
+  }
+
+  private func existingInventoryScopeMoveService() -> InventoryScopeMoveService? {
+    inventoryScopeMoveStateLock.withLock { inventoryScopeMoveService }
+  }
+
+  private func inventoryScopeMoveDestination(
+    _ value: String
+  ) throws -> InventoryObjectScope {
+    if value == "general" { return .general }
+    guard InventoryIdentity.isValid(value) else {
+      throw MikroKhorosError.runtime(
+        "world.id_invalid",
+        "the selected World identity is invalid"
+      )
+    }
+    return .world(value)
+  }
+
+  private func inventoryScopeMoveFailure(_ error: Error) -> KhorosWebResponse {
+    guard let runtimeError = error as? MikroKhorosError else {
+      return operationalFailure(
+        503,
+        code: "capability_unavailable",
+        cause: "inventory_scope_move_failed"
+      )
+    }
+    let issue = runtimeError.issue
+    let conflictCodes: Set<String> = [
+      "inventory.move_confirmation_required",
+      "inventory.move_confirmation_locked",
+      "inventory.move_confirmation_expired",
+      "inventory.move_confirmation_unavailable",
+      "inventory.move_plan_stale",
+      "inventory.move_recovery_failed",
+      "inventory.move_destination_contaminated",
+    ]
+    let statusCode: Int
+    if issue.code == "inventory.move_destination_missing"
+      || issue.code == "world.id_invalid"
+    {
+      statusCode = 400
+    } else if issue.code == "inventory.object_not_found" {
+      statusCode = 404
+    } else if conflictCodes.contains(issue.code) || issue.code.hasPrefix("inventory.move_") {
+      statusCode = 409
+    } else {
+      return operationalFailure(
+        503,
+        code: "capability_unavailable",
+        cause: "inventory_scope_move_failed"
+      )
+    }
+    let response = WebInventoryScopeMoveErrorResponse(
+      error: issue.code,
+      message: inventoryScopeMoveMessage(for: issue.code),
+      secondsRemaining: issue.details["seconds_remaining"].flatMap(Int.init)
+    )
+    return (try? json(response, statusCode: statusCode)) ?? failure(statusCode)
+  }
+
+  private func inventoryScopeMoveMessage(for code: String) -> String {
+    switch code {
+    case "inventory.move_confirmation_required":
+      return "This move has installed World duplicates. Confirm it twice to remove them."
+    case "inventory.move_confirmation_locked":
+      return "The second confirmation is locked until the safety countdown finishes."
+    case "inventory.move_confirmation_expired":
+      return "The move confirmation expired. Preview the move and start again."
+    case "inventory.move_plan_stale":
+      return "Inventory or World state changed. Preview the move again."
+    case "inventory.move_destination_missing":
+      return "Choose a World that exists in the current World list."
+    case "inventory.move_destination_contaminated":
+      return "The destination already contains this object. Choose another destination."
+    case "inventory.move_recovery_failed":
+      return "The move needs product recovery before it can be retried."
+    case "world.id_invalid":
+      return "Choose General or an exact World from the current World list."
+    default:
+      return "The Inventory move could not be completed."
+    }
+  }
+
+  private func productDataResetMessage(for code: String) -> String {
+    switch code {
+    case "product.reset_confirmation_required":
+      return "Confirm the reset in two steps before product data can be deleted."
+    case "product.reset_confirmation_invalid":
+      return "That reset confirmation is no longer valid. Start again."
+    case "product.reset_confirmation_locked":
+      return "The second confirmation is locked until the countdown finishes."
+    case "product.reset_confirmation_expired":
+      return "The reset confirmation expired. Start the two-step confirmation again."
+    case "product.reset_busy":
+      return "Product data is busy. Try again when the current operation finishes."
+    case "product.reset_recovery_required":
+      return "An interrupted reset needs recovery before another reset can begin."
+    default:
+      return "Product data reset could not be completed."
+    }
+  }
+
   private func webCapabilityRoute(
     _ request: KhorosWebRequest,
-    target: ParsedTarget,
-    sessionID: String
+    target: ParsedTarget
   ) async -> KhorosWebResponse {
     guard request.body.count <= webMaximumCapabilityRequestBytes else {
       return failure(413)
@@ -707,12 +1172,29 @@ public final class KhorosWebRouter: @unchecked Sendable {
     guard let webCapabilities else {
       return operationalFailure(503, code: "capability_unavailable")
     }
-    let context = webCapabilityContext(sessionID: sessionID)
+    let context = webCapabilityContext()
     do {
       switch target.path {
       case "/api/v1/web/completions":
         guard let body = StrictWebCompletionBody.decode(request.body) else {
           return failure(400)
+        }
+        if let objectID = body.objectID, let actionID = body.actionID {
+          guard let worldID = body.worldID,
+            InventoryIdentity.isValid(worldID),
+            InventoryIdentity.isValid(objectID)
+          else { return failure(400) }
+          let options = try resolveObjectManagementOptions(
+            objectID: objectID,
+            actionID: actionID,
+            fieldID: body.fieldID,
+            query: body.source,
+            enteredValues: body.enteredValues,
+            worldID: worldID
+          )
+          return try json(
+            WebManagementOptionsResponse(values: Array(options.prefix(64)))
+          )
         }
         let values = try await webCapabilities.completions(
           for: WebCapabilityCompletionRequest(
@@ -730,7 +1212,7 @@ public final class KhorosWebRouter: @unchecked Sendable {
           return failure(400)
         }
         let result = try await webCapabilities.commit(
-          WebCapabilityCommitRequest(planID: body.planID, sessionID: sessionID),
+          WebCapabilityCommitRequest(planID: body.planID, sessionID: actionContextID),
           in: context
         )
         return try json(result)
@@ -754,14 +1236,17 @@ public final class KhorosWebRouter: @unchecked Sendable {
         case "/api/v1/web/agent-controller":
           guard mode == .agentController else { return failure(400) }
         default:
-          guard ![.confirmation, .secret, .agentController, .reportStream].contains(mode)
+          guard
+            ![
+              .confirmation, .secret, .agentController, .reportStream, .notificationStream,
+            ].contains(mode)
           else { return failure(400) }
         }
         let capabilityRequest = WebCapabilityRequest(
           capabilityID: body.operationID,
           fields: body.fields,
           exactWorldID: body.worldID,
-          sessionID: sessionID,
+          sessionID: actionContextID,
           secret: body.secret.map { Data($0.utf8) },
           interaction: mode
         )
@@ -816,49 +1301,36 @@ public final class KhorosWebRouter: @unchecked Sendable {
     )
   }
 
-  private func sessionBoundStream(
-    _ source: AsyncThrowingStream<String, Error>,
-    sessionID: String,
-    expiresAt: Date
-  ) -> WebSessionBoundStream {
+  private func lifetimeBoundStream(
+    _ source: AsyncThrowingStream<String, Error>
+  ) -> WebBoundStream {
     let lifetime = WebStreamLifetime()
     let stream = AsyncThrowingStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
-      let relay = Task { [sessions] in
-        await withTaskGroup(of: Void.self) { group in
-          group.addTask {
-            do {
-              for try await chunk in source {
-                guard !Task.isCancelled, sessions.contains(sessionID) else { break }
-                if lifetime.mayYield { continuation.yield(chunk) }
-              }
-            } catch {
-              if lifetime.mayYield { continuation.finish(throwing: error) }
-            }
+      let relay = Task {
+        do {
+          for try await chunk in source {
+            guard !Task.isCancelled else { break }
+            if lifetime.mayYield { continuation.yield(chunk) }
           }
-          group.addTask {
-            let interval = max(0, expiresAt.timeIntervalSinceNow)
-            do { try await Task.sleep(for: .seconds(interval)) } catch { return }
-          }
-          _ = await group.next()
-          group.cancelAll()
+        } catch {
+          if lifetime.mayYield { continuation.finish(throwing: error) }
         }
         continuation.finish()
       }
-      // The relay owns both its producer and expiry child tasks through the
-      // task group.  Keep the owner reachable from the request handler so a
-      // disconnected client or a server stop can cancel and join the relay;
-      // cancellation of the outer stream iterator alone is not sufficient for
-      // every AsyncThrowingStream producer.
+      // Keep the relay reachable from the request handler so a disconnected
+      // client or a server stop can cancel and join it.  Access is bound to
+      // this native router/connection lifetime; browser credentials do not
+      // participate in stream delivery.
       lifetime.install(relay)
     }
-    return WebSessionBoundStream(stream: stream, lifetime: lifetime)
+    return WebBoundStream(stream: stream, lifetime: lifetime)
   }
 
-  private func webCapabilityContext(sessionID: String) -> WebCapabilityContext {
+  private func webCapabilityContext() -> WebCapabilityContext {
     stateLock.withLock {
       WebCapabilityContext(
         layout: projection.layout,
-        sessionID: sessionID,
+        sessionID: actionContextID,
         hostState: WebHostState(
           lifecycle: .running,
           address: "127.0.0.1",
@@ -878,7 +1350,10 @@ public final class KhorosWebRouter: @unchecked Sendable {
     }
     switch error {
     case .invalidSession:
-      return failure(401, cause: "capability_invalid_session")
+      // This is an internal prepared-plan/action-context mismatch, not
+      // browser authentication. Keep it in the bounded plan-invalid family;
+      // the web transport has no browser credential to expire.
+      return failure(410, cause: "capability_plan_invalid")
     case .busy:
       return failure(409, cause: "capability_busy")
     case .productBusy:
@@ -900,37 +1375,6 @@ public final class KhorosWebRouter: @unchecked Sendable {
       .secretNotAllowed:
       return failure(400)
     }
-  }
-
-  private func session(request: KhorosWebRequest, target: ParsedTarget) -> KhorosWebResponse {
-    guard target.query.isEmpty,
-      request.headers["content-type"]?.count == 1,
-      request.headers["content-type"]?.first == "application/json",
-      request.body.count <= 512,
-      let token = StrictSessionBody.decode(request.body),
-      token.count == 64,
-      token.allSatisfy(\.isHexDigit)
-    else { return failure(401) }
-
-    // A browser can lose the response to a successful one-time exchange and
-    // retry the launch URL. Once it already has a valid, port-bound session,
-    // acknowledge that retry without consuming the bootstrap token again or
-    // minting another session. Requests without that cookie still follow the
-    // strict single-use bootstrap path below.
-    guard
-      let cookie = authenticatedSession(request.headers)
-        ?? sessions.consumeBootstrapToken(token)
-    else { return failure(401) }
-    let body = Data(#"{"ok":true}"#.utf8)
-    let cookieName = stateLock.withLock { expectedSessionCookieName }
-    return response(
-      statusCode: 200,
-      contentType: "application/json",
-      body: body,
-      extraHeaders: [
-        "set-cookie": "\(cookieName)=\(cookie); Path=/; HttpOnly; SameSite=Strict"
-      ]
-    )
   }
 
   private func createWorld(
@@ -1179,10 +1623,10 @@ public final class KhorosWebRouter: @unchecked Sendable {
     )
   }
 
-  /// Adds an opaque correlation value to every response.  Authenticated
-  /// operational failures get a stable body that can be shown to a user and
-  /// correlated with the redacted host-side diagnostic, while all
-  /// pre-authentication failures retain the deliberately generic contract.
+  /// Adds an opaque correlation value to every response. Operational failures
+  /// from an authority-valid local caller get a stable body that can be shown
+  /// to a user and correlated with the redacted host-side diagnostic, while
+  /// authority failures retain the deliberately generic contract.
   private func finalize(
     _ response: KhorosWebResponse,
     request: KhorosWebRequest,
@@ -1191,14 +1635,11 @@ public final class KhorosWebRouter: @unchecked Sendable {
   ) -> KhorosWebResponse {
     var headers = response.headers
     headers[webRequestIDHeader] = requestID
-    // Host and Origin are part of the trust boundary.  A valid cookie carried
-    // to a different authority must not turn a pre-authentication rejection
-    // into an authenticated diagnostic or an operational error envelope.
-    let authenticated =
-      validHost(request.headers)
-      && validOrigin(request.headers, method: request.method)
-      && authenticatedSession(request.headers) != nil
-    guard authenticated else {
+    // Host and Origin are the trust boundary. The listener is loopback-only,
+    // so an authority-valid request is already inside the native host
+    // boundary; no browser credential is needed to promote an operational
+    // failure to its stable envelope.
+    guard validHost(request.headers), validOrigin(request.headers, method: request.method) else {
       return KhorosWebResponse(
         statusCode: response.statusCode,
         headers: headers,
@@ -1254,9 +1695,10 @@ public final class KhorosWebRouter: @unchecked Sendable {
     switch path {
     case "/", "/styles.css", "/app.js", "/favicon.svg":
       return path
-    case "/api/v1/agents", "/api/v1/inventory", "/api/v1/packages",
-      "/api/v1/templates", "/api/v1/settings", "/api/v1/world",
+    case "/api/v1/agents", "/api/v1/inventory",
+      "/api/v1/templates", "/api/v1/settings", "/api/v1/settings/data-reset", "/api/v1/world",
       "/api/v1/object", "/api/v1/world-agents", "/api/v1/worlds",
+      "/api/v1/inventory/scope-move",
       "/api/v1/web/capabilities":
       return path
     case let path where path.hasPrefix("/api/v1/web/"):
@@ -1268,6 +1710,10 @@ public final class KhorosWebRouter: @unchecked Sendable {
     default:
       return "other"
     }
+  }
+
+  private func canonicalNotificationCapabilityID(_ id: String) -> String {
+    id == "inventoryReportsFollow" ? "worldNotificationsFollow" : id
   }
 
   private var securityHeaders: [String: String] {
@@ -1288,26 +1734,6 @@ public final class KhorosWebRouter: @unchecked Sendable {
     let expected = expectedOrigin
     stateLock.unlock()
     return values[0] == expected
-  }
-
-  private func authenticatedSession(_ headers: [String: [String]]) -> String? {
-    guard let values = headers["cookie"], values.count == 1 else { return nil }
-    let cookieName = stateLock.withLock { expectedSessionCookieName }
-    var sessionValue: String?
-    for piece in values[0].split(separator: ";", omittingEmptySubsequences: true) {
-      let pair = piece.trimmingCharacters(in: .whitespaces)
-        .split(separator: "=", maxSplits: 1)
-      guard pair.count == 2 else { continue }
-      guard pair[0] == cookieName else { continue }
-      guard sessionValue == nil else { return nil }
-      sessionValue = String(pair[1])
-    }
-    guard let value = sessionValue,
-      value.count == 64,
-      value.allSatisfy(\.isHexDigit),
-      sessions.contains(value)
-    else { return nil }
-    return value
   }
 
   private func parseTarget(_ uri: String) -> ParsedTarget? {
@@ -1375,6 +1801,51 @@ private struct WebErrorEnvelope: Encodable {
   enum CodingKeys: String, CodingKey {
     case error
     case requestID = "request_id"
+  }
+}
+
+/// Wire response for the Settings-only product reset state machine.  The
+/// token is emitted only by the first confirmation response; a status read
+/// never gives a browser a fresh token for a pending challenge.
+private struct WebProductDataResetResponse: Encodable {
+  let state: String
+  let root: String
+  let dataEntryCount: Int
+  let emptyState: String?
+  let challengeID: String?
+  let token: String?
+  let issuedAt: Date?
+  let unlocksAt: Date?
+  let expiresAt: Date?
+  let secondsUntilUnlock: Int?
+  let secondsUntilExpiry: Int?
+  let removedExistingData: Bool?
+  let completedAt: Date?
+
+  enum CodingKeys: String, CodingKey {
+    case state, root
+    case dataEntryCount = "data_entry_count"
+    case emptyState = "empty_state"
+    case challengeID = "challenge_id"
+    case token
+    case issuedAt = "issued_at"
+    case unlocksAt = "unlocks_at"
+    case expiresAt = "expires_at"
+    case secondsUntilUnlock = "seconds_until_unlock"
+    case secondsUntilExpiry = "seconds_until_expiry"
+    case removedExistingData = "removed_existing_data"
+    case completedAt = "completed_at"
+  }
+}
+
+private struct WebProductDataResetErrorResponse: Encodable {
+  let error: String
+  let message: String
+  let secondsRemaining: Int?
+
+  enum CodingKeys: String, CodingKey {
+    case error, message
+    case secondsRemaining = "seconds_remaining"
   }
 }
 
@@ -1585,61 +2056,6 @@ public final class WebAssetStore: @unchecked Sendable {
   }
 }
 
-public final class WebSessionStore: @unchecked Sendable {
-  private let lock = NSLock()
-  private var bootstrapToken: (value: String, expiresAt: Date)?
-  private var sessionTokens: [String: Date] = [:]
-
-  public init() {}
-
-  public func installBootstrapToken(now: Date = Date()) -> String {
-    let token = WebRandomToken.make()
-    lock.lock()
-    bootstrapToken = (token, now.addingTimeInterval(webTokenLifetime))
-    lock.unlock()
-    return token
-  }
-
-  public func consumeBootstrapToken(_ value: String, now: Date = Date()) -> String? {
-    lock.lock()
-    defer { lock.unlock() }
-    guard let bootstrapToken, bootstrapToken.value == value, bootstrapToken.expiresAt > now else {
-      return nil
-    }
-    self.bootstrapToken = nil
-    let session = WebRandomToken.make()
-    sessionTokens[session] = now.addingTimeInterval(8 * 60 * 60)
-    return session
-  }
-
-  public func contains(_ value: String, now: Date = Date()) -> Bool {
-    lock.lock()
-    defer { lock.unlock() }
-    guard let expiresAt = sessionTokens[value], expiresAt > now else {
-      sessionTokens.removeValue(forKey: value)
-      return false
-    }
-    return true
-  }
-
-  public func expiration(for value: String, now: Date = Date()) -> Date? {
-    lock.lock()
-    defer { lock.unlock() }
-    guard let expiresAt = sessionTokens[value], expiresAt > now else {
-      sessionTokens.removeValue(forKey: value)
-      return nil
-    }
-    return expiresAt
-  }
-
-  public func invalidateAll() {
-    lock.lock()
-    bootstrapToken = nil
-    sessionTokens.removeAll()
-    lock.unlock()
-  }
-}
-
 private enum WebRandomToken {
   static func make() -> String {
     var generator = SystemRandomNumberGenerator()
@@ -1689,9 +2105,14 @@ private struct WebCapabilityFieldResponse: Encodable {
   let help: String
   let syntax: String
   let cardinality: String
+  let kind: String?
+  let control: String?
   let completion: String
   let historyPolicy: String
   let defaultValue: String?
+  let currentValue: String?
+  let effectiveValue: String?
+  let valueSource: String?
   let choices: [String]
 
   init(_ field: WebCapabilityField) {
@@ -1707,9 +2128,14 @@ private struct WebCapabilityFieldResponse: Encodable {
       syntax = "flag \(spelling)"
     }
     cardinality = field.cardinality.rawValue
+    kind = field.kind
+    control = field.control
     completion = field.completion.canonicalKind
     historyPolicy = field.historyPolicy.rawValue
     defaultValue = field.safeDefault
+    currentValue = field.currentValue
+    effectiveValue = field.effectiveValue
+    valueSource = field.valueSource
     if case .choices(let values) = field.completion { choices = values } else { choices = [] }
   }
 }
@@ -1732,6 +2158,14 @@ private struct WebCapabilityPlanResponse: Encodable {
 
 private struct WebCompletionResponse: Encodable {
   let values: [WebCapabilityCompletionValue]
+}
+
+/// Dynamic ObjectSDK management options use the same bounded Web transport as
+/// command completions, but carry the exact object/action context required by
+/// ``ObjectHumanHostService``.  Keep this response additive so older command
+/// completion clients continue to receive their existing value/label rows.
+private struct WebManagementOptionsResponse: Encodable {
+  let values: [ObjectManagementOption]
 }
 
 private struct StrictWebRequestBody {
@@ -1801,16 +2235,279 @@ private struct StrictWebRequestBody {
   }
 }
 
+private struct StrictProductDataResetBody {
+  let action: String
+  let token: String?
+
+  static func decode(_ data: Data) -> StrictProductDataResetBody? {
+    guard let object = StrictJSONDocument.object(data),
+      Set(object.keys).isSubset(of: ["action", "token"]),
+      let action = StrictWebRequestBody.boundedString(object["action"], maximum: 32),
+      ["preview", "confirm_first", "confirm_second", "cancel"].contains(action)
+    else { return nil }
+    let token: String?
+    if let raw = object["token"] {
+      guard let value = StrictWebRequestBody.boundedString(raw, maximum: 128) else {
+        return nil
+      }
+      token = value
+    } else {
+      token = nil
+    }
+    if action == "confirm_second", token == nil { return nil }
+    return StrictProductDataResetBody(action: action, token: token)
+  }
+}
+
+/// Strict body for the dedicated Inventory scope-move state machine.  The
+/// route deliberately accepts only primitive values and an exact key set per
+/// action; this prevents Foundation's permissive JSON object decoder from
+/// silently folding duplicate or unknown members into a mutation request.
+private struct StrictInventoryScopeMoveBody {
+  let action: String
+  let objectID: String?
+  let destination: String?
+  let token: String?
+
+  static func decode(_ data: Data) -> StrictInventoryScopeMoveBody? {
+    guard let object = StrictJSONPrimitiveObject.decode(data),
+      let actionValue = object["action"],
+      case .string(let action) = actionValue,
+      ["preview", "begin", "confirm_first", "confirm_second", "cancel"].contains(action)
+    else { return nil }
+
+    let objectID: String?
+    let destination: String?
+    let token: String?
+    switch action {
+    case "preview", "begin":
+      guard Set(object.keys) == ["action", "object_id", "to"],
+        let objectValue = object["object_id"],
+        case .string(let decodedObjectID) = objectValue,
+        InventoryIdentity.isValid(decodedObjectID),
+        let destinationValue = object["to"],
+        case .string(let decodedDestination) = destinationValue,
+        decodedDestination == "general" || InventoryIdentity.isValid(decodedDestination)
+      else { return nil }
+      objectID = decodedObjectID
+      destination = decodedDestination
+      token = nil
+    case "confirm_first", "confirm_second":
+      guard Set(object.keys) == ["action", "token"],
+        let tokenValue = object["token"],
+        case .string(let decodedToken) = tokenValue,
+        InventoryIdentity.isValid(decodedToken)
+      else { return nil }
+      objectID = nil
+      destination = nil
+      token = decodedToken
+    case "cancel":
+      guard Set(object.keys).isSubset(of: ["action", "token"]) else { return nil }
+      if let tokenValue = object["token"] {
+        guard case .string(let decodedToken) = tokenValue,
+          InventoryIdentity.isValid(decodedToken)
+        else { return nil }
+        token = decodedToken
+      } else {
+        token = nil
+      }
+      objectID = nil
+      destination = nil
+    default:
+      return nil
+    }
+    return StrictInventoryScopeMoveBody(
+      action: action,
+      objectID: objectID,
+      destination: destination,
+      token: token
+    )
+  }
+}
+
+private struct WebInventoryScopeMoveErrorResponse: Encodable {
+  let error: String
+  let message: String
+  let secondsRemaining: Int?
+
+  enum CodingKeys: String, CodingKey {
+    case error, message
+    case secondsRemaining = "seconds_remaining"
+  }
+}
+
+private struct WebInventoryScopeMoveResponse: Encodable {
+  let state: String
+  let objectID: String?
+  let from: String?
+  let to: String?
+  let requiresConfirmation: Bool
+  let dependentDuplicateCount: Int
+  let affectedWorldCount: Int
+  let concreteObjectCount: Int
+  let affectedWorldIDs: [String]
+  let dependentForkIDs: [String]
+  let challengeID: String?
+  let token: String?
+  let issuedAt: Date?
+  let unlocksAt: Date?
+  let expiresAt: Date?
+  let secondsUntilUnlock: Int?
+  let secondsUntilExpiry: Int?
+  let movedObjectID: String?
+  let deletedForkIDs: [String]
+  let cleanedWorldIDs: [String]
+
+  enum CodingKeys: String, CodingKey {
+    case state
+    case objectID = "object_id"
+    case from, to
+    case requiresConfirmation = "requires_confirmation"
+    case dependentDuplicateCount = "dependent_duplicate_count"
+    case affectedWorldCount = "affected_world_count"
+    case concreteObjectCount = "concrete_object_count"
+    case affectedWorldIDs = "affected_world_ids"
+    case dependentForkIDs = "dependent_fork_ids"
+    case challengeID = "challenge_id"
+    case token
+    case issuedAt = "issued_at"
+    case unlocksAt = "unlocks_at"
+    case expiresAt = "expires_at"
+    case secondsUntilUnlock = "seconds_until_unlock"
+    case secondsUntilExpiry = "seconds_until_expiry"
+    case movedObjectID = "moved_object_id"
+    case deletedForkIDs = "deleted_fork_ids"
+    case cleanedWorldIDs = "cleaned_world_ids"
+  }
+
+  static func preview(_ preview: InventoryScopeMovePreview)
+    -> WebInventoryScopeMoveResponse
+  {
+    base(
+      state: "preview",
+      preview: preview,
+      challenge: nil,
+      result: nil
+    )
+  }
+
+  static func awaitingFirst(_ challenge: InventoryScopeMoveChallenge)
+    -> WebInventoryScopeMoveResponse
+  {
+    base(
+      state: "awaiting_first_confirmation",
+      preview: challenge.preview,
+      challenge: challenge,
+      result: nil
+    )
+  }
+
+  static func waitingForSecond(_ challenge: InventoryScopeMoveChallenge)
+    -> WebInventoryScopeMoveResponse
+  {
+    base(
+      state: "waiting_for_second_confirmation",
+      preview: challenge.preview,
+      challenge: challenge,
+      result: nil
+    )
+  }
+
+  static func completed(
+    preview: InventoryScopeMovePreview?,
+    result: InventoryScopeMoveResult
+  ) -> WebInventoryScopeMoveResponse {
+    let fallback =
+      preview
+      ?? InventoryScopeMovePreview(
+        plan: InventoryObjectMovePlan(
+          objectID: result.movedObject.id,
+          from: result.movedObject.scope,
+          to: result.movedObject.scope
+        )
+      )
+    return base(
+      state: "completed",
+      preview: fallback,
+      challenge: nil,
+      result: result
+    )
+  }
+
+  static let cancelled = WebInventoryScopeMoveResponse(
+    state: "cancelled",
+    objectID: nil,
+    from: nil,
+    to: nil,
+    requiresConfirmation: false,
+    dependentDuplicateCount: 0,
+    affectedWorldCount: 0,
+    concreteObjectCount: 0,
+    affectedWorldIDs: [],
+    dependentForkIDs: [],
+    challengeID: nil,
+    token: nil,
+    issuedAt: nil,
+    unlocksAt: nil,
+    expiresAt: nil,
+    secondsUntilUnlock: nil,
+    secondsUntilExpiry: nil,
+    movedObjectID: nil,
+    deletedForkIDs: [],
+    cleanedWorldIDs: []
+  )
+
+  private static func base(
+    state: String,
+    preview: InventoryScopeMovePreview,
+    challenge: InventoryScopeMoveChallenge?,
+    result: InventoryScopeMoveResult?
+  ) -> WebInventoryScopeMoveResponse {
+    WebInventoryScopeMoveResponse(
+      state: state,
+      objectID: preview.plan.objectID,
+      from: scopeValue(preview.plan.from),
+      to: scopeValue(preview.plan.to),
+      requiresConfirmation: preview.requiresConfirmation,
+      dependentDuplicateCount: preview.dependentForkIDs.count,
+      affectedWorldCount: preview.affectedWorldIDs.count,
+      concreteObjectCount: preview.concreteObjectIDs.count,
+      affectedWorldIDs: preview.affectedWorldIDs,
+      dependentForkIDs: preview.dependentForkIDs,
+      challengeID: challenge?.id,
+      token: challenge?.token,
+      issuedAt: challenge?.issuedAt,
+      unlocksAt: challenge?.unlocksAt,
+      expiresAt: challenge?.expiresAt,
+      secondsUntilUnlock: challenge.map { $0.secondsUntilUnlocked(at: Date()) },
+      secondsUntilExpiry: challenge.map { $0.secondsUntilExpiry(at: Date()) },
+      movedObjectID: result?.movedObject.id,
+      deletedForkIDs: result?.deletedForkIDs ?? [],
+      cleanedWorldIDs: result?.cleanedWorldIDs ?? []
+    )
+  }
+
+  private static func scopeValue(_ scope: InventoryObjectScope) -> String {
+    scope.isGeneral ? "general" : (scope.worldID ?? "")
+  }
+}
+
 private struct StrictWebCompletionBody {
   let operationID: String
   let fieldID: String
   let source: String
   let worldID: String?
   let fields: [String: [String]]
+  let objectID: String?
+  let actionID: String?
+  let enteredValues: [String: JSONValue]
 
   static func decode(_ data: Data) -> StrictWebCompletionBody? {
     guard let object = StrictJSONDocument.object(data),
-      Set(object.keys).isSubset(of: ["fieldID", "fields", "operationID", "source", "worldID"]),
+      Set(object.keys).isSubset(of: [
+        "actionID", "enteredValues", "fieldID", "fields", "objectID", "operationID", "source",
+        "worldID",
+      ]),
       let operationID = StrictWebRequestBody.boundedString(
         object["operationID"], maximum: 256
       ),
@@ -1835,12 +2532,44 @@ private struct StrictWebCompletionBody {
     } else {
       worldID = nil
     }
+    let objectID: String?
+    if let raw = object["objectID"] {
+      guard let decoded = StrictWebRequestBody.boundedString(raw, maximum: 64) else {
+        return nil
+      }
+      objectID = decoded
+    } else {
+      objectID = nil
+    }
+    let actionID: String?
+    if let raw = object["actionID"] {
+      guard let decoded = StrictWebRequestBody.boundedString(raw, maximum: 128) else {
+        return nil
+      }
+      actionID = decoded
+    } else {
+      actionID = nil
+    }
+    let enteredValues: [String: JSONValue]
+    if let raw = object["enteredValues"] {
+      guard let values = raw as? [String: Any], values.count <= 128,
+        let encoded = try? JSONSerialization.data(withJSONObject: values),
+        let decoded = try? JSONDecoder().decode([String: JSONValue].self, from: encoded),
+        encoded.count <= 16_384
+      else { return nil }
+      enteredValues = decoded
+    } else {
+      enteredValues = [:]
+    }
     return StrictWebCompletionBody(
       operationID: operationID,
       fieldID: fieldID,
       source: source,
       worldID: worldID,
-      fields: fields
+      fields: fields,
+      objectID: objectID,
+      actionID: actionID,
+      enteredValues: enteredValues
     )
   }
 }
@@ -2030,15 +2759,6 @@ private struct StrictJSONDocument {
     (0x30...0x39).contains(byte)
       || (0x41...0x46).contains(byte)
       || (0x61...0x66).contains(byte)
-  }
-}
-
-private struct StrictSessionBody {
-  static func decode(_ data: Data) -> String? {
-    guard let object = StrictJSONPrimitiveObject.decode(data), object.count == 1,
-      let value = object["token"], case .string(let token) = value
-    else { return nil }
-    return token
   }
 }
 
@@ -2434,8 +3154,8 @@ private final class KhorosHTTPHandler: ChannelInboundHandler, @unchecked Sendabl
               // A stream cannot change status after its response head. Ending it
               // preserves the bounded, inert transport contract.
             }
-            // `sessionBoundStream` owns a relay task and its producer/expiry
-            // children.  Join that ownership boundary before queuing the
+            // The stream lifetime owns the relay and its provider iterator.
+            // Join that ownership boundary before queuing the
             // terminal response so no producer can continue after the channel
             // has been closed or the request tracker has drained.
             if Task.isCancelled {
@@ -2588,7 +3308,7 @@ private final class KhorosHTTPHandler: ChannelInboundHandler, @unchecked Sendabl
     cancelRequestDeadline()
     if let request = requestHead, !protocolErrorPending {
       // A request head may already have been decoded when shutdown begins.
-      // Finish the trust-boundary check and give authenticated callers the
+      // Finish the trust-boundary check and give authority-valid callers the
       // same safe service-stopping response as a head received afterwards;
       // do not silently drop a request that is still uploading its body.
       rejectServiceStopping(request: request, context: context)
@@ -3754,12 +4474,11 @@ public final class KhorosWebServer: KhorosWebServing, WebResourceDiagnosing, @un
         throw WebServerError.bindFailed
       }
       router.setEndpoint(port: port)
-      let token = router.installBootstrapToken()
       guard installChannel(serverChannel, for: startToken) else {
         try? await serverChannel.close()
         throw CancellationError()
       }
-      guard let launchURL = URL(string: "http://127.0.0.1:\(port)/#token=\(token)") else {
+      guard let launchURL = URL(string: "http://127.0.0.1:\(port)/") else {
         await stop(startToken)
         throw WebServerError.bindFailed
       }

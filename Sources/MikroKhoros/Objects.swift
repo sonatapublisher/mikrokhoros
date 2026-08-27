@@ -1258,16 +1258,24 @@ public final class MerchantObject: MikroObject {
       try expect(arguments, minimum: 0)
       let merchant = context.object as! MerchantObject
       guard !merchant.prices.isEmpty else { return "catalog: []" }
+      let shop = context.harness.findObject(merchant.shopHash)
       var lines = ["catalog:"]
       for hash in merchant.prices.keys.sorted() {
         guard let item = context.harness.findObject(hash) else { continue }
         let state: String
-        if item.lockInfo?.mode == .denyAll, item.lockInfo?.owner == merchant.hash {
+        if let shop,
+          Self.isSaleableItem(item, in: shop, merchantID: merchant.hash)
+        {
           state = "available"
-        } else if item.lockInfo?.mode == .allowOnly {
+        } else if let shop,
+          Self.isReservedItem(item, in: shop, merchantID: merchant.hash)
+        {
           state = "reserved"
         } else {
-          state = "sold"
+          // Keep a price entry visible for diagnostics, but never present an
+          // object outside this exact shop (or with an unrelated lock) as
+          // purchasable.  Purchase uses the same predicates below.
+          state = "unavailable"
         }
         lines.append("  - id: \(PromptSafety.yamlScalar(hash, limit: 128))")
         lines.append("    name: \(PromptSafety.yamlScalar(item.name, limit: 128))")
@@ -1291,6 +1299,80 @@ public final class MerchantObject: MikroObject {
         payerWalletID: arguments[1]
       )
     }
+  }
+
+  /// The exact system lock used for concrete stock that is still saleable.
+  /// Keeping this construction in one place prevents a weaker lock check from
+  /// accidentally exposing a moved or foreign object through a catalogue.
+  public static func shopInventoryLock(for merchantID: String) -> ObjectLock {
+    ObjectLock(
+      authority: .system,
+      owner: merchantID,
+      reason: "shop_inventory"
+    )
+  }
+
+  /// The exact claim shape written after a buyer reserves an item.  The agent
+  /// id is optional for projections, but when supplied it must be one of the
+  /// signed allow-list entries.
+  public static func purchasedClaimLock(
+    for merchantID: String,
+    agentID: String
+  ) -> ObjectLock {
+    ObjectLock(
+      mode: .allowOnly,
+      authority: .system,
+      owner: merchantID,
+      reason: "purchased_claim",
+      allowedAgentIDs: [agentID],
+      clearsOnPickup: true
+    )
+  }
+
+  public static func isShopInventoryLock(
+    _ lock: ObjectLock?,
+    merchantID: String
+  ) -> Bool {
+    lock == shopInventoryLock(for: merchantID)
+  }
+
+  public static func isPurchasedClaim(
+    _ lock: ObjectLock?,
+    merchantID: String,
+    agentID: String? = nil
+  ) -> Bool {
+    guard let lock,
+      lock.mode == .allowOnly,
+      lock.authority == .system,
+      lock.owner == merchantID,
+      lock.reason == "purchased_claim",
+      lock.clearsOnPickup,
+      !lock.allowedAgentIDs.isEmpty
+    else { return false }
+    return agentID.map { lock.allowedAgentIDs.contains($0) } ?? true
+  }
+
+  /// A stock item is saleable only while it is a direct member of this
+  /// Merchant's shop and carries the exact system inventory lock.
+  public static func isSaleableItem(
+    _ item: MikroObject,
+    in shop: MikroObject,
+    merchantID: String
+  ) -> Bool {
+    item.parentSpace === shop.container
+      && isShopInventoryLock(item.lockInfo, merchantID: merchantID)
+  }
+
+  /// A reserved item remains in the shop until pickup.  It is not saleable,
+  /// but the human/agent projections may safely identify it as reserved only
+  /// when its claim is owned by this Merchant and clears on pickup.
+  public static func isReservedItem(
+    _ item: MikroObject,
+    in shop: MikroObject,
+    merchantID: String
+  ) -> Bool {
+    item.parentSpace === shop.container
+      && isPurchasedClaim(item.lockInfo, merchantID: merchantID)
   }
 
   static func creditAmount(for price: Decimal) throws -> CreditAmount {
@@ -1431,7 +1513,7 @@ public func createShop(
   try merchant.lock(authority: .system, owner: merchant.hash, reason: "merchant_anchor")
   try shop.container!.place(merchant, at: .origin)
   for (index, entry) in inventory.enumerated() {
-    try entry.object.lock(authority: .system, owner: merchant.hash, reason: "shop_inventory")
+    try entry.object.lock(MerchantObject.shopInventoryLock(for: merchant.hash))
     try shop.container!.place(entry.object, at: Coordinate(x: index + 1, y: 0))
   }
   return (shop, merchant)

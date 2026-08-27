@@ -204,7 +204,7 @@ final class CoreTests: XCTestCase {
     XCTAssertEqual(agent.coordinate, .origin)
   }
 
-  func testShopReservesConcreteItemAndRestocksNearestMerchant() throws {
+  func testShopReservesConcreteItemUntilPickup() throws {
     let runtime = try testWorldRuntime()
     let harness = runtime.harness
     let agent = try runtime.createAgent(name: "buyer")
@@ -219,8 +219,7 @@ final class CoreTests: XCTestCase {
     let item = try AppleObject(durability: 3)
     let built = try createShop(
       name: "Tool Shop",
-      inventory: [PricedObject(item, price: 4)],
-      autoRestock: true
+      inventory: [PricedObject(item, price: 4)]
     )
     try harness.place(built.shop)
     _ = try harness.enterContainer(for: agent)
@@ -233,8 +232,7 @@ final class CoreTests: XCTestCase {
     )
     XCTAssertEqual(try creditService.balance(for: agent.wallet.hash).minorUnits, 600)
     XCTAssertEqual(item.lockInfo?.allowedAgentIDs, [agent.hash])
-    XCTAssertNotNil(purchase.restocked)
-    XCTAssertEqual(purchase.restocked?.maximumDurability, 3)
+    XCTAssertNil(purchase.restocked)
     agent.coordinate = item.coordinate!
     XCTAssertTrue(try harness.pickup(for: agent) === item)
     XCTAssertNil(item.lockInfo)

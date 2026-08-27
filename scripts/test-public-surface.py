@@ -71,6 +71,23 @@ class PublicSurfaceTests(unittest.TestCase):
             self.assertIsNotNone(patterns[category].search(sample), category)
         self.assertIsNone(dict(CHECK.FORBIDDEN_PATTERNS)["draft"].search("Open a pull request"))
 
+    def test_ai_protocol_masks_are_exactly_path_scoped(self) -> None:
+        technical = 'OpenAI role: "system" tool_call'
+        provider = dict(CHECK.FORBIDDEN_PATTERNS)["provider"]
+        role = dict(CHECK.FORBIDDEN_PATTERNS)["role"]
+        tool_schema = dict(CHECK.FORBIDDEN_PATTERNS)["tool-schema"]
+        for path in CHECK.TECHNICAL_AI_IMPLEMENTATION_FILES:
+            masked = CHECK.forbidden_scan_text(path, technical)
+            self.assertIsNotNone(masked)
+            self.assertIsNone(provider.search(masked))
+            self.assertIsNone(role.search(masked))
+            self.assertIsNone(tool_schema.search(masked))
+
+        ordinary = CHECK.forbidden_scan_text("README.md", technical)
+        self.assertIsNotNone(provider.search(ordinary))
+        self.assertIsNotNone(role.search(ordinary))
+        self.assertIsNotNone(tool_schema.search(ordinary))
+
     def test_bounded_decoding_catches_encoded_instruction_markers(self) -> None:
         samples = (
             html.escape("<|system|>"),

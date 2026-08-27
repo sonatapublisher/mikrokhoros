@@ -28,12 +28,20 @@ public struct WorldObjectManagementContext: @unchecked Sendable {
   public let capabilities: ObjectCapabilityBroker
   public let object: MikroObject
   public let userFolders: ObjectUserFolderService?
+  /// Optional host authority used by generic Human Using surfaces. The
+  /// adapter receives a service, never direct Inventory/World stores, so an
+  /// object cannot bypass the host's fork/install validation.
+  public let humanHost: ObjectHumanHostService?
   let harness: Harness
 
-  init(object: MikroObject, harness: Harness) throws {
+  init(
+    object: MikroObject,
+    harness: Harness,
+    humanHost: ObjectHumanHostService? = nil
+  ) throws {
     guard let lineage = object.lineage else {
       throw MikroKhorosError.runtime(
-        "object.management_unavailable", "the selected object has no package lineage")
+        "object.management_unavailable", "the selected object has no installed source lineage")
     }
     worldID = harness.world.hash
     objectID = object.hash
@@ -42,6 +50,7 @@ public struct WorldObjectManagementContext: @unchecked Sendable {
     capabilities = ObjectCapabilityBroker(granted: object.capturedCapabilities)
     self.object = object
     userFolders = (object as? ObjectUserFolderServiceProviding)?.makeObjectUserFolderService()
+    self.humanHost = humanHost
     self.harness = harness
   }
 
@@ -164,9 +173,11 @@ public final class ObjectRuntimeRegistry: @unchecked Sendable {
   private func unavailable(_ manifest: ObjectPackageManifest) -> MikroKhorosError {
     MikroKhorosError.runtime(
       "object_package.runtime_unavailable",
-      "this object package has no trusted runtime adapter in the current host",
-      details: ["package": manifest.id, "runtime": manifest.runtime.rawValue],
-      suggestions: ["use a supported package or register its exact adapter in the embedding host"]
+      "this object source has no trusted runtime adapter in the current host",
+      details: ["object_source": manifest.id, "runtime": manifest.runtime.rawValue],
+      suggestions: [
+        "use a supported object source or register its exact adapter in the embedding host"
+      ]
     )
   }
 }

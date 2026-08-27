@@ -45,7 +45,7 @@ fi
 
 {
   printf '# mikrokhoros CLI reference\n\n'
-  printf '> Generated from the exhaustive command catalog by '
+  printf '> Generated from the canonical command catalog by '
   printf '%s\n\n' \
     "\`scripts/generate-cli-reference.sh\`. Do not edit command entries by hand."
   printf '```text\n'

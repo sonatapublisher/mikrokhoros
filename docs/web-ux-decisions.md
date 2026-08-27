@@ -8,17 +8,28 @@ visual rules in `ui-design.md`, and live operations in the exhaustive command
 catalog. The products below are interaction references, not mikrokhoros domain or
 visual-design dependencies.
 
+## Plain local endpoint
+
+`khoros web` prints one exact `127.0.0.1:<port>/` endpoint. The browser opens
+that endpoint directly; reload, deep-link, additional-tab, and separate-profile
+behavior are ordinary browser navigation and require no launch token, browser
+session, or cookie. The server validates the exact loopback Host and same-origin
+Origin, but this is a trusted local boundary: any process that can reach the
+listener is trusted. The listener must never be proxied, forwarded, tunneled, or
+exposed beyond the local machine. Internal one-shot plan IDs and authority checks
+exist only to prevent mutation replay; they are not Web access credentials.
+
 ## Association model
 
 | Reference pattern | mikrokhoros relationship | Adopted rule |
 | --- | --- | --- |
 | VS Code keeps a dominant editor, a primary sidebar, a searchable Command Palette, and a movable bottom Panel for Output and Terminal content. | A world is the dominant spatial work surface; human commands and their output are supporting tools. | World retains the canvas, the catalog-derived command field floats at its bottom edge, and Output, Agent, and Object context share one resizable and minimizable panel. Commands stay searchable and keyboard reachable. |
-| Blender divides task work into Areas and gives each editor a prominent main Region with contextual Regions around it. | World, Agent Manager, Inventory, Packages, and Templates are different kinds of work, while selected objects and command output are contextual. | Each primary view has one dominant work region. Contextual information uses bounded panels and overlays instead of permanently subdividing every view. |
-| Godot's Inspector follows the selected object and renders the properties that object exposes, with search and grouped sections. | mikrokhoros packages declare `ObjectManagementInterface`; package identity supplies data and behavior rather than host-authored product screens. | Selecting an object opens one host-owned, schema-rendered interface. The host owns controls, validation, focus, confirmation, and encoding; package-specific screens are not hard-coded. |
-| Home Assistant distinguishes devices from their entities and organizes large user-owned collections with explicit areas, labels, filters, and selectors. | Agent identities, Inventory sources, packages, templates, deployed objects, and exact worlds have different ownership and lifecycle scopes. | Agent Manager remains a user-global identity catalog. Inventory remains a user-global source catalog with an explicit exact-world activity scope. World presence never replaces either global catalog. |
-| Backstage presents a centralized catalog of typed entities and their relationships, while a template describes both parameters and steps. | Packages and trusted templates are user-global definitions; applying or deploying them creates or changes exact-world state. | Packages and Templates are global catalog views. A world selector appears inside an action only when that action needs an exact target. Neither view owns a persistent world picker. |
-| Grafana alert history combines a scoped event list, filters, expandable detail, and a live operational view. | Object reports belong to one exact world and can be listed, inspected, or followed. | Notifications are a quick exact-world report preview. Inventory exposes report history and an explicit follow mode with bounded output and clear start/stop state. |
-| A property inspector distinguishes declared affordances from live private state. | Object packages declare field/action/view/report metadata while Inventory holds source configuration, credential references, readiness, and capability grants. | The generic interface appears only after selecting one exact source or world object. Host controls render declared types, bounds, choices, browser-safe ordered action inputs, result schemas, and report contracts; source values and credentials remain absent. A path-bearing contract keeps metadata visible while its actions and views are CLI-only. |
+| Blender divides task work into Areas and gives each editor a prominent main Region with contextual Regions around it. | World, Agent Manager, Inventory, and Templates are different kinds of work, while selected objects and command output are contextual. | Each primary view has one dominant work region. Contextual information uses bounded panels and overlays instead of permanently subdividing every view. |
+| Godot's Inspector follows the selected object and renders the properties that object exposes, with search and grouped sections. | mikrokhoros Object SDK artifacts declare `ObjectManagementInterface`; their identity supplies data and behavior rather than host-authored product screens. | Selecting an object opens one host-owned, schema-rendered interface. The host owns controls, validation, focus, confirmation, and encoding; artifact-specific screens are not hard-coded. |
+| Home Assistant distinguishes devices from their entities and organizes large user-owned collections with explicit areas, labels, filters, and selectors. | Agent identities, Inventory sources, SDK artifacts, templates, deployed objects, and exact worlds have different ownership and lifecycle scopes. | Agent Manager remains a user-global identity catalog. Inventory remains a user-global source catalog with explicit General and World scopes. World presence never replaces either global catalog. |
+| Backstage presents a centralized catalog of typed entities and their relationships, while a template describes both parameters and steps. | SDK artifacts and trusted templates are global definitions; applying or deploying them creates or changes exact-world state. | Templates is the human-facing global catalog. Package artifacts remain internal runtime material and are not a Web destination. A world selector appears inside an action only when that action needs an exact target. Neither view owns a persistent world picker. |
+| Grafana alert history combines a scoped event list, filters, expandable detail, and a live operational view. | Runtime events belong to one exact world and can be listed, inspected, or followed. | Human Notifications are a quick exact-world preview. The World interface exposes notification history and an explicit follow mode with bounded output and clear start/stop state; legacy report records are storage compatibility only. |
+| A property inspector distinguishes declared affordances from live private state. | Object SDK artifacts declare field/action/view/notification metadata while Inventory holds source configuration, credential references, readiness, and capability grants. | The generic interface appears only after selecting one exact source or World object. Inventory exposes Config; World exposes Using. Host controls render declared types, bounds, choices, browser-safe ordered action inputs, result schemas, and notification contracts; source values and credentials remain absent. A path-bearing contract keeps metadata visible while its actions and views are CLI-only. |
 | Operational dashboards expose a safe retry only when the system can prove work is pending. | Agent notifications and provider state are private runtime data. | Agent Manager receives only a bounded content-free pending-work count and a derived retry availability flag. The Retry control appears only for an active profiled agent with pending work. |
 
 ## Shared web workspace frame
@@ -45,13 +56,12 @@ The interaction references are the official [VS Code user-interface guide](https
 
 ## Product information architecture
 
-The mikrokhoros Web menu contains exactly five primary destinations, in this order:
+The mikrokhoros Web menu contains exactly four human destinations, in this order:
 
 1. World
 2. Agent Manager
 3. Inventory
-4. Packages
-5. Templates
+4. Templates
 
 Settings is fixed in the sidebar footer. Help is a global overlay generated from the
 same command contract as contextual execution. It is the searchable full command
@@ -83,32 +93,46 @@ Messenger, and object management remain with the selected object. Retry is a com
 contextual action only when the projection reports both a profile and safe pending
 work; no notification content is displayed here.
 
-Inventory is the user-global source catalog. Source configuration, credentials,
-capabilities, actions, and views remain attached to the source. Deployment, copies,
-listeners, reports, and restocking capture or inherit one exact-world target without
-turning the source catalog into a world-local list. A selected source makes its
-readiness gaps, exact fork/template provenance, world binding, requested/granted
-capabilities, and declared field/action/view/report contract legible without
-revealing configuration values or credential material.
+Inventory is the user-global source catalog. Its sidebar starts with General and then
+the managed Worlds; each scope presents a grid of object sources. A World scope may
+contain a source moved directly from General or a source created through Duplicate.
+Source Config, credentials, capabilities, actions, and views remain attached to the
+selected source.
+An untouched World source inherits from General; an explicit override is local and
+“Use from General” restores inheritance. The human operation is Duplicate; fork is
+internal provenance. A selected source makes its readiness gaps, template lineage,
+world binding, requested/granted capabilities, and declared contract legible without
+revealing configuration values or credential material. World-local Using is never
+shown as an Inventory tab.
 
-Packages and Templates are global catalogs. Package installation and removal act on
-the product catalog. Browser package installation uses the **Trusted package source**
-field and accepts an exact `builtin:<catalog-name>` source or an HTTPS URL. Package
-detail presents identity/version, runtime, requested capabilities, installation and
-retention state, retained content metadata, source usage, and management counts.
-Template definition and lineage are global; its composition table makes every root or
-owned object, package, requested parent space, and coordinate visible. Definition
-rows use the neutral Phosphor Cube because canonical identity belongs to an
-instantiated object. Status, application, and repair are exact-world actions and
-therefore contain their target selector in the action form; Create World is compact
-overflow work.
+World object interfaces own Using. A Marketplace instance starts with no stock
+entries; a human adds a source and sets its price, target stock, and lifetime total
+cap in that World's Using surface. Stock is world-local and refill is immediate when
+the saleable level falls below the target. Human-facing status and follow-up are
+Notifications; legacy report records, if present in storage, are compatibility data
+and are not a second Web concept.
+
+Install in World and World Using changes that span Inventory and a World are
+host-mediated product transactions: both sides commit together or the action returns
+a recoverable error. The browser does not present an internal source or stock rule as
+successful before that transaction commits.
+
+Templates is the global human catalog. Its composition table makes every root or
+owned object and requested placement visible; SDK/package identifiers are internal
+lineage/compatibility metadata, not a separate browser destination. Definition rows
+use the neutral Phosphor Cube because canonical identity belongs to an instantiated
+object. Status,
+application, and repair are exact-world actions and therefore contain their target
+selector in the action form; Create World is compact overflow work. Package and
+restock commands, when retained for migration or compatibility, remain internal
+paths and do not become Web navigation.
 
 Settings owns product status, configuration, validation, diagnostics, adapters, and
 the running local-host projection. Running `web` from within mikrokhoros Web is
 represented as current host status rather than recursive host creation.
 
 Each non-World destination reads a purpose-built bounded projection at
-`/api/v1/agents`, `/api/v1/inventory`, `/api/v1/packages`, `/api/v1/templates`, or
+`/api/v1/agents`, `/api/v1/inventory`, `/api/v1/templates`, or
 `/api/v1/settings`. These projections make the domain hierarchy and detail visible before
 an action is chosen. They contain only renderable summaries; command results are not
 reused as the browser’s source of truth.
@@ -131,15 +155,21 @@ are CLI-only; configuration-backed views are always CLI-only. Browser mutation
 results expose only configuration-key presence, while path-free typed actions and
 non-configuration views remain operational.
 
-Ordinary finite operations execute in-process against the exact launch layout.
+Every typed form opens with the persisted or effective current value. `Keep current
+value` is the first completion choice, so leaving a field unchanged does not clear or
+replace stored data. The same typed autocomplete, dropdown, short/long text, list,
+navigation, and object-selector controls are shared with the interactive CLI.
+
+Ordinary finite operations execute in-process against the exact product layout.
 Destructive or consequence-bearing operations use prepare and commit so the visible
 plan, exact world, normalized values, and persistent product fingerprint are bound to
 a short-lived single-use plan and revalidated inside the product lock.
 Secret values use a write-only request path and never appear in descriptors,
 transcript, history, browser storage, URLs, or returned output. The agent controller accepts only
-bounded in-world actions. Report follow is an explicit session-expiring bounded
-stream with a visible stop control. Private inspection and export use deliberate
-reveal/download modes and a data-sensitivity warning.
+bounded in-world actions. Notification follow is an explicit cancellable bounded stream
+with a visible stop control. Private inspection and export use deliberate
+reveal/download modes and a data-sensitivity warning. The Web endpoint itself is
+plain loopback access: no launch token, browser session, or cookie is required.
 
 ## Accessible interaction rules
 
@@ -153,11 +183,11 @@ Output, Agent, and Object follow the WAI-ARIA [Tabs Pattern](https://www.w3.org/
 
 - Verify each contextual control uses the declared safe execution policy and Help
   presents every command through its searchable reference.
-- Verify the typed Agent Manager, Inventory, Packages, Templates, and Settings
+- Verify the typed Agent Manager, Inventory, Templates, and Settings
   projections render domain data without parsing action output or revealing omitted
   private fields.
 - Verify keyboard-only app navigation, comboboxes, dialogs, tabs, command completion,
-  confirmation, report-follow start/stop, panel/sidebar resizing, minimization, and
+  confirmation, notification-follow start/stop, panel/sidebar resizing, minimization, and
   focus restoration.
 - Verify each view, selected entity detail, World sidebar middle, and domain sidebar
   content has one independent scroll owner; headers, search/filter controls,
@@ -170,9 +200,10 @@ Output, Agent, and Object follow the WAI-ARIA [Tabs Pattern](https://www.w3.org/
   destination.
 - Verify exact-world operations cannot inherit a conflicting route, assignment, or
   browser-supplied global option.
-- Verify destructive plans are single-use, expire, are session-bound, and reject
-  modified fields or target worlds.
+- Verify destructive plans are single-use, expire, and bind to their exact authority,
+  fields, target worlds, and persistent-state fingerprint; their opaque IDs are
+  replay controls, not Web access credentials.
 - Verify credentials are write-only and absent from output, diagnostics, HTML, URLs,
   local storage, history, generated help, and error responses.
-- Verify untrusted object data, reports, command output, and completion labels render
+- Verify untrusted object data, Notifications, command output, and completion labels render
   only as inert text.

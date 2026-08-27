@@ -66,10 +66,15 @@ public final class ProductReadContext {
     }
 
     do {
+      try ProductDataResetService.recoverPending(
+        root: layout.canonicalRoot,
+        whileHolding: lock
+      )
       try ProductStateTransaction.recoverPending(root: layout.canonicalRoot)
     } catch {
-      // Recovery is part of the read transaction. A failed recovery means the
-      // required product state cannot be trusted for this request.
+      // Reset and transaction recovery are part of the read transaction. A
+      // failed recovery means the required product state cannot be trusted
+      // for this request.
       throw Self.classify(error, resource: layout.canonicalRoot)
     }
   }

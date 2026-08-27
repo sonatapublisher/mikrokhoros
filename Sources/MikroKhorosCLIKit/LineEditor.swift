@@ -14,13 +14,68 @@
 
 import Foundation
 
-public struct LineEditorSuggestion: Equatable, Sendable {
-  public let value: String
-  public let summary: String?
+public enum LineEditorSuggestionAction: String, Equatable, Sendable {
+  /// Preserve the value already stored by the host.
+  case keepCurrent = "__khoros_keep_current__"
+  /// Remove a local world-fork override and inherit from General.
+  case useFromGeneral = "__khoros_use_from_general__"
+}
 
+/// A completion has a machine value and a human label.  They must not be
+/// conflated: a selector may display a friendly name while submitting an ID,
+/// and a current-value action must display text without placing a control
+/// token in the user's input buffer.
+public struct LineEditorSuggestion: Equatable, Sendable {
+  public let acceptedValue: String
+  public let displayLabel: String?
+  public let summary: String?
+  public let action: LineEditorSuggestionAction?
+
+  /// Backwards-compatible initializer for ordinary literal completions.
   public init(value: String, summary: String? = nil) {
-    self.value = value
+    self.init(acceptedValue: value, displayLabel: nil, summary: summary, action: nil)
+  }
+
+  public init(
+    acceptedValue: String,
+    displayLabel: String? = nil,
+    summary: String? = nil,
+    action: LineEditorSuggestionAction? = nil
+  ) {
+    self.acceptedValue = acceptedValue
+    self.displayLabel = displayLabel
     self.summary = summary
+    self.action = action
+  }
+
+  /// The old name remains available to package clients while all editor code
+  /// uses `acceptedValue` explicitly.
+  public var value: String { acceptedValue }
+
+  public var displayValue: String { displayLabel ?? acceptedValue }
+
+  public static func keepCurrent(
+    _ currentValue: String? = nil,
+    secret: Bool = false
+  ) -> Self {
+    Self(
+      acceptedValue: LineEditorSuggestionAction.keepCurrent.rawValue,
+      displayLabel: "Keep current value",
+      summary: secret ? nil : currentValue,
+      action: .keepCurrent
+    )
+  }
+
+  public static func useFromGeneral(
+    _ generalValue: String? = nil,
+    secret: Bool = false
+  ) -> Self {
+    Self(
+      acceptedValue: LineEditorSuggestionAction.useFromGeneral.rawValue,
+      displayLabel: "Use from General",
+      summary: secret ? nil : generalValue,
+      action: .useFromGeneral
+    )
   }
 }
 
@@ -28,19 +83,30 @@ public struct LineEditorState: Equatable, Sendable {
   public private(set) var characters: [Character]
   public private(set) var cursor: Int
   public private(set) var selectedSuggestion: Int
+  /// True after the user navigates the suggestion palette.  Enter accepts the
+  /// highlighted item only then (or when the empty field is explicitly backed
+  /// by a semantic action), so typing a literal value still submits that
+  /// literal.
+  public private(set) var suggestionSelectionActive: Bool
   public private(set) var selectedHistory: Int?
   public private(set) var historyDraft: String?
   public private(set) var paletteRequested: Bool
   private var historyPaletteRequested: Bool?
+  private var pendingSubmissionValue: String?
 
   public init(text: String = "", cursor: Int? = nil) {
     characters = Array(text)
     self.cursor = min(max(0, cursor ?? characters.count), characters.count)
-    selectedSuggestion = 0
+    // No row is selected until the user presses an arrow key.  Down therefore
+    // lands on the first row (the current-value action), instead of silently
+    // skipping it because index zero was treated as already selected.
+    selectedSuggestion = -1
+    suggestionSelectionActive = false
     selectedHistory = nil
     historyDraft = nil
     paletteRequested = false
     historyPaletteRequested = nil
+    pendingSubmissionValue = nil
   }
 
   public var text: String { String(characters) }
@@ -85,8 +151,10 @@ public struct LineEditorState: Equatable, Sendable {
         resetNavigation()
       }
     case .tab:
-      if suggestionsVisible, let suggestion = suggestions[safe: selectedSuggestion] {
-        replace(with: suggestion.value)
+      if suggestionsVisible,
+        let suggestion = suggestions[safe: selectedSuggestion >= 0 ? selectedSuggestion : 0]
+      {
+        preview(suggestion)
       } else if !suggestionsVisible {
         paletteRequested = true
       }
@@ -100,8 +168,12 @@ public struct LineEditorState: Equatable, Sendable {
         let next = min((selectedHistory ?? -1) + 1, history.count - 1)
         selectedHistory = next
         replace(with: history[next], resetHistory: false)
-      } else if suggestions.count > 1 {
-        selectedSuggestion = (selectedSuggestion - 1 + suggestions.count) % suggestions.count
+      } else if suggestionsVisible, !suggestions.isEmpty {
+        selectedSuggestion =
+          selectedSuggestion < 0
+          ? suggestions.count - 1
+          : (selectedSuggestion - 1 + suggestions.count) % suggestions.count
+        suggestionSelectionActive = true
       }
     case .down:
       if let selectedHistory {
@@ -118,10 +190,35 @@ public struct LineEditorState: Equatable, Sendable {
           replace(with: draft, resetHistory: false)
           paletteRequested = restorePalette
         }
-      } else if suggestionsVisible, suggestions.count > 1 {
-        selectedSuggestion = (selectedSuggestion + 1) % suggestions.count
+      } else if suggestionsVisible, !suggestions.isEmpty {
+        selectedSuggestion =
+          selectedSuggestion < 0
+          ? 0
+          : (selectedSuggestion + 1) % suggestions.count
+        suggestionSelectionActive = true
       }
     case .enter:
+      if pendingSubmissionValue != nil {
+        return .submit
+      }
+      if suggestionsVisible,
+        let suggestion = suggestions[safe: selectedSuggestion],
+        suggestionSelectionActive
+      {
+        self.pendingSubmissionValue = suggestion.acceptedValue
+        return .submit
+      }
+      // A semantic action is intentionally first in an empty guided field.
+      // This makes Enter equivalent to accepting the visible "Keep current
+      // value" row, while ordinary literal/default suggestions retain the
+      // historical empty-submit behavior.
+      if characters.isEmpty,
+        suggestionsVisible,
+        let suggestion = suggestions[safe: selectedSuggestion >= 0 ? selectedSuggestion : 0],
+        suggestion.action != nil
+      {
+        self.pendingSubmissionValue = suggestion.acceptedValue
+      }
       return .submit
     case .escape:
       return .cancel
@@ -138,16 +235,44 @@ public struct LineEditorState: Equatable, Sendable {
   private mutating func replace(with value: String, resetHistory: Bool = true) {
     characters = Array(value)
     cursor = characters.count
-    selectedSuggestion = 0
+    selectedSuggestion = -1
+    suggestionSelectionActive = false
     paletteRequested = true
+    pendingSubmissionValue = nil
     if resetHistory { selectedHistory = nil }
   }
 
-  private mutating func resetNavigation() {
-    selectedSuggestion = 0
+  private mutating func preview(_ suggestion: LineEditorSuggestion) {
+    if suggestion.action == nil {
+      replace(with: suggestion.acceptedValue)
+      return
+    }
+    characters = Array(suggestion.displayValue)
+    cursor = characters.count
+    selectedSuggestion = -1
+    suggestionSelectionActive = true
+    paletteRequested = true
+    pendingSubmissionValue = suggestion.acceptedValue
     selectedHistory = nil
     historyDraft = nil
     historyPaletteRequested = nil
+  }
+
+  private mutating func resetNavigation() {
+    selectedSuggestion = -1
+    suggestionSelectionActive = false
+    selectedHistory = nil
+    historyDraft = nil
+    historyPaletteRequested = nil
+    pendingSubmissionValue = nil
+  }
+
+  /// Returns the accepted canonical value for the last Enter event.  Semantic
+  /// action tokens are never rendered; callers receive them only at submit
+  /// time and can route them through `InteractiveCommandSubmission.fieldActions`.
+  public mutating func submissionValue() -> String {
+    defer { pendingSubmissionValue = nil }
+    return pendingSubmissionValue ?? text
   }
 }
 
@@ -333,11 +458,12 @@ public final class LineEditor {
           showSuggestionsWhenEmpty: showSuggestionsWhenEmpty
         )
       case .submit:
+        let submittedValue = state.submissionValue()
         clear()
         terminal.writeScrollback(
           "\r\(prompt)\(hidden ? String(repeating: unicodeEnabled ? "•" : "*", count: state.characters.count) : state.text)\n"
         )
-        return .submitted(state.text)
+        return .submitted(submittedValue)
       case .cancel:
         clear()
         return .cancelled(state.text)
@@ -403,8 +529,9 @@ public final class LineEditor {
     let paletteVisible = showSuggestionsWhenEmpty || !state.text.isEmpty || state.paletteRequested
     let selected = paletteVisible ? suggestions[safe: state.selectedSuggestion] : nil
     var ghost = ""
-    if !hidden, let selected, selected.value.hasPrefix(state.text) {
-      let suffix = String(selected.value.dropFirst(state.text.count))
+    if !hidden, selected?.action == nil, let selected, selected.acceptedValue.hasPrefix(state.text)
+    {
+      let suffix = String(selected.acceptedValue.dropFirst(state.text.count))
       let remaining = max(0, availableInputCells - TerminalCellWidth.measure(viewport))
       ghost = TerminalCellWidth.prefix(suffix, fitting: remaining)
     }
@@ -438,7 +565,7 @@ public final class LineEditor {
     let visibleSuggestions = paletteVisible ? suggestions : []
     for (index, suggestion) in visibleSuggestions.prefix(maximumRows).enumerated() {
       let marker = index == state.selectedSuggestion ? (unicodeEnabled ? "›" : ">") : " "
-      let value = TerminalText.escapedUntrusted(suggestion.value)
+      let value = TerminalText.escapedUntrusted(suggestion.displayValue)
       let summary = suggestion.summary.map(TerminalText.escapedUntrusted)
       let separator = unicodeEnabled ? " — " : " - "
       let plain = "  \(marker) \(value)" + (summary.map { separator + $0 } ?? "")

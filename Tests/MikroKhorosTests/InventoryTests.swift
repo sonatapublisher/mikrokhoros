@@ -168,7 +168,7 @@ final class InventoryTests: XCTestCase {
     XCTAssertEqual(objectA.configuration["label"], .string("revision-a"))
     XCTAssertEqual(objectA.lineage?.inventoryRevision, sourceA.revision)
 
-    let sourceB = try fixture.inventory.configure(
+    _ = try fixture.inventory.configure(
       id: sourceA.id,
       setting: ["label": .string("revision-b")]
     )
@@ -176,12 +176,23 @@ final class InventoryTests: XCTestCase {
     XCTAssertEqual(objectA.configuration["label"], .string("revision-a"))
     XCTAssertEqual(objectA.capturedCapabilities, [.network])
     _ = try fixture.inventory.grant(id: sourceA.id, capabilities: [.network])
-    let deployedB = try runtime.deployInventoryObject(sourceA.id, at: Coordinate(x: 6, y: 5))
+    let sourceVariant = try fixture.inventory.fork(
+      id: sourceA.id,
+      worldID: runtime.harness.world.hash,
+      name: "Revision sensor"
+    )
+    let deployedB = try runtime.deployInventoryObject(
+      sourceVariant.id,
+      at: Coordinate(x: 6, y: 5)
+    )
     let objectB = try XCTUnwrap(
       runtime.harness.findObject(deployedB.snapshot.objectID) as? DeclarativeObject
     )
     XCTAssertEqual(objectB.configuration["label"], .string("revision-b"))
-    XCTAssertGreaterThan(objectB.lineage!.inventoryRevision, sourceB.revision)
+    XCTAssertEqual(
+      objectB.lineage?.inventoryRevision,
+      try fixture.inventory.effectiveRevision(of: sourceVariant.id)
+    )
     XCTAssertNotEqual(objectA.hash, objectB.hash)
     XCTAssertNotEqual(objectA.lineage?.deploymentID, objectB.lineage?.deploymentID)
   }
@@ -246,8 +257,13 @@ final class InventoryTests: XCTestCase {
     let occupied = Coordinate(x: 9, y: 9)
     _ = try runtime.deployInventoryObject(source.id, at: occupied)
     XCTAssertThrowsError(try runtime.deployInventoryObject(source.id, at: occupied))
+    let adaptedSource = try fixture.inventory.fork(
+      id: source.id,
+      worldID: runtime.harness.world.hash,
+      name: "Adapted sensor"
+    )
     let adapted = try runtime.deployInventoryObject(
-      source.id,
+      adaptedSource.id,
       at: occupied,
       autoAdapt: true
     )
@@ -255,8 +271,13 @@ final class InventoryTests: XCTestCase {
     XCTAssertTrue(adapted.adapted)
 
     let marketplaceID = try runtime.defaultKhorosFacility(.marketplace).hash
+    let nestedSource = try fixture.inventory.fork(
+      id: source.id,
+      worldID: runtime.harness.world.hash,
+      name: "Nested sensor"
+    )
     let nested = try runtime.deployInventoryObject(
-      source.id,
+      nestedSource.id,
       to: marketplaceID,
       at: Coordinate(x: 10, y: 10)
     )
@@ -268,7 +289,12 @@ final class InventoryTests: XCTestCase {
     let agent = try runtime.createAgent(name: "carrier")
     _ = try runtime.addAgent(agent, at: Coordinate(x: 20, y: 20))
     let eye = agent.primaryHeldObject
-    let carried = try runtime.deployInventoryObject(source.id, to: agent.hash)
+    let carriedSource = try fixture.inventory.fork(
+      id: source.id,
+      worldID: runtime.harness.world.hash,
+      name: "Carried sensor"
+    )
+    let carried = try runtime.deployInventoryObject(carriedSource.id, to: agent.hash)
     XCTAssertTrue(
       runtime.harness.findObject(carried.snapshot.objectID)?.parentSpace?.owner === agent.backpack
     )
@@ -282,7 +308,15 @@ final class InventoryTests: XCTestCase {
     let source = try installedReadyObject(fixture)
     let runtime = try testWorldRuntime(inventory: fixture.inventory)
     let first = try runtime.deployInventoryObject(source.id, at: Coordinate(x: 5, y: 5))
-    let second = try runtime.deployInventoryObject(source.id, at: Coordinate(x: 6, y: 5))
+    let secondSource = try fixture.inventory.fork(
+      id: source.id,
+      worldID: runtime.harness.world.hash,
+      name: "Second sensor"
+    )
+    let second = try runtime.deployInventoryObject(
+      secondSource.id,
+      at: Coordinate(x: 6, y: 5)
+    )
     let firstObject = try XCTUnwrap(runtime.harness.findObject(first.snapshot.objectID))
     let secondObject = try XCTUnwrap(runtime.harness.findObject(second.snapshot.objectID))
     let agent = try runtime.createAgent(name: "agent")
@@ -308,7 +342,10 @@ final class InventoryTests: XCTestCase {
     _ = try secondObject.invoke("emit", arguments: [], harness: runtime.harness, agent: agent)
     XCTAssertEqual(runtime.reports.count, 2)
     XCTAssertEqual(runtime.reports[0].objectID, firstObject.hash)
-    XCTAssertEqual(runtime.reports[0].inventoryObjectID, source.id)
+    XCTAssertEqual(
+      runtime.reports[0].inventoryObjectID,
+      first.snapshot.lineage.inventoryObjectID
+    )
     XCTAssertEqual(runtime.reports[1].title, "SDK report")
     try runtime.setListener(false, objectQuery: firstObject.hash)
     _ = try firstObject.invoke("emit", arguments: [], harness: runtime.harness, agent: agent)
@@ -321,11 +358,19 @@ final class InventoryTests: XCTestCase {
     let source = try installedReadyObject(fixture)
     let runtime = try testWorldRuntime(inventory: fixture.inventory)
     let first = try runtime.deployInventoryObject(source.id, at: Coordinate(x: 5, y: 5))
-    let second = try runtime.deployInventoryObject(source.id, at: Coordinate(x: 6, y: 5))
+    let secondSource = try fixture.inventory.fork(
+      id: source.id,
+      worldID: runtime.harness.world.hash,
+      name: "Second sensor"
+    )
+    let second = try runtime.deployInventoryObject(
+      secondSource.id,
+      at: Coordinate(x: 6, y: 5)
+    )
     try runtime.setListener(true, objectQuery: second.snapshot.objectID)
     _ = try fixture.inventory.delete(id: source.id)
     let preview = try runtime.deleteCopies(
-      inventoryID: source.id,
+      inventoryID: first.snapshot.lineage.inventoryObjectID,
       scope: .objects([first.snapshot.objectID])
     )
     XCTAssertEqual(preview.affectedObjectIDs, [first.snapshot.objectID])
@@ -354,9 +399,12 @@ final class InventoryTests: XCTestCase {
       inventoryID: source.id,
       merchantQuery: merchant.hash,
       price: 2,
-      autoAdapt: true
+      autoAdapt: true,
+      targetStock: 2,
+      totalCap: 4
     )
-    let initialID = try XCTUnwrap(rule.createdObjectIDs.first)
+    let removedID = try XCTUnwrap(rule.createdObjectIDs.first)
+    let initialID = try XCTUnwrap(rule.createdObjectIDs.dropFirst().first)
     let initial = try XCTUnwrap(runtime.harness.findObject(initialID))
     let initialRevision = try XCTUnwrap(initial.lineage?.inventoryRevision)
     _ = try fixture.inventory.configure(
@@ -364,6 +412,10 @@ final class InventoryTests: XCTestCase {
       setting: ["label": .string("latest")]
     )
 
+    _ = try runtime.deleteCopies(
+      inventoryID: rule.inventoryObjectID,
+      scope: .objects([removedID])
+    )
     let manual = try runtime.runRestockRule(rule.id)
     let manualID = manual.createdObjectIDs.last!
     XCTAssertGreaterThan(
@@ -467,12 +519,12 @@ final class InventoryTests: XCTestCase {
     XCTAssertEqual(restored.harness.findObject(note.hash)?.lineage, note.lineage)
     XCTAssertThrowsError(
       try restored.previewCopyDeletion(
-        inventoryID: source.id,
+        inventoryID: deployment.snapshot.lineage.inventoryObjectID,
         scope: .objects([root.hash])
       )
     )
     let preview = try restored.previewCopyDeletion(
-      inventoryID: source.id,
+      inventoryID: deployment.snapshot.lineage.inventoryObjectID,
       scope: .objects([root.hash]),
       recursive: true
     )
@@ -500,7 +552,7 @@ final class InventoryTests: XCTestCase {
     XCTAssertTrue(fixture.inventory.credentialStore.contains(handle: originalHandle))
 
     _ = try runtime.deleteCopies(
-      inventoryID: source.id,
+      inventoryID: deployment.snapshot.lineage.inventoryObjectID,
       scope: .objects([deployment.snapshot.objectID])
     )
     references = runtime.activeInventoryArtifactReferences
@@ -555,8 +607,16 @@ final class InventoryTests: XCTestCase {
     )
     let firstID = try XCTUnwrap(rule.createdObjectIDs.first)
     _ = try runtime.updateRestockRule(rule.id, price: 7)
-    let updated = try runtime.runRestockRule(rule.id)
-    let secondID = try XCTUnwrap(updated.createdObjectIDs.last)
+    let buyer = try runtime.createAgent(name: "price-buyer")
+    _ = try runtime.addAgent(buyer, at: DefaultKhorosLayout.marketplace)
+    try runtime.deposit(try CreditAmount.parse("10"), to: buyer.wallet)
+    let purchase = try runtime.harness.purchase(
+      itemSelector: firstID,
+      walletID: buyer.wallet.hash,
+      from: merchant,
+      for: buyer
+    )
+    let secondID = try XCTUnwrap(purchase.restocked?.hash)
     XCTAssertEqual(merchant.prices[firstID], 2)
     XCTAssertEqual(merchant.prices[secondID], 7)
 

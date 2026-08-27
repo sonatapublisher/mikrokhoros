@@ -1,6 +1,6 @@
 # mikrokhoros CLI reference
 
-> Generated from the exhaustive command catalog by `scripts/generate-cli-reference.sh`. Do not edit command entries by hand.
+> Generated from the canonical command catalog by `scripts/generate-cli-reference.sh`. Do not edit command entries by hand.
 
 ```text
 Show command help.
@@ -34,6 +34,8 @@ config reset [<key>]
 Reset one key or all configuration.
 config validate
 Validate configuration.
+data reset [--delete-data] [--confirm-delete-data]
+Delete all mikrokhoros data and continue with an empty first-run state.
 adapters
 List available AI adapters.
 agent create <name> [--max-actions <max-actions>]
@@ -56,40 +58,14 @@ agent retry <agent-id>
 Retry an unread agent notification.
 shell <agent-id> [--action <action>]...
 Drive one agent through its in-world action shell.
-library fetch <https-url> [--title <title>]
-Fetch an HTTPS document into the world library.
-library list
-List library documents.
-inventory install <path-or-url>
-Install an object package.
-inventory package available
-List first-party object packages available to install.
-inventory package list
-List packages.
-inventory package show <package-id> [--version <version>]
-Show one package.
-inventory package remove <package-id> [--version <version>] [--yes]
-Remove a package from the visible catalog.
-inventory create <package-id> [--version <version>] [--name <name>]
-Create an Inventory object.
-inventory folder create <path>
-Create one Inventory folder.
-inventory folder list [<folder>] [--recursive]
-List an Inventory folder.
-inventory folder show <folder>
-Show one Inventory folder.
-inventory folder rename <folder> <name>
-Rename one Inventory folder.
-inventory folder move <folder> --to <to>
-Move an Inventory folder subtree.
-inventory folder delete <folder> [--yes]
-Delete one empty Inventory folder.
-inventory move <inventory-id> --folder <folder>
-Move an Inventory source into a folder.
-inventory fork <inventory-id> [--name <name>] [--folder <folder>]
-Fork an Inventory source for the selected world.
-inventory list [--package <package>] [--folder <folder>] [--recursive] [--all]
-List Inventory objects.
+inventory install <source>
+Add an object source to Inventory.
+inventory move <inventory-id> --to <to> [--confirm-first] [--confirm-second]
+Move an Inventory object between General and a World.
+inventory duplicate <inventory-id> [--name <name>]
+Duplicate a General object for the selected world.
+inventory list [--all]
+List object sources in General and World scopes.
 inventory show <inventory-id>
 Show an Inventory object.
 inventory interface <inventory-id>
@@ -116,8 +92,8 @@ inventory view list <inventory-id>
 List human management views.
 inventory view show <inventory-id> <view> [--object <object>]
 Show a human management view.
-inventory deploy <inventory-id> [--to <to>] [--at <at>] [--auto-adapt]
-Deploy a concrete object copy.
+inventory deploy <inventory-id> [--at <at>] [--auto-adapt]
+Install an Inventory object into the selected World.
 inventory copies list <inventory-id> [--deployment <deployment>] [--listened]
 List concrete descendants.
 inventory copies show <world-object-id>
@@ -130,24 +106,12 @@ inventory listen disable <world-object-id>
 Disable a human object listener.
 inventory listen list [--inventory <inventory>]
 List active human listeners.
-inventory reports list [--inventory <inventory>] [--object <object>] [--type <type>] [--limit <limit>]
-List stored object reports.
-inventory reports show <report-id>
-Show one object report.
-inventory reports follow [--inventory <inventory>] [--object <object>] [--type <type>] [--limit <limit>]
-Follow new object reports.
-inventory restock create <inventory-id> --merchant <merchant> --price <price> [--at <at>] [--auto-adapt]
-Create an Inventory-backed restock rule.
-inventory restock list [--inventory <inventory>] [--merchant <merchant>]
-List restock rules.
-inventory restock show <rule-id>
-Show one restock rule.
-inventory restock set <rule-id> [--price <price>] [--enabled <enabled>]
-Update a restock rule.
-inventory restock run <rule-id> [--count <count>]
-Run a restock rule manually.
-inventory restock delete <rule-id> [--yes]
-Delete a restock rule.
+world notifications list [--inventory <inventory>] [--object <object>] [--type <type>] [--limit <limit>]
+List human notifications in the selected world.
+world notifications show <notification-id>
+Show one human notification.
+world notifications follow [--inventory <inventory>] [--object <object>] [--type <type>] [--limit <limit>]
+Follow new human notifications.
 world list [--all]
 List worlds in this mikrokhoros application.
 world use <world>
@@ -172,8 +136,8 @@ world inspect [<agent-or-object-id>]
 Inspect complete human-only world state.
 world export
 Export the world journal.
-world object list [--container <container>] [--type <type>] [--package <package>] [--inventory <inventory>] [--deployment <deployment>]
-List exact concrete objects in the selected world.
+world object list [--container <container>] [--type <type>] [--inventory <inventory>] [--deployment <deployment>]
+List installed object Using surfaces in the selected world.
 world object show <world-object-id>
 Show one exact world object.
 world object interface <world-object-id>

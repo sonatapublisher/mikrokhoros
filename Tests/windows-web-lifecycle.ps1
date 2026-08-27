@@ -272,7 +272,7 @@ function Start-WebProcess([string] $Binary, [string[]] $Arguments, [string] $Log
   return [KhorosWindowsProcess]::Start($Binary, $commandLine, $Log)
 }
 
-function Wait-WebLaunch($Child, [string] $Log, [int] $TimeoutSeconds = 15) {
+function Wait-WebEndpoint($Child, [string] $Log, [int] $TimeoutSeconds = 15) {
   $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
   $output = ''
   do {
@@ -281,13 +281,15 @@ function Wait-WebLaunch($Child, [string] $Log, [int] $TimeoutSeconds = 15) {
       if ($output -match 'web\.port_unavailable|web\.bind_failed|web\.port_releasing') {
         throw "khoros web failed to bind: $output"
       }
+      if ($output -match '#token=') {
+        throw 'khoros web printed a deprecated launch token instead of a plain endpoint'
+      }
       $match = [regex]::Match(
         $output,
-        'http://127\.0\.0\.1:(?<port>[0-9]+)/#token=(?<token>[A-Za-z0-9]+)')
+        'http://127\.0\.0\.1:(?<port>[0-9]+)/')
       if ($output.Contains('web: ready') -and $match.Success) {
         return [pscustomobject]@{
           Port = [int]$match.Groups['port'].Value
-          Token = $match.Groups['token'].Value
         }
       }
     }
@@ -312,10 +314,6 @@ function Exercise-WebHTTP($Ready) {
   $base = "http://127.0.0.1:$port"
   $handler = New-Object System.Net.Http.HttpClientHandler
   $handler.UseProxy = $false
-  # Manage the session cookie explicitly below.  Leaving the handler's
-  # CookieContainer enabled would add its copy alongside the explicit Cookie
-  # header and can make the server reject a duplicate session value.
-  $handler.UseCookies = $false
   $client = New-Object -TypeName System.Net.Http.HttpClient -ArgumentList $handler
   $client.Timeout = [TimeSpan]::FromSeconds(5)
   try {
@@ -329,33 +327,10 @@ function Exercise-WebHTTP($Ready) {
       $staticResponse.Dispose()
     }
 
-    $sessionRequest = [System.Net.Http.HttpRequestMessage]::new(
-      [System.Net.Http.HttpMethod]::Post,
-      "$base/api/v1/session")
-    $sessionRequest.Headers.Host = "127.0.0.1:$port"
-    [void]$sessionRequest.Headers.TryAddWithoutValidation('Origin', $base)
-    $sessionBody = @{ token = $Ready.Token } | ConvertTo-Json -Compress
-    $sessionRequest.Content = [System.Net.Http.StringContent]::new(
-      $sessionBody,
-      [Text.Encoding]::UTF8,
-      'application/json')
-    $sessionResponse = $client.SendAsync($sessionRequest).GetAwaiter().GetResult()
-    Assert-HTTPStatus $sessionResponse 200 'Web session exchange'
-    $cookies = @($sessionResponse.Headers.GetValues('Set-Cookie'))
-    if ($cookies.Count -eq 0) {
-      throw 'Web session exchange did not return a cookie'
-    }
-    $cookie = ([string]$cookies[0]) -split ';', 2 | Select-Object -First 1
-    $sessionResponse.Dispose()
-    $sessionRequest.Dispose()
-
     foreach ($projection in @('world', 'agents', 'inventory', 'packages', 'templates', 'settings')) {
       $projectionRequest = [System.Net.Http.HttpRequestMessage]::new(
         [System.Net.Http.HttpMethod]::Get,
         "$base/api/v1/$projection")
-      $projectionRequest.Headers.Host = "127.0.0.1:$port"
-      [void]$projectionRequest.Headers.TryAddWithoutValidation('Origin', $base)
-      [void]$projectionRequest.Headers.TryAddWithoutValidation('Cookie', $cookie)
       $projectionResponse = $client.SendAsync($projectionRequest).GetAwaiter().GetResult()
       Assert-HTTPStatus $projectionResponse 200 "Web $projection projection"
       $projectionBody = $projectionResponse.Content.ReadAsStringAsync().GetAwaiter().GetResult()
@@ -390,7 +365,7 @@ function Stop-WebProcess($Child, [int] $ExpectedExitCode = 130) {
   }
 }
 
-# The first cycle performs real static-asset/session/projection traffic.  The
+# The first cycle performs real static-asset/projection traffic.  The
 # second through tenth starts immediately on the same fixed port, proving that
 # the graceful console-control path releases the listener repeatedly.
 $stablePort = 47567
@@ -399,9 +374,9 @@ for ($cycle = 1; $cycle -le 10; $cycle++) {
   $child = $null
   try {
     $child = Start-WebProcess $releaseBinary @('web', '--port', $stablePort) $log
-    $ready = Wait-WebLaunch $child $log
+    $ready = Wait-WebEndpoint $child $log
     if ($ready.Port -ne $stablePort) {
-      throw "stable Web launch used unexpected port $($ready.Port)"
+      throw "stable Web endpoint used unexpected port $($ready.Port)"
     }
     if ($cycle -eq 1) { Exercise-WebHTTP $ready }
     Stop-WebProcess $child
@@ -455,7 +430,7 @@ $installedLog = Join-Path $runRoot 'installed.log'
 $installedChild = $null
 try {
   $installedChild = Start-WebProcess $installedBinary @('web', '--available-port') $installedLog
-  $installedReady = Wait-WebLaunch $installedChild $installedLog
+  $installedReady = Wait-WebEndpoint $installedChild $installedLog
   Exercise-WebHTTP $installedReady
   Stop-WebProcess $installedChild
   $installedChild = $null

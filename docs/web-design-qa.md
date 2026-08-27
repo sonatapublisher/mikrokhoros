@@ -8,19 +8,20 @@ the authority for Linux and native Windows execution.
 
 ## Application structure
 
-The custom mikrokhoros Web menu contains five primary destinations, in order:
+The custom mikrokhoros Web menu contains four human destinations, in order:
 
 1. World
 2. Agent Manager
 3. Inventory
-4. Packages
-5. Templates
+4. Templates
 
 Settings and searchable Help remain fixed global controls. Only World owns a
 persistent World picker. Other views collect an exact World inside the action that
-needs it. Package-defined human management appears only through the exact selected
-Inventory source or exact selected World object's structured
-`ObjectManagementInterface`.
+needs it. There is no Packages destination. SDK/package artifacts are internal
+runtime/compatibility material; human management appears through the exact selected
+Inventory source or exact selected World object's structured `ObjectManagementInterface`.
+Inventory starts with General and then World scopes, each rendered as a grid of
+object sources. Config belongs to Inventory; Using belongs to World objects.
 
 ## Shared visual contract
 
@@ -77,9 +78,9 @@ Inventory source or exact selected World object's structured
   consumes the activation. A later click can open the empty-cell menu.
 - Selecting an object opens the generic host-owned interface. Its last selected page
   is remembered per exact World and exact object.
-- Notifications sit immediately left of View and open recent reports from the exact
-  World. Report detail preserves World, object, Inventory, package, and stored report
-  lineage.
+- Notifications sit immediately left of View and open recent human Notifications from
+  the exact World. Notification detail preserves World, object, Inventory, artifact,
+  and stored lineage; legacy report records are compatibility data only.
 - The command dock separates a monospace input capsule from the resizable,
   minimizable Output, Agent, and Object information panel. The `1`, `2`, `3`, and
   `C` shortcuts preserve tab selection and frozen context.
@@ -98,17 +99,36 @@ Inventory source or exact selected World object's structured
 - Agent Manager lists user-owned identities, assignment, concrete presence,
   holdings, and lifecycle equipment. Retry appears only for an active profiled agent
   with projected pending work.
-- Inventory lists canonical folders and sources with readiness, capability,
-  package, template, binding, and fork provenance. Exact source interfaces render
-  typed declared field, action, view, and report metadata without configured or
-  credential values.
-- Packages separates available, installed, and retained entries. Browser acquisition
-  accepts only an exact `builtin:<catalog-name>` source or an HTTPS URL whose redirect
-  chain satisfies the same browser policy.
-- Templates renders every root and owned object with its package, requested parent
-  space, and coordinate. Definition rows use the neutral Phosphor Cube because a
+- Inventory lists General followed by managed World scopes. Each scope is a grid of
+  object sources with readiness, capability, artifact/template lineage, and binding.
+  A World scope may contain a source moved from General or a source created through
+  Duplicate; both are ordinary sources in the grid.
+  Exact source interfaces render Config with typed declared fields, current stored
+  values, and safe current-value semantics without exposing credential values. The
+  first autocomplete choice is Keep current value; blank input never silently resets
+  a stored value.
+  “Duplicate” is the human operation; fork is internal provenance. There is no human
+  folder tree.
+- World object interfaces render Using. Marketplace begins empty; stock entries carry
+  price, target stock, and lifetime total cap in the selected World, with immediate
+  refill to the target when possible. Exhaustion is surfaced as one human
+  Notification per episode.
+- Install in World and World Using mutations that touch both Inventory and a World
+  commit atomically or surface recoverable failure; a half-created internal source
+  or stock rule is never presented as success.
+- Templates renders every root and owned object with its SDK/artifact lineage,
+  requested parent space, and coordinate. Artifact identity is internal lineage
+  metadata, not a package destination. Definition rows use the neutral Phosphor Cube because a
   declaration has no runtime object identity. Status and application are
   action-local exact-world work; Create World remains a compact overflow action.
+- Template migration keeps fresh `default-khoros@1.1.0` and Marketplace 1.1.0
+  separate from exact legacy
+  `default-khoros@1.0.0` lineage. The trusted legacy template hash is
+  `49b2abe3c8bd7337cfcd3c4593495a3c8115a87cab3122b227db9984e3b87adc` and the
+  retained Marketplace 1.0 artifact hash is
+  `7a0109fc0c7a207c113f0edc13693b16fd08f617e55791602c2472d5ef14c8d5`.
+  Missing legacy bytes surface `world_template.migration_artifact_missing`; current
+  1.1 bytes are never substituted for the old lineage.
 - Settings exposes bounded non-secret product, diagnostic, adapter, terminal, and
   runtime information. Help is the exhaustive searchable command reference, not an
   additional workspace.
@@ -124,17 +144,22 @@ Inventory source or exact selected World object's structured
   unset, action, and view requests, and browser mutation results expose only
   configuration-key presence.
 - Secrets are write-only. Private reveal and download paths are explicit. Bounded
-  output, strict exact-world context, confirmation-plan revalidation, and
-  same-origin/session checks remain enforced by the host.
+  output, strict exact-world context, and confirmation-plan revalidation remain
+  enforced by the host. Confirmation plan IDs and authority checks prevent replay;
+  they are not Web access credentials.
 - One server instance owns one atomic listener lifecycle. A concurrent start is
   rejected without replacing the active listener or its resources. Overlapping
   stops join one completion through the idle transition, and stop-before-launch does
   not emit a stale callback.
-- An active-session, same-origin root-document reload accepts only the bounded
-  canonical route hints `view`, `world`, `container`, `focus`, `agent`, `source`,
-  `folder`, `package`, `version`, `template`, and `setting`. Other static assets and
-  API routes retain their fail-closed query rules. Session-cookie names are isolated
-  by bound loopback port.
+- The plain endpoint printed by `khoros web` supports direct root-document reloads,
+  bookmarks, deep links, additional tabs, and separate browser profiles without a
+  launch token or cookie. It accepts only the bounded canonical route hints `view`,
+  `world`, `container`, `focus`, `agent`, `source`, `folder`, `package`, `version`,
+  `template`, and `setting`. The server validates the exact loopback Host and
+  same-origin Origin; it never proxies, forwards, or exposes the listener. `folder`,
+  `package`, and `version` query keys, if accepted for old links, are compatibility
+  hints only and do not create human navigation or package/folder views.
+  Other static assets and API routes retain their fail-closed query rules.
 
 ## Automated verification
 
@@ -142,8 +167,8 @@ Required regression coverage:
 
 - Root-document `GET` and `HEAD` accept each canonical route-hint combination while
   unknown, duplicate, malformed, and non-document asset queries reject.
-- Concurrent loopback ports issue isolated session-cookie names and do not accept a
-  peer host's cookie.
+- Direct endpoint access works independently in separate tabs, windows, and browser
+  profiles, while exact Host/Origin and loopback-port checks remain enforced.
 - Scroll contracts keep one owner per designated region, preserve fixed chrome, and
   restore page-memory position only for the open view/entity.
 - Sidebar resize clamps pointer and keyboard changes, handles pointer cancellation,
@@ -154,7 +179,7 @@ Required regression coverage:
   intended `round` circle/dot selectors and leave Identity Shape SVG/mask geometry
   outside the CSS corner contract.
 - At reference desktop and narrow viewports, inspect World-adjacent compact pages
-  and Agent Manager, Inventory, Packages, Templates, and Settings. In each page,
+  and Agent Manager, Inventory, Templates, and Settings. In each page,
   the title/action header, transient state, and scrollable content must share the
   1080px workspace frame and responsive inline gutter with no independent
   horizontal offset. Detail sections must retain the 16/8/6 rhythm while scrolling.
@@ -166,9 +191,9 @@ Required regression coverage:
   controls, closed custom selectors, domain search, text-only menu tracks, filter
   anchoring, and the local geometry retained by menu rows and World cells.
 - Live control review against the rebuilt release and an isolated populated product:
-  passed. Agent Manager, Inventory, Packages, Templates, and Settings exposed 15,
-  22, 9, 9, and 10 visible standalone controls respectively, with no height, radius,
-  or corner-shape mismatch. Assignment and State filter labels rendered in full;
+  passed. Agent Manager, Inventory, Templates, and Settings exposed their typed
+  standalone controls with no height, radius, or corner-shape mismatch. Assignment
+  and State filter labels rendered in full;
   the Assignment surface matched its 138.2px trigger width and left edge. The
   generated exact-World selector, Add-agent selector and pressed toggle, World-detail
   actions, Help close action, and dialog actions also resolved to 32px complete
@@ -177,8 +202,8 @@ Required regression coverage:
   Templates, and Agent Manager: passed with no console warning or error. The live
   app-view capsule measured 32px high with a 20px label line box and 6px clearance;
   domain entity rows resolved to 12px local radii.
-- Rebuilt shared-frame review at 1516 × 861: Agent Manager, Inventory, Packages,
-  Templates, and Settings each measured 0px left- and right-edge drift between the
+- Rebuilt shared-frame review at 1516 × 861: Agent Manager, Inventory, Templates, and
+  Settings each measured 0px left- and right-edge drift between the
   title/action header and scrollable content. Available entity headers and first
   detail sections also measured 0px drift. Reviews at 1050 × 861, 759 × 861, and
   390 × 844 retained the common responsive frame with no horizontal overflow;

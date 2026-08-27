@@ -176,6 +176,10 @@ public final class WorldAgentPresenceService: @unchecked Sendable {
 
     let lock = try ProductStateLock(root: layout.canonicalRoot)
     defer { withExtendedLifetime(lock) {} }
+    try ProductDataResetService.recoverPending(
+      root: layout.canonicalRoot,
+      whileHolding: lock
+    )
     try ProductStateTransaction.recoverPending(root: layout.canonicalRoot)
 
     let configuration = try ConfigurationStore.load(from: layout.configurationURL)

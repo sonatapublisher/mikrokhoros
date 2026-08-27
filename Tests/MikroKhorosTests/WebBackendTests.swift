@@ -135,12 +135,10 @@ final class WebBackendTests: XCTestCase {
     }
   }
 
-  func testRouterRequiresExactHostOriginAndSingleUseSession() throws {
+  func testRouterRequiresExactHostOriginAndServesDirectAPIWithoutCredential() throws {
     let root = URL(fileURLWithPath: "/tmp/mikrokhoros-web-router", isDirectory: true)
-    let sessions = WebSessionStore()
     let router = KhorosWebRouter(
-      projection: WorldProjectionService(layout: ProductLayout(canonicalRoot: root)),
-      sessions: sessions
+      projection: WorldProjectionService(layout: ProductLayout(canonicalRoot: root))
     )
     router.setEndpoint(port: 43127)
 
@@ -180,32 +178,7 @@ final class WebBackendTests: XCTestCase {
       XCTAssertEqual(response.body, Data(#"{"error":"request_rejected"}"#.utf8), label)
     }
 
-    let token = sessions.installBootstrapToken()
-    let body = try JSONSerialization.data(withJSONObject: ["token": token])
-
-    let duplicateTokenBodies = [
-      Data("{\"token\":\"\(token)\",\"token\":\"\(token)\"}".utf8),
-      Data("{\"token\":\"\(token)\",\"to\\u006ben\":\"\(token)\"}".utf8),
-    ]
-    for duplicateBody in duplicateTokenBodies {
-      let rejected = router.route(
-        KhorosWebRequest(
-          method: "POST",
-          uri: "/api/v1/session",
-          headers: [
-            "host": ["127.0.0.1:43127"],
-            "origin": ["http://127.0.0.1:43127"],
-            "content-type": ["application/json"],
-          ],
-          body: duplicateBody
-        )
-      )
-      XCTAssertEqual(rejected.statusCode, 401)
-      XCTAssertEqual(rejected.body, Data(#"{"error":"request_rejected"}"#.utf8))
-      XCTAssertNil(rejected.body.range(of: Data(token.utf8)))
-    }
-
-    let session = router.route(
+    let unsupportedRoute = router.route(
       KhorosWebRequest(
         method: "POST",
         uri: "/api/v1/session",
@@ -214,69 +187,22 @@ final class WebBackendTests: XCTestCase {
           "origin": ["http://127.0.0.1:43127"],
           "content-type": ["application/json"],
         ],
-        body: body
+        body: Data(#"{"token":"ignored"}"#.utf8)
       )
     )
-    XCTAssertEqual(session.statusCode, 200)
-    let cookie = try XCTUnwrap(session.headers["set-cookie"])
-    XCTAssertTrue(cookie.hasPrefix("khoros_session_43127="))
-    let cookieValue = try XCTUnwrap(
-      cookie.split(separator: ";", maxSplits: 1).first?
-        .split(separator: "=", maxSplits: 1).last
-    )
-    XCTAssertEqual(cookieValue.count, 64)
+    XCTAssertEqual(unsupportedRoute.statusCode, 404)
+    XCTAssertEqual(unsupportedRoute.body, Data(#"{"error":"request_rejected"}"#.utf8))
+    XCTAssertNil(unsupportedRoute.headers["set-cookie"])
 
-    let reused = router.route(
-      KhorosWebRequest(
-        method: "POST",
-        uri: "/api/v1/session",
-        headers: [
-          "host": ["127.0.0.1:43127"],
-          "origin": ["http://127.0.0.1:43127"],
-          "content-type": ["application/json"],
-        ],
-        body: body
-      )
-    )
-    XCTAssertEqual(reused.statusCode, 401)
-
-    let unauthenticated = router.route(
+    let directAPI = router.route(
       KhorosWebRequest(
         method: "GET",
         uri: "/api/v1/world",
         headers: ["host": ["127.0.0.1:43127"]]
       )
     )
-    XCTAssertEqual(unauthenticated.statusCode, 401)
-
-    let withUnrelatedCookies = router.route(
-      KhorosWebRequest(
-        method: "GET",
-        uri: "/api/v1/world",
-        headers: [
-          "host": ["127.0.0.1:43127"],
-          "cookie": [
-            "before=one; \(sessionCookieHeader(port: 43127, value: String(cookieValue))); after=two"
-          ],
-        ]
-      )
-    )
-    XCTAssertNotEqual(withUnrelatedCookies.statusCode, 401)
-
-    let duplicateSessionCookie = router.route(
-      KhorosWebRequest(
-        method: "GET",
-        uri: "/api/v1/world",
-        headers: [
-          "host": ["127.0.0.1:43127"],
-          "cookie": [
-            "\(sessionCookieHeader(port: 43127, value: String(cookieValue))); "
-              + sessionCookieHeader(port: 43127, value: String(cookieValue))
-          ],
-        ]
-      )
-    )
-    XCTAssertEqual(duplicateSessionCookie.statusCode, 401)
+    XCTAssertEqual(directAPI.statusCode, 200)
+    XCTAssertNil(directAPI.headers["set-cookie"])
 
     let wrongOrigin = router.route(
       KhorosWebRequest(
@@ -285,7 +211,6 @@ final class WebBackendTests: XCTestCase {
         headers: [
           "host": ["127.0.0.1:43127"],
           "origin": ["http://127.0.0.1:43128"],
-          "cookie": [sessionCookieHeader(port: 43127, value: String(cookieValue))],
         ]
       )
     )
@@ -299,7 +224,6 @@ final class WebBackendTests: XCTestCase {
         headers: [
           "host": ["localhost:43127"],
           "origin": ["http://127.0.0.1:43127"],
-          "cookie": [sessionCookieHeader(port: 43127, value: String(cookieValue))],
         ]
       )
     )
@@ -307,106 +231,77 @@ final class WebBackendTests: XCTestCase {
     XCTAssertEqual(wrongHost.body, Data(#"{"error":"request_rejected"}"#.utf8))
   }
 
-  func testSessionReplayWithAnExistingPortBoundCookieIsIdempotent() throws {
-    let root = temporaryProductRoot("session-replay")
+  func testSessionEndpointIsUnsupportedAndNeverSetsCookie() throws {
+    let root = temporaryProductRoot("unsupported-session-route")
     defer { try? FileManager.default.removeItem(at: root) }
     let port = 43_129
-    let fixture = try authenticatedFixture(root: root, port: port)
-    let token = fixture.router.installBootstrapToken()
+    let fixture = try directFixture(root: root, port: port)
     let request = KhorosWebRequest(
       method: "POST",
       uri: "/api/v1/session",
       headers: [
         "host": ["127.0.0.1:\(port)"],
         "origin": ["http://127.0.0.1:\(port)"],
-        "cookie": [sessionCookieHeader(port: port, value: fixture.cookie)],
         "content-type": ["application/json"],
       ],
-      body: Data(#"{"token":"\#(token)"}"#.utf8)
+      body: Data(#"{"token":"ignored"}"#.utf8)
     )
 
-    let replay = fixture.router.route(request)
-    XCTAssertEqual(replay.statusCode, 200)
-    XCTAssertEqual(replay.body, Data(#"{"ok":true}"#.utf8))
-    XCTAssertTrue(
-      replay.headers["set-cookie"]?.hasPrefix("khoros_session_\(port)=\(fixture.cookie);") == true
-    )
+    let response = fixture.router.route(request)
+    XCTAssertEqual(response.statusCode, 404)
+    XCTAssertEqual(response.body, Data(#"{"error":"request_rejected"}"#.utf8))
+    XCTAssertNil(response.headers["set-cookie"])
 
-    // The token remains available to an unauthenticated browser because the
-    // idempotent path above acknowledged the already-valid session without
-    // consuming the new bootstrap token.
-    let freshExchange = fixture.router.route(
+    let direct = fixture.router.route(
       KhorosWebRequest(
-        method: "POST",
-        uri: "/api/v1/session",
-        headers: [
-          "host": ["127.0.0.1:\(port)"],
-          "origin": ["http://127.0.0.1:\(port)"],
-          "content-type": ["application/json"],
-        ],
-        body: Data(#"{"token":"\#(token)"}"#.utf8)
+        method: "GET",
+        uri: "/api/v1/world",
+        headers: ["host": ["127.0.0.1:\(port)"]]
       )
     )
-    XCTAssertEqual(freshExchange.statusCode, 200)
+    XCTAssertEqual(direct.statusCode, 200)
   }
 
-  func testSessionStoreEnforcesBootstrapAndSessionExpiryBoundaries() throws {
-    let reference = Date(timeIntervalSince1970: 1_800_000_000)
-
-    let expiredBootstrapStore = WebSessionStore()
-    let expiredBootstrap = expiredBootstrapStore.installBootstrapToken(now: reference)
-    XCTAssertNotNil(
-      expiredBootstrapStore.consumeBootstrapToken(
-        expiredBootstrap,
-        now: reference.addingTimeInterval(90 - 0.001)
+  func testDirectAPIRoutesNeverSetCookies() throws {
+    let root = temporaryProductRoot("direct-api")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let port = 43_130
+    let fixture = try directFixture(root: root, port: port)
+    for path in [
+      "/api/v1/agents", "/api/v1/inventory", "/api/v1/templates",
+      "/api/v1/settings", "/api/v1/world",
+    ] {
+      let response = fixture.router.route(
+        KhorosWebRequest(
+          method: "GET",
+          uri: path,
+          headers: ["host": ["127.0.0.1:\(port)"]]
+        )
+      )
+      XCTAssertEqual(response.statusCode, 200, path)
+      XCTAssertNil(response.headers["set-cookie"], path)
+    }
+    let packageResponse = fixture.router.route(
+      KhorosWebRequest(
+        method: "GET",
+        uri: "/api/v1/packages",
+        headers: ["host": ["127.0.0.1:\(port)"]]
       )
     )
-
-    let boundaryBootstrapStore = WebSessionStore()
-    let boundaryBootstrap = boundaryBootstrapStore.installBootstrapToken(now: reference)
-    XCTAssertNil(
-      boundaryBootstrapStore.consumeBootstrapToken(
-        boundaryBootstrap,
-        now: reference.addingTimeInterval(90)
-      )
-    )
-
-    let sessionStore = WebSessionStore()
-    let bootstrap = sessionStore.installBootstrapToken(now: reference)
-    let session = try XCTUnwrap(sessionStore.consumeBootstrapToken(bootstrap, now: reference))
-    XCTAssertTrue(
-      sessionStore.contains(
-        session,
-        now: reference.addingTimeInterval((8 * 60 * 60) - 0.001)
-      )
-    )
-    XCTAssertFalse(
-      sessionStore.contains(
-        session,
-        now: reference.addingTimeInterval(8 * 60 * 60)
-      )
-    )
-    XCTAssertNil(
-      sessionStore.expiration(
-        for: session,
-        now: reference.addingTimeInterval(8 * 60 * 60)
-      )
-    )
+    XCTAssertEqual(packageResponse.statusCode, 404)
+    XCTAssertNil(packageResponse.headers["set-cookie"])
   }
 
-  func testAuthenticatedOperationalFailureHasStableRequestEnvelope() throws {
+  func testDirectOperationalFailureHasStableRequestEnvelope() throws {
     let root = temporaryProductRoot("request-error")
     defer { try? FileManager.default.removeItem(at: root) }
     let port = 43_130
-    let fixture = try authenticatedFixture(root: root, port: port)
+    let fixture = try directFixture(root: root, port: port)
     let response = fixture.router.route(
       KhorosWebRequest(
         method: "GET",
         uri: "/api/v1/web/capabilities",
-        headers: [
-          "host": ["127.0.0.1:\(port)"],
-          "cookie": [sessionCookieHeader(port: port, value: fixture.cookie)],
-        ]
+        headers: ["host": ["127.0.0.1:\(port)"]]
       )
     )
 
@@ -421,11 +316,11 @@ final class WebBackendTests: XCTestCase {
     XCTAssertEqual(json["request_id"], requestID)
   }
 
-  func testAuthenticatedProjectionLockTimeoutUsesProductBusyEnvelope() throws {
+  func testDirectProjectionLockTimeoutUsesProductBusyEnvelope() throws {
     let root = temporaryProductRoot("request-busy")
     defer { try? FileManager.default.removeItem(at: root) }
     let port = 43_131
-    let fixture = try authenticatedFixture(root: root, port: port)
+    let fixture = try directFixture(root: root, port: port)
     let retainedLock = try ProductStateLock(root: root)
     defer { withExtendedLifetime(retainedLock) {} }
 
@@ -433,10 +328,7 @@ final class WebBackendTests: XCTestCase {
       KhorosWebRequest(
         method: "GET",
         uri: "/api/v1/agents",
-        headers: [
-          "host": ["127.0.0.1:\(port)"],
-          "cookie": [sessionCookieHeader(port: port, value: fixture.cookie)],
-        ]
+        headers: ["host": ["127.0.0.1:\(port)"]]
       )
     )
 
@@ -449,11 +341,11 @@ final class WebBackendTests: XCTestCase {
     XCTAssertEqual(json["request_id"], requestID)
   }
 
-  func testAuthenticatedSettingsLockTimeoutUsesProductBusyEnvelope() throws {
+  func testDirectSettingsLockTimeoutUsesProductBusyEnvelope() throws {
     let root = temporaryProductRoot("settings-request-busy")
     defer { try? FileManager.default.removeItem(at: root) }
     let port = 43_132
-    let fixture = try authenticatedFixture(root: root, port: port)
+    let fixture = try directFixture(root: root, port: port)
     let retainedLock = try ProductStateLock(root: root)
     defer { withExtendedLifetime(retainedLock) {} }
 
@@ -461,10 +353,7 @@ final class WebBackendTests: XCTestCase {
       KhorosWebRequest(
         method: "GET",
         uri: "/api/v1/settings",
-        headers: [
-          "host": ["127.0.0.1:\(port)"],
-          "cookie": [sessionCookieHeader(port: port, value: fixture.cookie)],
-        ]
+        headers: ["host": ["127.0.0.1:\(port)"]]
       )
     )
 
@@ -477,27 +366,22 @@ final class WebBackendTests: XCTestCase {
     XCTAssertEqual(json["request_id"], requestID)
   }
 
-  func testSessionCookiesAreIsolatedAcrossConcurrentLoopbackPorts() throws {
-    let firstRoot = temporaryProductRoot("cookie-port-first")
-    let secondRoot = temporaryProductRoot("cookie-port-second")
+  func testDirectAPIAuthorityRemainsExactAcrossLoopbackPorts() throws {
+    let firstRoot = temporaryProductRoot("authority-port-first")
+    let secondRoot = temporaryProductRoot("authority-port-second")
     defer {
       try? FileManager.default.removeItem(at: firstRoot)
       try? FileManager.default.removeItem(at: secondRoot)
     }
     let firstPort = 43141
     let secondPort = 43142
-    let first = try authenticatedFixture(root: firstRoot, port: firstPort)
-    let second = try authenticatedFixture(root: secondRoot, port: secondPort)
-    let combined = [
-      sessionCookieHeader(port: firstPort, value: first.cookie),
-      sessionCookieHeader(port: secondPort, value: second.cookie),
-    ].joined(separator: "; ")
-
+    let first = try directFixture(root: firstRoot, port: firstPort)
+    let second = try directFixture(root: secondRoot, port: secondPort)
     let firstResponse = first.router.route(
       KhorosWebRequest(
         method: "GET",
         uri: "/api/v1/world",
-        headers: ["host": ["127.0.0.1:\(firstPort)"], "cookie": [combined]]
+        headers: ["host": ["127.0.0.1:\(firstPort)"]]
       )
     )
     XCTAssertEqual(firstResponse.statusCode, 200)
@@ -506,61 +390,44 @@ final class WebBackendTests: XCTestCase {
       KhorosWebRequest(
         method: "GET",
         uri: "/api/v1/world",
-        headers: ["host": ["127.0.0.1:\(secondPort)"], "cookie": [combined]]
+        headers: ["host": ["127.0.0.1:\(secondPort)"]]
       )
     )
     XCTAssertEqual(secondResponse.statusCode, 200)
 
-    let wrongPortOnly = first.router.route(
+    let wrongPort = first.router.route(
       KhorosWebRequest(
         method: "GET",
         uri: "/api/v1/world",
-        headers: [
-          "host": ["127.0.0.1:\(firstPort)"],
-          "cookie": [sessionCookieHeader(port: secondPort, value: second.cookie)],
-        ]
+        headers: ["host": ["127.0.0.1:\(secondPort)"]]
       )
     )
-    XCTAssertEqual(wrongPortOnly.statusCode, 401)
+    XCTAssertEqual(wrongPort.statusCode, 400)
+    XCTAssertEqual(wrongPort.body, Data(#"{"error":"request_rejected"}"#.utf8))
 
-    let legacyFixedName = first.router.route(
+    let wrongOrigin = first.router.route(
       KhorosWebRequest(
         method: "GET",
         uri: "/api/v1/world",
         headers: [
           "host": ["127.0.0.1:\(firstPort)"],
-          "cookie": ["khoros_session=\(first.cookie)"],
+          "origin": ["http://127.0.0.1:\(secondPort)"],
         ]
       )
     )
-    XCTAssertEqual(legacyFixedName.statusCode, 401)
-
-    let duplicateExpected = first.router.route(
-      KhorosWebRequest(
-        method: "GET",
-        uri: "/api/v1/world",
-        headers: [
-          "host": ["127.0.0.1:\(firstPort)"],
-          "cookie": [
-            "\(sessionCookieHeader(port: firstPort, value: first.cookie)); "
-              + sessionCookieHeader(port: firstPort, value: first.cookie)
-          ],
-        ]
-      )
-    )
-    XCTAssertEqual(duplicateExpected.statusCode, 401)
+    XCTAssertEqual(wrongOrigin.statusCode, 400)
+    XCTAssertEqual(wrongOrigin.body, Data(#"{"error":"request_rejected"}"#.utf8))
   }
 
-  func testAuthenticatedWorldCreationReturnsExactIdentityAndLoadsProjection() throws {
+  func testDirectWorldCreationReturnsExactIdentityAndLoadsProjection() throws {
     let root = temporaryProductRoot("world-create")
     defer { try? FileManager.default.removeItem(at: root) }
     let port = 43131
-    let fixture = try authenticatedFixture(root: root, port: port)
+    let fixture = try directFixture(root: root, port: port)
     let name = "Browser-created world"
     let response = fixture.router.route(
       worldCreationRequest(
         port: port,
-        cookie: fixture.cookie,
         body: Data(#"{"name":"Browser-created world"}"#.utf8)
       )
     )
@@ -598,10 +465,7 @@ final class WebBackendTests: XCTestCase {
       KhorosWebRequest(
         method: "GET",
         uri: "/api/v1/world?world=\(id)",
-        headers: [
-          "host": ["127.0.0.1:\(port)"],
-          "cookie": [sessionCookieHeader(port: port, value: fixture.cookie)],
-        ]
+        headers: ["host": ["127.0.0.1:\(port)"]]
       )
     )
     XCTAssertEqual(projectionResponse.statusCode, 200)
@@ -615,10 +479,10 @@ final class WebBackendTests: XCTestCase {
     let root = temporaryProductRoot("world-create-rejections")
     defer { try? FileManager.default.removeItem(at: root) }
     let port = 43132
-    let fixture = try authenticatedFixture(root: root, port: port)
+    let fixture = try directFixture(root: root, port: port)
     let validBody = Data(#"{"name":"Baseline world"}"#.utf8)
     let baseline = fixture.router.route(
-      worldCreationRequest(port: port, cookie: fixture.cookie, body: validBody)
+      worldCreationRequest(port: port, body: validBody)
     )
     XCTAssertEqual(baseline.statusCode, 201)
     let before = try fileSnapshot(at: root)
@@ -626,7 +490,6 @@ final class WebBackendTests: XCTestCase {
     let baseHeaders = [
       "host": ["127.0.0.1:\(port)"],
       "origin": ["http://127.0.0.1:\(port)"],
-      "cookie": [sessionCookieHeader(port: port, value: fixture.cookie)],
       "content-type": ["application/json"],
     ]
     func validRequest(
@@ -647,27 +510,6 @@ final class WebBackendTests: XCTestCase {
     headers = baseHeaders
     headers["origin"] = ["http://127.0.0.1:\(port)", "http://127.0.0.1:\(port)"]
     cases.append(("duplicate origin", validRequest(headers: headers), 400))
-
-    headers = baseHeaders
-    headers.removeValue(forKey: "cookie")
-    cases.append(("missing session", validRequest(headers: headers), 401))
-    headers = baseHeaders
-    headers["cookie"] = [
-      "\(sessionCookieHeader(port: port, value: fixture.cookie)); "
-        + sessionCookieHeader(port: port, value: fixture.cookie)
-    ]
-    cases.append(("duplicate session", validRequest(headers: headers), 401))
-    headers = baseHeaders
-    headers["cookie"] = [
-      sessionCookieHeader(port: port, value: fixture.cookie),
-      sessionCookieHeader(port: port, value: fixture.cookie),
-    ]
-    cases.append(("duplicate session header", validRequest(headers: headers), 401))
-    headers = baseHeaders
-    headers["cookie"] = [
-      sessionCookieHeader(port: port, value: String(repeating: "0", count: 64))
-    ]
-    cases.append(("wrong session", validRequest(headers: headers), 401))
 
     cases.append(("query", validRequest(uri: "/api/v1/worlds?unexpected=1"), 400))
 
@@ -721,19 +563,19 @@ final class WebBackendTests: XCTestCase {
 
     cases.append(
       (
-        "authenticated GET",
+        "direct GET",
         KhorosWebRequest(method: "GET", uri: "/api/v1/worlds", headers: baseHeaders),
         405
       ))
     cases.append(
       (
-        "authenticated HEAD",
+        "direct HEAD",
         KhorosWebRequest(method: "HEAD", uri: "/api/v1/worlds", headers: baseHeaders),
         405
       ))
     cases.append(
       (
-        "authenticated other method",
+        "direct other method",
         KhorosWebRequest(method: "PUT", uri: "/api/v1/worlds", headers: baseHeaders),
         405
       ))
@@ -756,11 +598,10 @@ final class WebBackendTests: XCTestCase {
     let root = temporaryProductRoot("world-agent-presence")
     defer { try? FileManager.default.removeItem(at: root) }
     let port = 43134
-    let fixture = try authenticatedFixture(root: root, port: port)
+    let fixture = try directFixture(root: root, port: port)
     let worldResponse = fixture.router.route(
       worldCreationRequest(
         port: port,
-        cookie: fixture.cookie,
         body: Data(#"{"name":"Agent world"}"#.utf8)
       )
     )
@@ -780,7 +621,7 @@ final class WebBackendTests: XCTestCase {
     try agents.save()
 
     let options = fixture.router.route(
-      worldAgentOptionsRequest(port: port, cookie: fixture.cookie, worldID: worldID)
+      worldAgentOptionsRequest(port: port, worldID: worldID)
     )
     XCTAssertEqual(options.statusCode, 200)
     XCTAssertEqual(options.headers["content-type"], "application/json")
@@ -798,7 +639,6 @@ final class WebBackendTests: XCTestCase {
     let addResponse = fixture.router.route(
       worldAgentAdditionRequest(
         port: port,
-        cookie: fixture.cookie,
         worldID: worldID,
         agentID: candidate.id,
         x: 4,
@@ -831,7 +671,6 @@ final class WebBackendTests: XCTestCase {
     let oneKiBResponse = fixture.router.route(
       worldAgentAdditionRequest(
         port: port,
-        cookie: fixture.cookie,
         worldID: worldID,
         agentID: paddedCandidate.id,
         body: padded
@@ -851,11 +690,10 @@ final class WebBackendTests: XCTestCase {
     let root = temporaryProductRoot("web-projections")
     defer { try? FileManager.default.removeItem(at: root) }
     let port = 43172
-    let fixture = try authenticatedFixture(root: root, port: port)
+    let fixture = try directFixture(root: root, port: port)
     let createdResponse = fixture.router.route(
       worldCreationRequest(
         port: port,
-        cookie: fixture.cookie,
         body: Data(#"{"name":"Projection world"}"#.utf8)
       )
     )
@@ -889,7 +727,6 @@ final class WebBackendTests: XCTestCase {
     let addedResponse = fixture.router.route(
       worldAgentAdditionRequest(
         port: port,
-        cookie: fixture.cookie,
         worldID: worldID,
         agentID: source.id,
         x: 2,
@@ -913,12 +750,12 @@ final class WebBackendTests: XCTestCase {
       id: customSource.id,
       setting: ["endpoint": .string("https://PROJECTION_CONFIGURED_VALUE.invalid")]
     )
+    let grantedSource = try inventory.grant(id: configuredSource.id, capabilities: [.network])
     let forkedSource = try inventory.fork(
       id: configuredSource.id,
       worldID: worldID,
       name: "Projection fork"
     )
-    _ = try inventory.grant(id: configuredSource.id, capabilities: [.network])
 
     let messageRuntime = try WorldRuntime(
       document: try WorldStore.load(
@@ -954,7 +791,6 @@ final class WebBackendTests: XCTestCase {
           headers: [
             "host": ["127.0.0.1:\(port)"],
             "origin": ["http://127.0.0.1:\(port)"],
-            "cookie": [self.sessionCookieHeader(port: port, value: fixture.cookie)],
           ]
         )
       )
@@ -967,7 +803,6 @@ final class WebBackendTests: XCTestCase {
           headers: [
             "host": ["127.0.0.1:\(port)"],
             "origin": ["http://127.0.0.1:\(port)"],
-            "cookie": [self.sessionCookieHeader(port: port, value: fixture.cookie)],
           ]
         )
       )
@@ -995,13 +830,9 @@ final class WebBackendTests: XCTestCase {
       Set(presence.lifecycle.map(\.role)),
       ["backpack", "wallet", "eye", "scratchpad", "messenger", "calculator"]
     )
-    XCTAssertFalse(
-      String(decoding: agentResponse.body, as: UTF8.self).contains("private-projection-model"))
-    XCTAssertFalse(
-      String(decoding: agentResponse.body, as: UTF8.self).contains("profiles.example.invalid"))
-    XCTAssertFalse(
-      String(decoding: agentResponse.body, as: UTF8.self).contains("PROJECTION_PRIVATE_CREDENTIAL")
-    )
+    XCTAssertEqual(agent.profileValues?["model"], "private-projection-model")
+    XCTAssertEqual(agent.profileValues?["endpoint"], "https://profiles.example.invalid/v1")
+    XCTAssertEqual(agent.profileValues?["credential-env"], "PROJECTION_PRIVATE_CREDENTIAL")
     XCTAssertFalse(
       String(decoding: agentResponse.body, as: UTF8.self).contains(
         "PROJECTION_PRIVATE_NOTIFICATION_BODY"
@@ -1106,23 +937,21 @@ final class WebBackendTests: XCTestCase {
     )
     let managedInterface = try XCTUnwrap(managedTop["interface"] as? [String: Any])
     let management = try XCTUnwrap(managedInterface["object"] as? [String: Any])
-    let managedFields = try XCTUnwrap(management["fields"] as? [[String: Any]])
-    let workspace = try XCTUnwrap(
-      managedFields.first(where: { $0["id"] as? String == "workspace" }))
-    XCTAssertNil(workspace["defaultValue"])
+    // World objects expose the Human Using surface only. Inventory Config
+    // fields stay on the source and must not leak into this world contract.
+    XCTAssertNil(management["fields"])
     let managedAction = try XCTUnwrap(
       (management["actions"] as? [[String: Any]])?.first
     )
     XCTAssertNil(managedAction["action"])
     XCTAssertEqual((managedAction["inputChoices"] as? [String: [String]])?["mode"]?.count, 64)
-    XCTAssertEqual((workspace["choices"] as? [String])?.count, 0)
-    let mode = try XCTUnwrap(managedFields.first(where: { $0["id"] as? String == "mode" }))
-    XCTAssertEqual((mode["choices"] as? [String])?.count, 64)
-    let managedReports = try XCTUnwrap(management["reports"] as? [[String: Any]])
-    let managedReport = try XCTUnwrap(managedReports.first)
-    XCTAssertEqual((managedReport["maximumTitleCharacters"] as? NSNumber)?.intValue, 8_192)
-    XCTAssertEqual((managedReport["maximumBodyCharacters"] as? NSNumber)?.intValue, 1_048_576)
-    XCTAssertEqual((managedReport["maximumPayloadBytes"] as? NSNumber)?.intValue, 1_048_576)
+    let managedViews = try XCTUnwrap(management["views"] as? [[String: Any]])
+    XCTAssertFalse(managedViews.isEmpty)
+    let managedNotifications = try XCTUnwrap(management["notifications"] as? [[String: Any]])
+    let managedNotification = try XCTUnwrap(managedNotifications.first)
+    XCTAssertEqual((managedNotification["maximumTitleCharacters"] as? NSNumber)?.intValue, 8_192)
+    XCTAssertEqual((managedNotification["maximumBodyCharacters"] as? NSNumber)?.intValue, 1_048_576)
+    XCTAssertEqual((managedNotification["maximumPayloadBytes"] as? NSNumber)?.intValue, 1_048_576)
     let inactiveAgent = try XCTUnwrap(agentSnapshot.agents.first(where: { $0.id == inactive.id }))
     XCTAssertNil(inactiveAgent.activePresence)
     XCTAssertEqual(inactiveAgent.notifications, .none)
@@ -1134,10 +963,6 @@ final class WebBackendTests: XCTestCase {
       from: inventoryResponse.body
     )
     XCTAssertEqual(inventorySnapshot.counts.sources, 3)
-    let inventorySource = try XCTUnwrap(
-      inventorySnapshot.sources.first(where: { $0.packageID == FirstPartyPackageID.printer })
-    )
-    XCTAssertEqual(inventorySource.packageID, FirstPartyPackageID.printer)
     let typedSource = try XCTUnwrap(
       inventorySnapshot.sources.first(where: { $0.id == configuredSource.id })
     )
@@ -1147,7 +972,7 @@ final class WebBackendTests: XCTestCase {
     )
     let forkProvenance = try XCTUnwrap(forkedProjection.forkProvenance)
     XCTAssertEqual(forkProvenance.parentSourceID, configuredSource.id)
-    XCTAssertEqual(forkProvenance.parentRevision, configuredSource.revision)
+    XCTAssertEqual(forkProvenance.parentRevision, grantedSource.revision)
     XCTAssertLessThanOrEqual(
       abs(
         forkProvenance.forkedAt.timeIntervalSince1970
@@ -1169,7 +994,15 @@ final class WebBackendTests: XCTestCase {
     let privatePathField = try XCTUnwrap(
       typedSource.management.fields.first(where: { $0.id == "workspace" })
     )
-    XCTAssertNil(privatePathField.defaultValue)
+    XCTAssertEqual(privatePathField.defaultValue, .string("/private/management-workspace"))
+    XCTAssertEqual(
+      privatePathField.currentValue,
+      .string("/private/management-workspace")
+    )
+    XCTAssertEqual(
+      privatePathField.effectiveValue,
+      .string("/private/management-workspace")
+    )
     let action = try XCTUnwrap(typedSource.management.actions.first)
     XCTAssertEqual(action.id, "refresh")
     XCTAssertEqual(action.parameters, ["endpoint", "mode", "enabled", "workspace"])
@@ -1183,7 +1016,7 @@ final class WebBackendTests: XCTestCase {
       ])
     XCTAssertEqual(action.inputDefaults["endpoint"], .string("https://example.invalid/run"))
     XCTAssertEqual(action.inputDefaults["enabled"], .bool(true))
-    XCTAssertNil(action.inputDefaults["workspace"])
+    XCTAssertEqual(action.inputDefaults["workspace"], .string("/private/management-workspace"))
     XCTAssertEqual(action.inputChoices["mode"]?.count, 64)
     XCTAssertTrue(action.mutating)
     XCTAssertEqual(action.requiredCapabilityIDs, [ObjectCapability.network.rawValue])
@@ -1194,41 +1027,20 @@ final class WebBackendTests: XCTestCase {
     XCTAssertEqual(view.source, "state")
     XCTAssertEqual(view.scope, "both")
     XCTAssertEqual(view.result, ["ready": "boolean"])
-    let report = try XCTUnwrap(typedSource.management.reports.first)
-    XCTAssertEqual(report.type, "run-status")
-    XCTAssertEqual(report.summary, "A bounded refresh report.")
-    XCTAssertEqual(report.maximumTitleCharacters, 8_192)
-    XCTAssertEqual(report.maximumBodyCharacters, 1_048_576)
-    XCTAssertEqual(report.maximumPayloadBytes, 1_048_576)
-    XCTAssertEqual(report.payload, ["ready": "boolean"])
+    let notification = try XCTUnwrap(typedSource.management.notifications.first)
+    XCTAssertEqual(notification.type, "run-status")
+    XCTAssertEqual(notification.summary, "A bounded refresh report.")
+    XCTAssertEqual(notification.maximumTitleCharacters, 8_192)
+    XCTAssertEqual(notification.maximumBodyCharacters, 1_048_576)
+    XCTAssertEqual(notification.maximumPayloadBytes, 1_048_576)
+    XCTAssertEqual(notification.payload, ["ready": "boolean"])
     let inventoryJSON = String(decoding: inventoryResponse.body, as: UTF8.self)
     XCTAssertFalse(inventoryJSON.contains("output_x\":0"))
     XCTAssertFalse(inventoryJSON.contains("output_y\":-1"))
-    XCTAssertFalse(inventoryJSON.contains("/private/management-workspace"))
-    XCTAssertFalse(inventoryJSON.contains("PROJECTION_CONFIGURED_VALUE"))
+    XCTAssertTrue(inventoryJSON.contains("PROJECTION_CONFIGURED_VALUE"))
 
     let packageResponse = endpoint("/api/v1/packages")
-    XCTAssertEqual(packageResponse.statusCode, 200)
-    let packageSnapshot = try projectionDecoder.decode(
-      NativePackagesSnapshot.self,
-      from: packageResponse.body
-    )
-    XCTAssertTrue(
-      packageSnapshot.packages.contains(where: { $0.id == FirstPartyPackageID.printer }))
-    XCTAssertEqual(packageSnapshot.retainedPackages.count, 2)
-    let retainedPrinter = try XCTUnwrap(
-      packageSnapshot.retainedPackages.first(where: { $0.id == FirstPartyPackageID.printer })
-    )
-    XCTAssertEqual(retainedPrinter.sourceCount, 1)
-    XCTAssertEqual(retainedPrinter.retainedSourceCount, 1)
-    let retainedManaged = try XCTUnwrap(
-      packageSnapshot.retainedPackages.first(where: { $0.id == "example.web-management" })
-    )
-    XCTAssertEqual(retainedManaged.sourceCount, 2)
-    XCTAssertEqual(retainedManaged.retainedSourceCount, 2)
-    XCTAssertEqual(retainedManaged.management.fieldCount, 4)
-    XCTAssertEqual(retainedManaged.management.actionCount, 1)
-    XCTAssertEqual(retainedManaged.management.viewCount, 1)
+    XCTAssertEqual(packageResponse.statusCode, 404)
 
     let templateResponse = endpoint("/api/v1/templates")
     XCTAssertEqual(templateResponse.statusCode, 200)
@@ -1263,25 +1075,24 @@ final class WebBackendTests: XCTestCase {
 
     XCTAssertEqual(routed("GET", "/api/v1/agents?unexpected=value").statusCode, 400)
     XCTAssertEqual(routed("POST", "/api/v1/inventory").statusCode, 405)
-    let unauthenticated = fixture.router.route(
+    let directSettings = fixture.router.route(
       KhorosWebRequest(
         method: "GET",
         uri: "/api/v1/settings",
         headers: ["host": ["127.0.0.1:\(port)"]]
       )
     )
-    XCTAssertEqual(unauthenticated.statusCode, 401)
+    XCTAssertEqual(directSettings.statusCode, 200)
   }
 
-  func testWorldAgentPresenceRoutesRejectStrictlyForInvalidInputAndAuth() throws {
+  func testWorldAgentPresenceRoutesRejectStrictlyForInvalidInputAndAuthority() throws {
     let root = temporaryProductRoot("world-agent-presence-rejections")
     defer { try? FileManager.default.removeItem(at: root) }
     let port = 43135
-    let fixture = try authenticatedFixture(root: root, port: port)
+    let fixture = try directFixture(root: root, port: port)
     let worldResponse = fixture.router.route(
       worldCreationRequest(
         port: port,
-        cookie: fixture.cookie,
         body: Data(#"{"name":"Reject world"}"#.utf8)
       )
     )
@@ -1302,7 +1113,6 @@ final class WebBackendTests: XCTestCase {
       var headers = [
         "host": ["127.0.0.1:\(port)"],
         "origin": ["http://127.0.0.1:\(port)"],
-        "cookie": [sessionCookieHeader(port: port, value: fixture.cookie)],
         "content-type": ["application/json"],
       ]
       configure(&headers)
@@ -1332,8 +1142,7 @@ final class WebBackendTests: XCTestCase {
         KhorosWebRequest(
           method: "GET", uri: "/api/v1/world-agents",
           headers: [
-            "host": ["127.0.0.1:\(port)"],
-            "cookie": [sessionCookieHeader(port: port, value: fixture.cookie)],
+            "host": ["127.0.0.1:\(port)"]
           ]),
         400
       ),
@@ -1342,14 +1151,13 @@ final class WebBackendTests: XCTestCase {
         KhorosWebRequest(
           method: "GET", uri: "/api/v1/world-agents?unexpected=1",
           headers: [
-            "host": ["127.0.0.1:\(port)"],
-            "cookie": [sessionCookieHeader(port: port, value: fixture.cookie)],
+            "host": ["127.0.0.1:\(port)"]
           ]),
         400
       ),
       (
         "GET invalid world ID",
-        worldAgentOptionsRequest(port: port, cookie: fixture.cookie, worldID: "invalid"),
+        worldAgentOptionsRequest(port: port, worldID: "invalid"),
         400
       ),
       (
@@ -1364,7 +1172,6 @@ final class WebBackendTests: XCTestCase {
         "POST duplicate content type",
         worldAgentAdditionRequest(
           port: port,
-          cookie: fixture.cookie,
           worldID: worldID,
           agentID: candidate.id,
           headers: candidateHeaders {
@@ -1377,7 +1184,6 @@ final class WebBackendTests: XCTestCase {
         "POST missing content type",
         worldAgentAdditionRequest(
           port: port,
-          cookie: fixture.cookie,
           worldID: worldID,
           agentID: candidate.id,
           headers: candidateHeaders { $0["content-type"] = [] }
@@ -1388,7 +1194,6 @@ final class WebBackendTests: XCTestCase {
         "POST duplicate agent key",
         worldAgentAdditionRequest(
           port: port,
-          cookie: fixture.cookie,
           worldID: worldID,
           agentID: candidate.id,
           body: duplicateKeyBody
@@ -1399,7 +1204,6 @@ final class WebBackendTests: XCTestCase {
         "POST escaped duplicate key",
         worldAgentAdditionRequest(
           port: port,
-          cookie: fixture.cookie,
           worldID: worldID,
           agentID: candidate.id,
           body: escapedDuplicateKeyBody
@@ -1410,7 +1214,6 @@ final class WebBackendTests: XCTestCase {
         "POST invalid world selector",
         worldAgentAdditionRequest(
           port: port,
-          cookie: fixture.cookie,
           worldID: worldID,
           agentID: "\(String(repeating: "a", count: 31))"
         ),
@@ -1420,7 +1223,6 @@ final class WebBackendTests: XCTestCase {
         "POST invalid world selector in body",
         worldAgentAdditionRequest(
           port: port,
-          cookie: fixture.cookie,
           body: invalidWorldIDBody
         ),
         400
@@ -1429,43 +1231,14 @@ final class WebBackendTests: XCTestCase {
         "POST invalid agent selector in body",
         worldAgentAdditionRequest(
           port: port,
-          cookie: fixture.cookie,
           body: invalidAgentIDBody
         ),
         400
       ),
       (
-        "POST missing auth",
-        worldAgentAdditionRequest(
-          port: port,
-          cookie: fixture.cookie,
-          worldID: worldID,
-          agentID: candidate.id,
-          headers: candidateHeaders { $0["cookie"] = [] }
-        ),
-        401
-      ),
-      (
-        "POST duplicate session",
-        worldAgentAdditionRequest(
-          port: port,
-          cookie: fixture.cookie,
-          worldID: worldID,
-          agentID: candidate.id,
-          headers: candidateHeaders {
-            $0["cookie"] = [
-              sessionCookieHeader(port: port, value: fixture.cookie),
-              sessionCookieHeader(port: port, value: fixture.cookie),
-            ]
-          }
-        ),
-        401
-      ),
-      (
         "POST request too large",
         worldAgentAdditionRequest(
           port: port,
-          cookie: fixture.cookie,
           body: Data(repeating: 0x61, count: 1_025)
         ),
         413
@@ -1535,11 +1308,10 @@ final class WebBackendTests: XCTestCase {
     defer { try? FileManager.default.removeItem(at: root) }
     let port = 43136
     let stub = StubWorldCommandConsoleService()
-    let fixture = try authenticatedFixture(root: root, port: port, commandConsole: stub)
+    let fixture = try directFixture(root: root, port: port, commandConsole: stub)
     let createResponse = fixture.router.route(
       worldCreationRequest(
         port: port,
-        cookie: fixture.cookie,
         body: Data(#"{"name":"Command world"}"#.utf8)
       )
     )
@@ -1589,7 +1361,6 @@ final class WebBackendTests: XCTestCase {
       let completionResponse = await fixture.router.routeAsync(
         worldCommandRequest(
           port: port,
-          cookie: fixture.cookie,
           body: body,
           endpoint: "completions"
         )
@@ -1598,7 +1369,7 @@ final class WebBackendTests: XCTestCase {
       XCTAssertEqual(stub.completionRequestCount, completionBefore, label)
 
       let executeResponse = await fixture.router.routeAsync(
-        worldCommandRequest(port: port, cookie: fixture.cookie, body: body, endpoint: "execute")
+        worldCommandRequest(port: port, body: body, endpoint: "execute")
       )
       XCTAssertEqual(executeResponse.statusCode, 400, label)
       XCTAssertEqual(stub.executeRequestCount, executeBefore, label)
@@ -1608,7 +1379,6 @@ final class WebBackendTests: XCTestCase {
     let oversizedResponse = await fixture.router.routeAsync(
       worldCommandRequest(
         port: port,
-        cookie: fixture.cookie,
         body: oversizedBody,
         endpoint: "execute"
       )
@@ -1618,7 +1388,6 @@ final class WebBackendTests: XCTestCase {
     let missingOrigin = await fixture.router.routeAsync(
       worldCommandRequest(
         port: port,
-        cookie: fixture.cookie,
         body: try worldCommandBody(worldID: worldID, source: "help"),
         endpoint: "completions",
         headers: ["origin": []]
@@ -1629,7 +1398,6 @@ final class WebBackendTests: XCTestCase {
     let badContentType = await fixture.router.routeAsync(
       worldCommandRequest(
         port: port,
-        cookie: fixture.cookie,
         body: try worldCommandBody(worldID: worldID, source: "help"),
         endpoint: "completions",
         headers: ["content-type": ["text/plain"]]
@@ -1640,7 +1408,6 @@ final class WebBackendTests: XCTestCase {
     let getNotAllowed = await fixture.router.routeAsync(
       worldCommandRequest(
         port: port,
-        cookie: fixture.cookie,
         body: try worldCommandBody(worldID: worldID, source: "help"),
         endpoint: "completions",
         method: "GET"
@@ -1648,23 +1415,9 @@ final class WebBackendTests: XCTestCase {
     )
     XCTAssertEqual(getNotAllowed.statusCode, 405)
 
-    let authBefore = stub.completionRequestCount
-    let missingAuth = await fixture.router.routeAsync(
-      worldCommandRequest(
-        port: port,
-        cookie: fixture.cookie,
-        body: try worldCommandBody(worldID: worldID, source: "help"),
-        endpoint: "completions",
-        headers: ["cookie": []]
-      )
-    )
-    XCTAssertEqual(missingAuth.statusCode, 401)
-    XCTAssertEqual(stub.completionRequestCount, authBefore)
-
     let whitespaceExecute = await fixture.router.routeAsync(
       worldCommandRequest(
         port: port,
-        cookie: fixture.cookie,
         body: try worldCommandBody(worldID: worldID, source: "   "),
         endpoint: "execute"
       )
@@ -1674,7 +1427,6 @@ final class WebBackendTests: XCTestCase {
     let completionResponse = await fixture.router.routeAsync(
       worldCommandRequest(
         port: port,
-        cookie: fixture.cookie,
         body: try worldCommandBody(worldID: worldID, source: ""),
         endpoint: "completions"
       )
@@ -1684,7 +1436,6 @@ final class WebBackendTests: XCTestCase {
     let executeResponse = await fixture.router.routeAsync(
       worldCommandRequest(
         port: port,
-        cookie: fixture.cookie,
         body: try worldCommandBody(worldID: worldID, source: "help"),
         endpoint: "execute"
       )
@@ -1703,11 +1454,10 @@ final class WebBackendTests: XCTestCase {
     defer { try? FileManager.default.removeItem(at: root) }
     let port = 43137
     let stub = StubWorldCommandConsoleService()
-    let fixture = try authenticatedFixture(root: root, port: port, commandConsole: stub)
+    let fixture = try directFixture(root: root, port: port, commandConsole: stub)
     let create = fixture.router.route(
       worldCreationRequest(
         port: port,
-        cookie: fixture.cookie,
         body: Data(#"{"name":"Error world"}"#.utf8)
       )
     )
@@ -1720,10 +1470,10 @@ final class WebBackendTests: XCTestCase {
     stub.setCompletionResult(.failure(WorldCommandConsoleServiceError.busy))
     stub.setExecuteResult(.failure(WorldCommandConsoleServiceError.busy))
     let busyCompletion = await fixture.router.routeAsync(
-      worldCommandRequest(port: port, cookie: fixture.cookie, body: body, endpoint: "completions")
+      worldCommandRequest(port: port, body: body, endpoint: "completions")
     )
     let busyExecute = await fixture.router.routeAsync(
-      worldCommandRequest(port: port, cookie: fixture.cookie, body: body, endpoint: "execute")
+      worldCommandRequest(port: port, body: body, endpoint: "execute")
     )
     XCTAssertEqual(busyCompletion.statusCode, 409)
     XCTAssertEqual(busyExecute.statusCode, 409)
@@ -1731,10 +1481,10 @@ final class WebBackendTests: XCTestCase {
     stub.setCompletionResult(.failure(WorldCommandConsoleServiceError.invalidContext))
     stub.setExecuteResult(.failure(WorldCommandConsoleServiceError.invalidContext))
     let invalidCompletion = await fixture.router.routeAsync(
-      worldCommandRequest(port: port, cookie: fixture.cookie, body: body, endpoint: "completions")
+      worldCommandRequest(port: port, body: body, endpoint: "completions")
     )
     let invalidExecute = await fixture.router.routeAsync(
-      worldCommandRequest(port: port, cookie: fixture.cookie, body: body, endpoint: "execute")
+      worldCommandRequest(port: port, body: body, endpoint: "execute")
     )
     XCTAssertEqual(invalidCompletion.statusCode, 400)
     XCTAssertEqual(invalidExecute.statusCode, 400)
@@ -1743,26 +1493,26 @@ final class WebBackendTests: XCTestCase {
     stub.setCompletionResult(.failure(MappingError()))
     stub.setExecuteResult(.failure(MappingError()))
     let unknownCompletion = await fixture.router.routeAsync(
-      worldCommandRequest(port: port, cookie: fixture.cookie, body: body, endpoint: "completions")
+      worldCommandRequest(port: port, body: body, endpoint: "completions")
     )
     let unknownExecute = await fixture.router.routeAsync(
-      worldCommandRequest(port: port, cookie: fixture.cookie, body: body, endpoint: "execute")
+      worldCommandRequest(port: port, body: body, endpoint: "execute")
     )
     XCTAssertEqual(unknownCompletion.statusCode, 503)
     XCTAssertEqual(unknownExecute.statusCode, 503)
 
-    let absentService = try authenticatedFixture(
+    let absentService = try directFixture(
       root: root,
       port: port + 1
     )
     let absentCompletion = await absentService.router.routeAsync(
       worldCommandRequest(
-        port: port + 1, cookie: absentService.cookie, body: body, endpoint: "completions")
+        port: port + 1, body: body, endpoint: "completions")
     )
     XCTAssertEqual(absentCompletion.statusCode, 503)
     let absent = await absentService.router.routeAsync(
       worldCommandRequest(
-        port: port + 1, cookie: absentService.cookie, body: body, endpoint: "execute")
+        port: port + 1, body: body, endpoint: "execute")
     )
     XCTAssertEqual(absent.statusCode, 503)
   }
@@ -1775,7 +1525,7 @@ final class WebBackendTests: XCTestCase {
       descriptors: [webDescriptor(id: "large-form", interaction: .form)],
       executeResult: webExecutionResult()
     )
-    let fixture = try authenticatedFixture(
+    let fixture = try directFixture(
       root: root,
       port: port,
       webCapabilities: capabilityService
@@ -1786,7 +1536,6 @@ final class WebBackendTests: XCTestCase {
     let accepted = await fixture.router.routeAsync(
       webRequest(
         port: port,
-        cookie: fixture.cookie,
         body: exactWebBudget,
         endpoint: "execute"
       )
@@ -1798,7 +1547,6 @@ final class WebBackendTests: XCTestCase {
     let overWebBudget = await fixture.router.routeAsync(
       webRequest(
         port: port,
-        cookie: fixture.cookie,
         body: Data(repeating: 0x78, count: 64 * 1_024 + 1),
         endpoint: "execute"
       )
@@ -1810,7 +1558,6 @@ final class WebBackendTests: XCTestCase {
     let overWorldCommandBudget = await fixture.router.routeAsync(
       worldCommandRequest(
         port: port,
-        cookie: fixture.cookie,
         body: Data(repeating: 0x78, count: 8 * 1_024 + 1),
         endpoint: "execute"
       )
@@ -1830,14 +1577,13 @@ final class WebBackendTests: XCTestCase {
         standardOutput: "{\"world\":\"small\"}\n"
       )
     )
-    let fixture = try authenticatedFixture(
+    let fixture = try directFixture(
       root: root,
       port: port,
       webCapabilities: capabilityService
     )
     let request = webRequest(
       port: port,
-      cookie: fixture.cookie,
       body: try webRequestBody(operationID: "world-export"),
       endpoint: "execute"
     )
@@ -2044,10 +1790,10 @@ final class WebBackendTests: XCTestCase {
     )
     let encoder = JSONEncoder()
     encoder.dateEncodingStrategy = .iso8601
-    let newestByteCount = try encoder.encode(WorldReportSnapshot(newest)).count
+    let newestByteCount = try encoder.encode(WorldNotificationSnapshot(newest)).count
     let budget = newestByteCount + 2
 
-    let projected = try WorldProjectionService.boundedReports(
+    let projected = try WorldProjectionService.boundedNotifications(
       [older, newest],
       limit: 32,
       maximumBytes: budget
@@ -2055,7 +1801,7 @@ final class WebBackendTests: XCTestCase {
     XCTAssertEqual(projected.map(\.id), [newest.id])
     XCTAssertLessThanOrEqual(try encoder.encode(projected).count, budget)
 
-    let rejectedOversized = try WorldProjectionService.boundedReports(
+    let rejectedOversized = try WorldProjectionService.boundedNotifications(
       [newest],
       limit: 32,
       maximumBytes: newestByteCount + 1
@@ -2111,7 +1857,7 @@ final class WebBackendTests: XCTestCase {
     )
   }
 
-  func testStaticResourcesAreUnauthenticatedAndPathQueriesAreRejected() {
+  func testStaticResourcesRequireNoCredentialAndRejectPathQueries() {
     let root = URL(fileURLWithPath: "/tmp/mikrokhoros-web-static", isDirectory: true)
     let router = KhorosWebRouter(
       projection: WorldProjectionService(layout: ProductLayout(canonicalRoot: root))
@@ -2560,7 +2306,7 @@ final class WebBackendTests: XCTestCase {
     XCTAssertTrue(script.contains("typeof raw.enabled !== \"boolean\""))
     XCTAssertTrue(script.contains("enabled: raw.enabled"))
     XCTAssertTrue(script.contains("capability.id === id && capability.enabled"))
-    XCTAssertTrue(script.contains("Host filesystem paths are available only in the local CLI."))
+    XCTAssertTrue(script.contains("Host-path management is available only in the local CLI."))
     XCTAssertTrue(script.contains("function managementContractUsesHostPaths"))
     XCTAssertTrue(script.contains("function managementViewIsCLIOnly"))
     XCTAssertTrue(
@@ -2945,7 +2691,7 @@ final class WebBackendTests: XCTestCase {
     XCTAssertTrue(snapshot.primaryAgents.isEmpty)
     XCTAssertTrue(snapshot.otherAgents.isEmpty)
     XCTAssertTrue(snapshot.objects.isEmpty)
-    XCTAssertTrue(snapshot.reports.isEmpty)
+    XCTAssertTrue(snapshot.notifications.isEmpty)
     XCTAssertEqual(
       try Data(contentsOf: root.appendingPathComponent("config.json")),
       beforeConfiguration
@@ -2962,7 +2708,8 @@ final class WebBackendTests: XCTestCase {
     let serving = Task {
       try await server.serve(request) { launchURL in
         XCTAssertEqual(launchURL.host, "127.0.0.1")
-        XCTAssertTrue(launchURL.fragment?.hasPrefix("token=") == true)
+        XCTAssertEqual(launchURL.path, "/")
+        XCTAssertNil(launchURL.fragment)
         Task { await server.stop() }
       }
     }
@@ -3241,40 +2988,16 @@ final class WebBackendTests: XCTestCase {
       let nextLaunch = await iterator.next()
       let launch = try XCTUnwrap(nextLaunch)
       let port = try XCTUnwrap(launch.port)
-      let token = try XCTUnwrap(launch.fragment?.split(separator: "=", maxSplits: 1).last)
-      let sessionBody = Data(#"{"token":"\#(token)"}"#.utf8)
-      let sessionRequest =
+      let streamBody = Data(#"{"operationID":"stream.fixture","fields":{}}"#.utf8)
+      let streamRequest =
         Data(
-          ("POST /api/v1/session HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n"
-            + "Origin: http://127.0.0.1:\(port)\r\nContent-Type: application/json\r\n"
-            + "Content-Length: \(sessionBody.count)\r\nConnection: keep-alive\r\n\r\n")
+          ("POST /api/v1/web/report-follow HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n"
+            + "Origin: http://127.0.0.1:\(port)\r\n"
+            + "Content-Type: application/json\r\nContent-Length: \(streamBody.count)\r\n"
+            + "Connection: keep-alive\r\n\r\n")
             .utf8
-        ) + sessionBody
-
-      try await withRawHTTPClient(port: port, request: sessionRequest) { client, channel in
-        let receivedSession = await client.waitUntilContains("\"ok\":true")
-        XCTAssertTrue(receivedSession)
-        let sessionText = String(decoding: client.data(), as: UTF8.self)
-        let cookieLine = try XCTUnwrap(
-          sessionText.split(separator: "\r\n").first { line in
-            line.lowercased().hasPrefix("set-cookie:")
-          }
-        )
-        let cookie = try XCTUnwrap(
-          cookieLine.split(separator: ":", maxSplits: 1).last?
-            .trimmingCharacters(in: .whitespaces)
-            .split(separator: ";", maxSplits: 1).first
-        )
-        let streamBody = Data(#"{"operationID":"stream.fixture","fields":{}}"#.utf8)
-        let streamRequest =
-          Data(
-            ("POST /api/v1/web/report-follow HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n"
-              + "Origin: http://127.0.0.1:\(port)\r\nCookie: \(cookie)\r\n"
-              + "Content-Type: application/json\r\nContent-Length: \(streamBody.count)\r\n"
-              + "Connection: keep-alive\r\n\r\n")
-              .utf8
-          ) + streamBody
-        try await client.send(streamRequest, on: channel)
+        ) + streamBody
+      try await withRawHTTPClient(port: port, request: streamRequest) { client, channel in
         await service.state.waitUntilStarted()
 
         let stopCount = LockedLaunchCounter()
@@ -3324,40 +3047,16 @@ final class WebBackendTests: XCTestCase {
       let nextLaunch = await iterator.next()
       let launch = try XCTUnwrap(nextLaunch)
       let port = try XCTUnwrap(launch.port)
-      let token = try XCTUnwrap(launch.fragment?.split(separator: "=", maxSplits: 1).last)
-      let sessionBody = Data(#"{"token":"\#(token)"}"#.utf8)
-      let sessionRequest =
+      let streamBody = Data(#"{"operationID":"stream.infinite","fields":{}}"#.utf8)
+      let streamRequest =
         Data(
-          ("POST /api/v1/session HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n"
-            + "Origin: http://127.0.0.1:\(port)\r\nContent-Type: application/json\r\n"
-            + "Content-Length: \(sessionBody.count)\r\nConnection: keep-alive\r\n\r\n")
+          ("POST /api/v1/web/report-follow HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n"
+            + "Origin: http://127.0.0.1:\(port)\r\n"
+            + "Content-Type: application/json\r\nContent-Length: \(streamBody.count)\r\n"
+            + "Connection: keep-alive\r\n\r\n")
             .utf8
-        ) + sessionBody
-
-      try await withRawHTTPClient(port: port, request: sessionRequest) { client, channel in
-        let receivedSession = await client.waitUntilContains("\"ok\":true")
-        XCTAssertTrue(receivedSession)
-        let sessionText = String(decoding: client.data(), as: UTF8.self)
-        let cookieLine = try XCTUnwrap(
-          sessionText.split(separator: "\r\n").first { line in
-            line.lowercased().hasPrefix("set-cookie:")
-          }
-        )
-        let cookie = try XCTUnwrap(
-          cookieLine.split(separator: ":", maxSplits: 1).last?
-            .trimmingCharacters(in: .whitespaces)
-            .split(separator: ";", maxSplits: 1).first
-        )
-        let streamBody = Data(#"{"operationID":"stream.infinite","fields":{}}"#.utf8)
-        let streamRequest =
-          Data(
-            ("POST /api/v1/web/report-follow HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n"
-              + "Origin: http://127.0.0.1:\(port)\r\nCookie: \(cookie)\r\n"
-              + "Content-Type: application/json\r\nContent-Length: \(streamBody.count)\r\n"
-              + "Connection: keep-alive\r\n\r\n")
-              .utf8
-          ) + streamBody
-        try await client.send(streamRequest, on: channel)
+        ) + streamBody
+      try await withRawHTTPClient(port: port, request: streamRequest) { client, _ in
         await service.state.waitUntilStarted()
 
         let stopStart = ContinuousClock.now
@@ -3395,39 +3094,16 @@ final class WebBackendTests: XCTestCase {
       let nextLaunch = await iterator.next()
       let launch = try XCTUnwrap(nextLaunch)
       let port = try XCTUnwrap(launch.port)
-      let token = try XCTUnwrap(launch.fragment?.split(separator: "=", maxSplits: 1).last)
-      let sessionBody = Data(#"{"token":"\#(token)"}"#.utf8)
-      let sessionRequest =
+      let streamBody = Data(#"{"operationID":"stream.fixture","fields":{}}"#.utf8)
+      let streamRequest =
         Data(
-          ("POST /api/v1/session HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n"
-            + "Origin: http://127.0.0.1:\(port)\r\nContent-Type: application/json\r\n"
-            + "Content-Length: \(sessionBody.count)\r\nConnection: keep-alive\r\n\r\n")
+          ("POST /api/v1/web/report-follow HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n"
+            + "Origin: http://127.0.0.1:\(port)\r\n"
+            + "Content-Type: application/json\r\nContent-Length: \(streamBody.count)\r\n"
+            + "Connection: keep-alive\r\n\r\n")
             .utf8
-        ) + sessionBody
-
-      try await withRawHTTPClient(port: port, request: sessionRequest) { client, channel in
-        let receivedSession = await client.waitUntilContains("\"ok\":true")
-        XCTAssertTrue(receivedSession)
-        let sessionText = String(decoding: client.data(), as: UTF8.self)
-        let cookieLine = try XCTUnwrap(
-          sessionText.split(separator: "\r\n").first { line in
-            line.lowercased().hasPrefix("set-cookie:")
-          }
-        )
-        let cookie = try XCTUnwrap(
-          cookieLine.split(separator: ":", maxSplits: 1).last?
-            .trimmingCharacters(in: .whitespaces)
-            .split(separator: ";", maxSplits: 1).first
-        )
-        let streamBody = Data(#"{"operationID":"stream.fixture","fields":{}}"#.utf8)
-        let streamRequest =
-          Data(
-            ("POST /api/v1/web/report-follow HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n"
-              + "Origin: http://127.0.0.1:\(port)\r\nCookie: \(cookie)\r\n"
-              + "Content-Type: application/json\r\nContent-Length: \(streamBody.count)\r\n"
-              + "Connection: keep-alive\r\n\r\n")
-              .utf8
-          ) + streamBody
+        ) + streamBody
+      try await withRawHTTPClient(port: port, request: Data()) { client, channel in
         let partialSecondRequest = Data(
           "GET / HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n".utf8
         )
@@ -3857,14 +3533,9 @@ final class WebBackendTests: XCTestCase {
     }
   }
 
-  private struct AuthenticatedFixture {
+  private struct DirectFixture {
     let router: KhorosWebRouter
     let layout: ProductLayout
-    let cookie: String
-  }
-
-  private func sessionCookieHeader(port: Int, value: String) -> String {
-    "khoros_session_\(port)=\(value)"
   }
 
   private func temporaryProductRoot(_ label: String) -> URL {
@@ -3874,49 +3545,24 @@ final class WebBackendTests: XCTestCase {
     )
   }
 
-  private func authenticatedFixture(
+  private func directFixture(
     root: URL,
     port: Int,
     commandConsole: (any WorldCommandConsoleServing)? = nil,
     webCapabilities: (any WebCapabilityServing)? = nil
-  ) throws -> AuthenticatedFixture {
+  ) throws -> DirectFixture {
     let layout = ProductLayout(canonicalRoot: root)
-    let sessions = WebSessionStore()
     let router = KhorosWebRouter(
       projection: WorldProjectionService(layout: layout),
       commandConsole: commandConsole,
-      webCapabilities: webCapabilities,
-      sessions: sessions
+      webCapabilities: webCapabilities
     )
     router.setEndpoint(port: port)
-    let token = router.installBootstrapToken()
-    let session = router.route(
-      KhorosWebRequest(
-        method: "POST",
-        uri: "/api/v1/session",
-        headers: [
-          "host": ["127.0.0.1:\(port)"],
-          "origin": ["http://127.0.0.1:\(port)"],
-          "content-type": ["application/json"],
-        ],
-        body: Data(#"{"token":"\#(token)"}"#.utf8)
-      )
-    )
-    XCTAssertEqual(session.statusCode, 200)
-    let setCookie = try XCTUnwrap(session.headers["set-cookie"])
-    XCTAssertTrue(setCookie.hasPrefix("khoros_session_\(port)="))
-    let cookie = try XCTUnwrap(
-      setCookie.split(separator: ";", maxSplits: 1).first?
-        .split(separator: "=", maxSplits: 1).last
-    )
-    XCTAssertEqual(cookie.count, 64)
-    XCTAssertTrue(cookie.allSatisfy(\.isHexDigit))
-    return AuthenticatedFixture(router: router, layout: layout, cookie: String(cookie))
+    return DirectFixture(router: router, layout: layout)
   }
 
   private func worldCreationRequest(
     port: Int,
-    cookie: String,
     body: Data,
     uri: String = "/api/v1/worlds",
     headers extraHeaders: [String: [String]] = [:]
@@ -3924,7 +3570,6 @@ final class WebBackendTests: XCTestCase {
     var headers = [
       "host": ["127.0.0.1:\(port)"],
       "origin": ["http://127.0.0.1:\(port)"],
-      "cookie": [sessionCookieHeader(port: port, value: cookie)],
       "content-type": ["application/json"],
     ]
     for (key, values) in extraHeaders {
@@ -3935,13 +3580,11 @@ final class WebBackendTests: XCTestCase {
 
   private func worldAgentOptionsRequest(
     port: Int,
-    cookie: String,
     worldID: String,
     headers extraHeaders: [String: [String]] = [:]
   ) -> KhorosWebRequest {
     var headers = [
-      "host": ["127.0.0.1:\(port)"],
-      "cookie": [sessionCookieHeader(port: port, value: cookie)],
+      "host": ["127.0.0.1:\(port)"]
     ]
     for (key, values) in extraHeaders {
       headers[key] = values
@@ -3964,7 +3607,6 @@ final class WebBackendTests: XCTestCase {
 
   private func worldAgentAdditionRequest(
     port: Int,
-    cookie: String,
     worldID: String? = nil,
     agentID: String? = nil,
     x: Int = 0,
@@ -3983,7 +3625,6 @@ final class WebBackendTests: XCTestCase {
     var headers = [
       "host": ["127.0.0.1:\(port)"],
       "origin": ["http://127.0.0.1:\(port)"],
-      "cookie": [sessionCookieHeader(port: port, value: cookie)],
       "content-type": ["application/json"],
     ]
     for (key, values) in extraHeaders {
@@ -4010,7 +3651,6 @@ final class WebBackendTests: XCTestCase {
 
   private func worldCommandRequest(
     port: Int,
-    cookie: String,
     body: Data,
     endpoint: String,
     method: String = "POST",
@@ -4019,7 +3659,6 @@ final class WebBackendTests: XCTestCase {
     var headers = [
       "host": ["127.0.0.1:\(port)"],
       "origin": ["http://127.0.0.1:\(port)"],
-      "cookie": [sessionCookieHeader(port: port, value: cookie)],
       "content-type": ["application/json"],
     ]
     for (key, values) in extraHeaders {
@@ -4039,7 +3678,6 @@ final class WebBackendTests: XCTestCase {
 
   private func webRequest(
     port: Int,
-    cookie: String,
     body: Data,
     endpoint: String,
     method: String = "POST",
@@ -4048,7 +3686,6 @@ final class WebBackendTests: XCTestCase {
     var headers = [
       "host": ["127.0.0.1:\(port)"],
       "origin": ["http://127.0.0.1:\(port)"],
-      "cookie": [sessionCookieHeader(port: port, value: cookie)],
       "content-type": ["application/json"],
     ]
     for (key, values) in extraHeaders {
@@ -4382,9 +4019,7 @@ final class WebBackendTests: XCTestCase {
         request.portSelection.requestedPort == 0
         ? 49_123
         : request.portSelection.requestedPort
-      onLaunch(
-        URL(string: "http://127.0.0.1:\(port)/#token=\(String(repeating: "a", count: 64))")!
-      )
+      onLaunch(URL(string: "http://127.0.0.1:\(port)/")!)
     }
 
     func stop() async {}

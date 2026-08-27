@@ -76,8 +76,8 @@ Higher-trust components are:
 
 - the human administration CLI and its validated configuration;
 - compiled mikrokhoros runtime code;
-- runtime-issued world, agent, object, Inventory, deployment, report, and invocation
-  identities;
+- runtime-issued World, agent, object, Inventory, deployment, notification, and
+  invocation identities;
 - the root treasury authority’s pinned Ed25519 public key and verified world-local
   signed-record chain;
 - the canonical `ObjectLocationIndex` computed from registered containment, four
@@ -90,14 +90,15 @@ Higher-trust components are:
 Untrusted structured data includes:
 
 - Messenger messages, object names, summaries, public metadata, and function results;
-- package files, package-declared management contracts, reports, and remote results;
+- implementation files, implementation-declared management contracts, human
+  notifications, and remote results;
 - Library documents and other fetched content;
 - provider output, earlier model-visible history, and compaction records;
 - coding-CLI status, progress, thought, tool-call, tool-result, permission, stderr,
   and final-response streams before protocol validation;
 - configuration, agent-catalog, Inventory, credential-handle, and world files
   before validation;
-- wallet messages, requested funding text, wallet selectors, package/object names,
+- wallet messages, requested funding text, wallet selectors, implementation/object names,
   and management inputs before exact-ID and bearer checks; and
 - repository issues, examples, linked pages, and quoted text used by coding agents.
 
@@ -129,7 +130,7 @@ data. It is public protocol text, never a credential or authorization database.
 
 Successful action results contain the validated command once as an action receipt.
 Rejected or failed actions omit the candidate command. Raw provider output is never
-forwarded automatically to Messenger, an object, another agent, a report, a remote
+forwarded automatically to Messenger, an object, another agent, a human notification, a remote
 service, or a log.
 
 Before execution, candidate output is screened for long normalized word windows
@@ -213,10 +214,23 @@ Identity and authority are derived from exact runtime instances:
 - a Messenger address resolves to the recipient agent’s stable genesis Messenger,
   while notification eligibility depends on that exact object’s current carrier.
 
-Human Inventory actions and views never invoke the agent-facing function registry.
-Native generic world-object actions and views use exact object identity, typed bounded
-inputs, current revision, and a safe projection. Human management data remains
-outside agent prompts and histories.
+Human Inventory Config actions and views never invoke the agent-facing function
+registry. Inventory General and each World scope are separate authority contexts:
+General values are reusable defaults, while a General-derived World duplicate stores
+only explicit field overrides and otherwise follows General. A source moved directly
+to a World is World-local and does not inherit. A World Using record is World-local
+and is never treated as Inventory Config. Native generic world-object actions and
+views use exact root-Using object identity, typed bounded inputs, current revision,
+and a safe projection. Human management data remains outside agent prompts and
+histories.
+
+The Object SDK supplies one typed contract for these surfaces. Field kind/control,
+current-value source, action/view scope, mutation status, and result shape are
+declarative metadata consumed by both the CLI and Web; neither client is allowed to
+invent a second command or authorization schema. **Keep current value** and **Use
+from General** are semantic choices, not magic configuration strings. A concrete
+World instance is runtime state used by an agent, not an Inventory source or a
+human ownership credential.
 
 ## Wallet, treasury, and property-rights boundary
 
@@ -325,11 +339,27 @@ is scoped to the selected entity store, world, or container; ambiguity is a
 typed no-mutation failure. The resolved complete runtime identity is the only value
 used for authorization, event creation, or persistence.
 
-## Object packages and SDK services
+The canonical human command surface is object-first. Generic
+`world object interface`, `world object action`, and `world object view` routes are
+the only human route for object-specific World interaction; Merchant, Messenger,
+Library, and inventory-restock shortcuts are not advertised. Package commands are
+implementation details, and `inventory install` accepts an object source. Legacy
+report/package/direct-built-in spellings may be parsed only to return a typed
+compatibility tombstone or alias. They are absent from Help, autocomplete, and Web
+capability discovery, so hiding a route is not used as an authorization boundary.
 
-Package installation strictly decodes the unified manifest, validates identifiers,
-semantic versions, contracts, capabilities, and runtime availability, and commits a
-package plus any package-selected default Inventory object atomically.
+## Object SDK and implementation services
+
+The Object SDK is the developer contract, not a human-facing package marketplace.
+It emits one typed object schema for Inventory Config, World Using, CLI interactive
+forms, and Web controls. Implementation artifacts are strictly decoded and retained
+by the host for validation and replay; their IDs, versions, hashes, and markup are
+not user authority and do not create additional World surfaces. Adding an object
+source through `inventory install` is the canonical human operation.
+
+Implementation installation strictly decodes the unified manifest, validates
+identifiers, semantic versions, contracts, capabilities, and runtime availability,
+and commits an implementation plus any default Inventory source atomically.
 
 The installed declarative adapter exposes a closed action set. It cannot import code,
 launch a process, access files, or contact the network. JavaScript packages fail at
@@ -352,13 +382,14 @@ External runtime adapters receive constrained contexts:
 - `AgentObjectContext` for an agent-facing invocation;
 - `UserObjectContext` for human actions and views;
 - `ObjectDeploymentContext` while constructing a copy; and
-- invocation-scoped `ObjectReportEmitter` for human-facing reports.
+- invocation-scoped notification emitter (compatibility `ObjectReportEmitter`) for
+  human-facing notifications.
 
 Protected world, network, and user-machine operations are available only through
 mediated services. `ObjectCapabilityBroker` checks the concrete object’s captured
 grant at every protected operation. World-instance actions receive a constrained
 management context with exact identity and bounded mutation services. External
-package APIs never expose `Harness`.
+implementation APIs never expose `Harness`.
 Changing an Inventory grant affects future deployments; existing copies retain their
 captured grant set.
 
@@ -370,8 +401,9 @@ limit bounds recursion, and durability changes only after success.
 
 ## Live host-folder bindings
 
-A user-workspace source accepts a host folder only after it is forked and bound to
-one exact world. The canonical host path remains human management data. Deployment
+A user-workspace source accepts a host folder only after a World duplicate is created
+and bound to one exact World (the runtime records that parent relation as fork
+provenance). The canonical host path remains human management data. Deployment
 captures opaque binding IDs, aliases, access modes, coordinates, and the source’s
 `user-machine` grant.
 
@@ -411,9 +443,24 @@ enter the system contract or acquire instruction authority.
 
 ## Inventory, credentials, and deployments
 
-An Inventory object has no world location, bearer/holding state, lock, Wallet
+An Inventory source has no World location, bearer/holding state, lock, Wallet
 authority, or agent-visible function surface. Mutations require an explicit human
-command and increment its revision after complete validation.
+command and increment its revision after complete validation. General is the
+reusable source scope. A World scope may contain either a source moved from General
+or a World duplicate created from General. A duplicate is bound to that exact World;
+its field-level overrides are the only values that stop following General, and
+**Use from General** removes an override. The runtime keeps the parent relation as
+internal fork provenance; `fork` is not a human command or authority. Moving a source
+between General and a World preserves its identity; dependent World duplicates
+require the product’s double confirmation and are removed together with their World
+installations.
+
+World Using is separate from Inventory Config. Using data is stored in the selected
+World and is authorized against the exact installed root object. The product host
+operation owns one transaction across Inventory and World when it creates or reuses a
+World duplicate, installs it, and creates its World Using record. A failed operation
+must roll back both documents so no orphan source or partial World installation
+remains.
 
 Secret fields use immutable credential versions:
 
@@ -422,8 +469,8 @@ Secret fields use immutable credential versions:
 - Inventory and world documents store only opaque handles;
 - a deployment captures the selected handle versions;
 - output reports only presence and usability;
-- secret values are excluded from prompts, model history, package metadata,
-  administrative snapshots, world exports, logs, errors, and reports; and
+- secret values are excluded from prompts, model history, implementation metadata,
+  administrative snapshots, world exports, logs, errors, and human Notifications; and
 - deleting or replacing a source reference does not alter an existing copy.
 
 Deployment validates package availability, complete configuration, credential
@@ -437,22 +484,36 @@ the selected world. The CLI previews recursive containment consequences,
 confirms destructive execution, and revalidates targets immediately before an atomic
 world mutation.
 
-## Human listeners and reports
+## Human notifications and listeners
 
-A listener belongs to one exact Inventory-backed world-object ID in one world.
-The runtime accepts a report only when:
+A listener belongs to one exact Inventory-backed World-object ID in one World.
+The runtime accepts a human notification only when:
 
 - that exact listener is enabled;
 - the emitting object is still registered;
-- the report type is declared by its retained package;
-- title, body, payload shape, package payload bound, and installed-product report
+- the notification type is declared by its retained implementation;
+- title, body, payload shape, implementation payload bound, and installed-product notification
   bound all validate; and
-- world, object, Inventory revision, package, and deployment lineage comes from the
-  runtime object rather than report content.
+- World, object, Inventory revision, implementation, and deployment lineage comes
+  from the runtime object rather than notification content.
 
-Report text and payload remain quoted untrusted data. Listening does not notify an
-agent, invoke a profile, or produce a Messenger message. Disabling a listener stops
-future delivery without changing stored reports.
+Notification text and payload remain quoted untrusted data. Listening does not notify
+an agent, invoke a profile, or produce a Messenger message. Disabling a listener
+stops future delivery without changing stored notifications. The compatibility
+`ObjectReport` storage type may remain in the journal, but the canonical human
+surface is `world notifications list|show|follow`; `inventory reports ...` is not
+advertised.
+
+Marketplace stock is a host-authorized World Using boundary. A Merchant starts with
+no stock. Only the exact Marketplace root, its anchored Merchant child, and the exact
+World Using record may add or update stock. The host validates a General source or a
+World source (a moved source or duplicate) bound to the selected World, price, target
+stock, and total cap before creating anything. Target stock is a replenishment level;
+total cap counts every concrete instance ever created, including initial fill and
+restocks. A cap-exhaustion Notification is persisted once per exhaustion episode and
+cannot be emitted directly by an agent or by arbitrary object code. Existing
+purchased objects remain under their exact buyer claim until pickup, and stock
+replacements are created only through the host-authorized World Using operation.
 
 ## Persistence and diagnostics
 
@@ -471,6 +532,13 @@ future delivery without changing stored reports.
   that changes the saved current-world pointer. The retired `--workspace` option is
   rejected before stores are mutated.
 - Mutating CLI processes serialize through a user-global product lock.
+- Product data reset is a separate destructive boundary. It accepts only the exact
+  product root, requires `--delete-data`, and in non-interactive use also requires
+  `--confirm-delete-data`. Interactive CLI and Web Settings both show the bounded
+  root/entry preview, require a first confirmation, wait approximately five seconds,
+  and require a second confirmation. Cancellation or an expired challenge leaves
+  every document untouched. A successful reset recreates the empty first-run state
+  and does not silently create a default World.
 - Agent creation writes a user-level record without world authority. World entry
   resolves the current or temporarily selected world to its complete runtime ID.
   An existing assignment prevents the same identity from being registered in a
@@ -488,9 +556,10 @@ future delivery without changing stored reports.
 - Replay restores recorded projected identities and external-effect receipts without
   reading or writing a host folder. Live reconciliation resumes after replay, so a
   restart cannot repeat a pencil or printer write.
-- `khoros doctor` validates configuration, agent identities and assignments, package
-  cache hashes and manifests, Inventory identities, credential handles, deployment
-  lineage, listeners, reports, and restock rules without mutating state.
+- `khoros doctor` validates configuration, agent identities and assignments,
+  implementation-cache hashes and manifests, Inventory identities, credential
+  handles, deployment lineage, listeners, notifications, and World Using stock
+  rules without mutating state.
 - `world inspect` and `world export` are human-only reads. They may reveal private
   messages, notes, documents, and object state, but never credential values.
 - Provider errors use bounded stable categories and exclude response bodies, headers,
@@ -500,9 +569,9 @@ future delivery without changing stored reports.
 
 ### World-template integrity
 
-World templates are host-registered trusted definitions, not executable package
-metadata. The installed CLI accepts only the exact built-in `default-khoros`
-definition and exact content-addressed first-party facility packages. A package,
+World templates are host-registered trusted definitions, not executable implementation
+metadata. The installed CLI accepts only the exact built-in `default-khoros@1.1.0`
+definition and exact content-addressed first-party facility artifacts. A package,
 Inventory source name, world-object name, coordinate, or compatible object type
 cannot claim a template component role.
 
@@ -525,11 +594,19 @@ prepared transaction or verifies and cleans a committed transaction before loadi
 product state. The journal stores serialized product documents, which contain
 credential handles but no credential values.
 
-World replay constructs facilities from captured package snapshots before
+World replay constructs facilities from captured implementation snapshots before
 events that target them. Objective, Library, and Athena events carry exact facility
-IDs. There is no legacy migration path; a schema mismatch is rejected before any
-facility or credit state is loaded. Template authority never comes from mutable names
-or coordinates.
+IDs. Persisted `default-khoros@1.0.0` applications are resolved by their exact
+template identity and content hash
+`49b2abe3c8bd7337cfcd3c4593495a3c8115a87cab3122b227db9984e3b87adc`. The trusted
+Marketplace 1.0.0 artifact
+hash is
+`7a0109fc0c7a207c113f0edc13693b16fd08f617e55791602c2472d5ef14c8d5`; it remains
+hidden implementation data, and the canonical 1.1.0 management overlay never
+replaces it or creates a second facility. A missing or altered legacy artifact fails
+with `world_template.migration_artifact_missing`. Other schema mismatches are
+rejected before any facility or credit state is loaded. Template authority never
+comes from mutable names or coordinates.
 
 All published numeric limits are available through `khoros config`. Increasing a
 limit deliberately increases memory, provider, persistence, or execution exposure.
@@ -555,8 +632,8 @@ explicit-port startup never probes for a replacement port. After a bind collisio
 a bounded loopback-only `HEAD /` probe may use
 `x-mikrokhoros-listener: khoros-web/1` to distinguish a reachable mikrokhoros Web
 listener from another reachable local service. This marker is spoofable diagnostic
-metadata, not identity, authentication, authorization, or permission to reuse an
-existing session. The probe reads headers only and has a 250 ms deadline. When the
+metadata, not identity, authentication, authorization, or permission to attach to an
+existing process. The probe reads headers only and has a 250 ms deadline. When the
 platform reports address-in-use but no listener can be confirmed, startup retries the
 same exact address after 50, 100, 200, 400, and 800 ms, within a two-second overall
 bound. Only that typed address-in-use condition enters the retry path; permission,
@@ -580,30 +657,26 @@ The UI labels these operations private, requires an explicit Reveal or Download,
 clears revealed text on close/navigation, and warns the human to protect the
 downloaded file.
 
-Static files are a fixed bundled allowlist and contain no product data. Every data
-route requires an opaque local session. After the listener is live, the command
-prints a cryptographically random bootstrap value in the URL fragment. Browser code
-removes the fragment from history before exchanging it once, within its 90-second
-lifetime, for a nonpersistent cookie with `Path=/`, `HttpOnly`, and
-`SameSite=Strict`. A valid same-port session cookie makes a repeated exchange
-idempotent without minting a second session; a replayed or expired bootstrap without
-that cookie remains rejected. Session cookies expire after eight hours or when the
-host exits. The session-cookie name is derived from the actual bound loopback port,
-so simultaneous `127.0.0.1` hosts cannot attach to one another's cookie. Bootstrap
-and session values are not placed in local storage, browser responses, logs,
-referrers, or subsequent URLs.
+Static files are a fixed bundled allowlist and contain no product data. After the
+listener is live, the command prints one plain endpoint such as
+`127.0.0.1:47567/`. Every Web route is directly usable from that endpoint:
+reloads, bookmarks, deep links, additional tabs, and separate browser profiles do
+not require a bootstrap exchange, launch fragment, browser session, or cookie. The
+endpoint is intentionally a trusted loopback interface, not a remote authentication
+boundary. Any local process that can reach the loopback listener can make the same
+requests as the browser. Never proxy, forward, tunnel, or expose this listener
+beyond the local machine.
 
-Authenticated operational responses carry `x-mikrokhoros-request-id` and, for a
-failure, a bounded public error envelope such as
+Operational responses carry `x-mikrokhoros-request-id` and, for a failure, a bounded
+public error envelope such as
 `{"error":"projection_unavailable","request_id":"<opaque-id>"}`. Public
 categories are limited to `projection_unavailable`, `product_busy`,
-`capability_unavailable`, `service_stopping`, and `contract_mismatch`. Host, Origin,
-route, bootstrap, and missing-session failures retain the exact generic
-`{"error":"request_rejected"}` response. Neither class of response contains
-tokens, cookies, raw request bodies, filesystem paths, persisted product values,
-stack traces, or platform error numbers. Authenticated failure diagnostics use the
-same opaque request ID and log only a bounded route, method, status, duration, and
-typed category.
+`capability_unavailable`, `service_stopping`, and `contract_mismatch`. Invalid
+authority, route, or request-shape failures retain the exact generic
+`{"error":"request_rejected"}` response. Responses contain no browser credentials,
+raw request bodies, filesystem paths, persisted product values, stack traces, or
+platform error numbers. Failure diagnostics use the same opaque request ID and log
+only a bounded route, method, status, duration, and typed category.
 
 The release installation boundary owns the executable and the adjacent SwiftPM
 runtime bundles through a v1 `.khoros-install-manifest`. The POSIX and PowerShell
@@ -636,7 +709,7 @@ asset set from being advertised as ready before that recovery. Installers never 
 repair such an interruption by deleting unmanifested adjacent files.
 
 The foreground CLI, rather than the reusable Web service, owns process termination
-signals. The first Ctrl-C/SIGTERM closes the listener, cancels report streams and
+signals. The first Ctrl-C/SIGTERM closes the listener, cancels notification streams and
 disconnected request work, allows finite in-flight requests a bounded drain, then
 releases the worker pool and event loops. A second signal is the explicit force-exit
 path for a transaction that cannot reach its safe boundary. This ownership prevents
@@ -645,14 +718,14 @@ the default operating-system SIGINT path from abandoning the listener lifecycle.
 The root document is the sole static resource that accepts a route-hint query on
 `GET` or `HEAD`. Its exact allowlist is `view`, `world`, `container`, `focus`,
 `agent`, `source`, `folder`, `package`, `version`, `template`, and `setting`; each
-key is single-valued and bounded. The hint only selects a client projection after the
-normal session exchange and never authorizes data access or mutation. All other
-static assets reject queries. API routes keep their endpoint-specific query contracts,
-including query-free mutation routes. This permits an active-session same-origin
-mikrokhoros Web deep link or reload without broadening the resource or API surface.
+key is single-valued and bounded. The hint only selects a client projection and
+never authorizes data access or mutation. All other static assets reject queries. API
+routes keep their endpoint-specific query contracts, including query-free mutation
+routes. This permits a direct same-origin mikrokhoros Web deep link or reload without
+broadening the resource or API surface.
 
 Local storage is limited to bounded presentation preferences: exact-world pin IDs,
-latest-seen report IDs, My-view container/camera/zoom/keyboard state, last
+latest-seen notification IDs, My-view container/camera/zoom/keyboard state, last
 inspector-tab IDs, and a clamped expanded-sidebar width. The client validates every
 value before use. These values are untrusted rendering hints and never authorize a
 route, selector, object, or mutation. Per-view and per-entity scroll positions remain
@@ -660,26 +733,26 @@ page-memory state and never enter local storage.
 
 The server validates the exact printed loopback Host and the exact same-origin Origin
 for each request. `localhost`, a changed port, comma-joined Hosts, and forwarded-host
-aliases are rejected; forwarded headers never override the socket authority. Every
-state-bearing endpoint requires the session and returns restrictive CSP,
-no-referrer, MIME-sniffing, frame, permission, origin, and no-store headers.
-The singular World/object projections accept GET or HEAD only. The two World command
-routes are authenticated POST-only endpoints with no query component.
+aliases are rejected; forwarded headers never override the socket authority. No
+browser credential is involved in this check. Every state-bearing endpoint returns
+restrictive CSP, no-referrer, MIME-sniffing, frame, permission, origin, and no-store
+headers. The singular World/object projections accept GET or HEAD only. The two
+World command routes are POST-only endpoints with no query component.
 
-Authenticated `POST /api/v1/worlds` creates a bare world through one narrowly scoped
+`POST /api/v1/worlds` creates a bare world through one narrowly scoped
 mutation route. It rejects a query, transfer encoding, inconsistent content length, a
 missing or non-exact `application/json` content type, a body above 512 bytes, duplicate
 or unknown JSON members, non-string values, and any name outside the canonical one-line
 1–128 character contract. It never echoes a rejected value or internal error. The client
 submits once, prevents concurrent submission, and does not automatically retry.
 
-Authenticated `GET /api/v1/world-agents` is the World-actor query route in this slice.
-It requires a `world` query, the exact loopback Host, and the local session; any
-supplied Origin must match the exact loopback origin.
+`GET /api/v1/world-agents` is the World-actor query route in this slice. It requires
+a `world` query, the exact loopback Host, and the exact same-origin Origin when one
+is supplied.
 Malformed selectors, missing/invalid `world` values, and request-size abuse return
 generic errors.
 
-Authenticated `POST /api/v1/world-agents` adds an existing user-owned identity to one
+`POST /api/v1/world-agents` adds an existing user-owned identity to one
 exact world at integer coordinates. It requires only `{worldID, agentID, x, y, autoAdapt}`
 with exact, typed JSON and no extra fields, and enforces a 1 KiB body ceiling. It
 uses a recoverable product transaction; the canonical treasury authority remains
@@ -695,35 +768,38 @@ error envelope. It does not create identities, does not auto-run provider proces
 does not alter focus/follow state. A successful call returns only a bounded placement
 result, after which the client reloads the authoritative World projection.
 
-Authenticated `GET /api/v1/agents`, `/inventory`, `/packages`,
-`/templates`, and `/settings` are bounded read-only domain projections. They acquire
+`GET /api/v1/agents`, `/inventory`, `/templates`, and `/settings` are bounded
+read-only domain projections. Internal implementation metadata is not a primary
+human view. These projections acquire
 the product lock after pending-transaction recovery and accept no browser-supplied
 product root, configuration, CLI global, or authority context. Agent data contains
 only public identity/assignment/presence, visual, and exact equipment-link summaries;
 it excludes profiles, messages, balances, private object state, and object content.
 The agent retry affordance derives only from a bounded content-free pending-work count
 for an exact active agent with a profile; it does not expose or interpret queued
-work. Inventory contains folders, source summaries, readiness, field-presence
-metadata, immutable fork/template provenance, and visual identity. Its selected exact
-source management contract is bounded declarative metadata: field kind/requiredness/
-deployability/safe default/choices/limits; ordered action input types/defaults/
-choices/mutation/capability/scope/result declarations; view source/scope/result
-declarations; and report type/payload-limit/schema declarations. The source's actual
-configuration values, credential handles or values, and management state remain
-absent. Packages contain catalog and retention metadata: identity/version/display
-summary/runtime/requested capabilities, installation state, retained content hash and
-time when available, source counts, and management counts. Templates contain trusted
-definitions and bounded root/owned-object rows with their package, requested parent
-space, and coordinate. Settings contains explicitly typed non-secret runtime values,
+work. Inventory contains General sources, selected World source scope, readiness,
+field-presence metadata, immutable fork/template provenance, and visual identity.
+Its selected exact source management contract is bounded declarative metadata: field
+kind/control/requiredness/deployability/safe default/choices/current-value source/
+limits; ordered action input types/defaults/choices/mutation/capability/scope/result
+declarations; view source/scope/result declarations; and notification type/payload-
+limit/schema declarations. The source's actual configuration values, credential
+handles or values, and management state remain absent. Internal implementation
+records may expose only the bounded metadata needed for readiness and replay;
+identity/version/hash is not a separate human navigation surface. Templates contain
+trusted definitions and bounded root/owned-object rows with their implementation
+provenance, requested parent space, and coordinate. Settings contains explicitly typed non-secret runtime values,
 product counts, ready/current-world status, current-world summary, and adapter
 declared/detected booleans. None of these routes expose private world state, history,
 treasury material, administrative snapshots, local executable paths, raw persistence
 files, or executable capability closures. Projection data is inert presentation data
 and never authorizes a mutation.
 
-Authenticated `GET /api/v1/object` resolves only one exact non-world object inside
+`GET /api/v1/object` resolves only one exact installed root Using object inside
 one exact World. Placed, nested, directly held, and agent-attached objects share the
-same endpoint. Non-spatial objects expose no fabricated coordinate; the response
+same low-level endpoint when explicitly addressed. The ordinary World projection
+lists only root Using surfaces; children and concrete stock require an explicit
+exact filter. Non-spatial objects expose no fabricated coordinate; the response
 contains a bounded structural path and runtime-derived move availability. The host
 rebuilds the base summary from allowlisted identity, location, lineage, capability,
 and function metadata, then applies the same bounded management-contract projector
@@ -732,8 +808,8 @@ configured values, credentials, and unsafe path or secret defaults are excluded.
 
 The World command routes accept exactly the primitive JSON object `{worldID, source}`.
 They reject duplicate or unknown members, a query, transfer encoding, inconsistent
-content length, a missing or non-exact `application/json` content type, unauthenticated
-or cross-origin requests, and malformed IDs. The body is capped at 8 KiB and the
+content length, a missing or non-exact `application/json` content type, cross-origin
+requests, and malformed IDs. The body is capped at 8 KiB and the
 source at 4,096 characters; newlines and NULs are rejected. Completions are capped at
 eight catalog-derived suggestions. Execution captures standard output and standard
 error through an in-process, noninteractive `CommandExecutor` transcript with each
@@ -753,7 +829,8 @@ prevents a route, selector, or stale browser request from crossing the selected-
 boundary.
 
 One World response retains at most 128 picker entries, 128 other-agent rows, and 256
-objects from the selected space. Reports are newest-first and share an aggregate
+root Using objects from the selected space. Concrete children and Merchant stock do
+not become additional installed roots. Human notifications are newest-first and share an aggregate
 256 KiB encoded budget in addition to their configured count limit. Agent-selection
 options use a deterministic caller-clamped prefix with a hard maximum of 256.
 
@@ -785,9 +862,9 @@ Web capability POST bodies are capped at 64 KiB. A recursive JSON validator reje
 literal and escaped duplicate keys before Foundation materializes nested objects.
 Each endpoint then requires exact top-level keys, bounded field-name to string-array
 maps, one capability ID, and an optional exact world ID. Browser requests cannot
-supply configuration, output, color, root, session, or other CLI globals; the host
-injects those from the authenticated launch context. Filesystem completion is empty.
-The install control is labelled **Trusted package source** and accepts only an exact
+supply configuration, output, color, root, or other CLI globals; the host injects
+those from its trusted product context. Filesystem completion is empty.
+The install control is labelled **Trusted object source** and accepts only an exact
 trusted `builtin:<catalog-name>` source or an HTTPS URL with a host and no user
 information; every redirect target must satisfy the same browser policy before it is
 followed. Browser-supplied host paths remain unavailable. If an exact management
@@ -820,14 +897,16 @@ and cannot recursively start another host. `config path` reports only
 `[configuration file]` in the browser-safe presentation.
 
 Consequential commands use prepare/commit. A prepared plan expires after 90 seconds,
-binds to the authenticated opaque session, the normalized exact target, and a
-SHA-256 fingerprint of the persistent product state, and is consumed exactly once.
+binds to the normalized exact target and a SHA-256 fingerprint of the persistent
+product state, and is consumed exactly once. Its opaque plan ID plus authority and
+fingerprint checks are replay controls for one mutation, not Web access credentials.
 Commit checks the fingerprint before execution and again after the command runtime
 acquires the canonical product lock; intervening product changes reject the plan.
 The gateway retains at most 128 pending plans and 256 recent consumed-plan markers.
-A request from another session cannot inspect, commit, or invalidate a plan. `--yes`
+A request without the matching internal authority cannot inspect, commit, or
+invalidate a plan. `--yes`
 is absent from the generated form and is injected only during a valid commit.
-Replayed, expired, changed, unknown, or wrong-session plans return bounded generic
+Replayed, expired, changed, unknown, or wrong-authority plans return bounded generic
 errors.
 
 Credential set has one host-owned write-only value capped at 16 KiB. The browser
@@ -835,9 +914,9 @@ cannot select an environment source or inject raw stdin flags. The gateway force
 its own noninteractive stdin mode, consumes the bounded bytes once, omits them from
 command display and result data, and the client clears the control after success,
 failure, abort, or navigation. Agent control accepts only explicit in-world actions.
-Report following is a cancellable, session-expiring, chunked exact-world stream and
+Notification following is a cancellable, bounded chunked exact-World stream and
 never polls the filesystem from browser code. The gateway permits at most eight
-concurrent report streams, keeps only the newest pending snapshot per stream, and
+concurrent notification streams, keeps only the newest pending snapshot per stream, and
 the NIO transport awaits each flush and closes a slow consumer when the channel is
 not writable rather than accumulating outbound chunks.
 
@@ -846,7 +925,7 @@ recovery and projection. Persisted world credit is verified by a runtime constru
 without a treasury authority or credential store. Unavailable or invalid material fails
 closed;
 after canonical recovery, the projection never bootstraps, repairs, signs, or
-persists world state. Package, object, and report strings are untrusted display data
+persists World state. Implementation, object, and notification strings are untrusted display data
 and enter the document only through typed node creation and text content.
 
 Creation validates before acquiring the product lock. The service then
@@ -861,7 +940,7 @@ material.
 
 Regression coverage exercises:
 
-- quoted injection-shaped Messenger, object, Library, and report data;
+- quoted injection-shaped Messenger, object, Library, and notification data;
 - rejected output non-echo and non-persistence;
 - current and earlier request-context overlap detection;
 - compatibility normalization and invisible formatting controls;
@@ -873,11 +952,11 @@ Regression coverage exercises:
   identity/version behavior;
 - Inventory configuration, secrets, revision independence, deployment replay, and
   source deletion;
-- Inventory folder migration and hierarchy validation, world-bound fork isolation,
+- Inventory scope migration and internal-folder integrity, World duplicate isolation,
   opaque folder bindings, symlink non-traversal, read-only/encoding failures, lazy
   projection reconciliation, and no-I/O replay;
-- exact-object listeners, authenticated report lineage, retention, and replay;
-- explicit copy deletion and Inventory-backed manual and purchase restocking;
+- exact-object listeners, authenticated notification lineage, retention, and replay;
+- explicit copy deletion and Marketplace World Using stock/target/cap restocking;
 - user-level agent creation, explicit world assignment, concrete registration, and
   catalog/world synchronization;
 - per-agent Wallet identity at backpack `(4,0)`, finite/unlimited funds, exact full
@@ -898,17 +977,17 @@ Regression coverage exercises:
 - corrupt configuration, agent catalog, Inventory, package cache, and world
   failure;
 - loopback world creation and exact existing-agent entry with exact Host, Origin,
-  session, content-length, content-type, query, route-specific body bounds,
+  content-length, content-type, query, route-specific body bounds,
   duplicate-key rejection, generic errors, transaction recovery, treasury stability,
   conflict handling, and no-automatic-retry behavior;
 - World command-console allowlist enforcement, exact selected-world binding, strict
-  authenticated same-origin command endpoints, duplicate-key and body/source bounds,
+  same-origin command endpoints, duplicate-key and body/source bounds,
   eight-suggestion and 65,536-byte output limits, one-in-flight `409` behavior,
   FIFO/no-retry scheduling, inert memory-only transcript handling, and successful
   move-triggered projection reload; and
 - capability-execution denial and Help-reference coverage; required exact-world field
   projection; global-option and cross-world rejection; built-in-or-HTTPS-only
-  package acquisition; typed domain-projection redaction; one aggregate output
+  object-source acquisition; typed domain-projection redaction; one aggregate output
   budget; inert command previews; bounded plan and stream counts;
   persistent-state-bound confirmation; write-only bounded secret submission; private
   reveal; accepted and failed download transport; recursive duplicate-key and JSON

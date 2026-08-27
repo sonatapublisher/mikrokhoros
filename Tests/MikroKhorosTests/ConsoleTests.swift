@@ -13,12 +13,17 @@
 // limitations under the License.
 
 import Foundation
+import MikroKhorosServices
 import XCTest
 
 @testable import MikroKhoros
 @testable import MikroKhorosCLIKit
 
 final class ConsoleTests: XCTestCase {
+  private final class ManagementOptionRequestBox: @unchecked Sendable {
+    var value: ObjectManagementOptionRequest?
+  }
+
   func testCatalogIsCompleteUniqueAndGeneratesHelp() {
     let definitions = CommandCatalog.all
 
@@ -56,7 +61,12 @@ final class ConsoleTests: XCTestCase {
     }
     let help = CommandCatalog.renderHelp(includeAll: true)
     XCTAssertTrue(help.contains("khoros [--config <file>]"))
-    for definition in definitions { XCTAssertTrue(help.contains(definition.command)) }
+    for definition in CommandCatalog.canonical {
+      XCTAssertTrue(help.contains(definition.command))
+    }
+    for definition in definitions where CommandCatalog.isLegacy(definition.kind) {
+      XCTAssertFalse(help.contains(definition.command))
+    }
 
     for field in InteractiveGlobalField.allCases {
       let aliases = field.interactiveAliases
@@ -126,6 +136,232 @@ final class ConsoleTests: XCTestCase {
     XCTAssertTrue(help.contains("proceed without asking (true)"))
   }
 
+  func testCanonicalSurfaceHidesImplementationCommandsAndTombstonesLegacyRoutes() throws {
+    XCTAssertFalse(CommandCatalog.canonical.contains { $0.command.hasPrefix("library ") })
+    XCTAssertFalse(CommandCatalog.canonical.contains { $0.command.contains(" package ") })
+    XCTAssertFalse(CommandCatalog.canonical.contains { $0.command.hasPrefix("inventory folder") })
+    XCTAssertFalse(CommandCatalog.canonical.contains { $0.command.hasPrefix("inventory restock") })
+    XCTAssertTrue(CommandCatalog.canonical.contains { $0.command == "inventory duplicate" })
+    XCTAssertTrue(
+      CommandCatalog.canonical.contains { $0.command == "world notifications list" })
+    XCTAssertNil(CommandCatalog.find(path: "inventory reports list"))
+    XCTAssertNil(CommandCatalog.find(path: "inventory package list"))
+    XCTAssertNil(CommandCatalog.find(path: "inventory folder list"))
+    XCTAssertNil(CommandCatalog.find(path: "inventory restock list"))
+    XCTAssertTrue(
+      CommandCatalog.renderHelp(path: ["inventory", "fork"]).contains(
+        "Unknown help topic 'inventory fork'"
+      )
+    )
+
+    for arguments in [
+      ["library", "list"],
+      ["inventory", "package", "list"],
+      ["inventory", "create", "anything"],
+      ["inventory", "folder", "list"],
+      ["inventory", "restock", "list"],
+    ] {
+      XCTAssertThrowsError(try CommandParser.parse(arguments)) { error in
+        XCTAssertEqual((error as? MikroKhorosError)?.issue.code, "command.removed")
+      }
+    }
+  }
+
+  func testInventoryMoveUsesScopeDestinationAndRejectsTheOldFolderOption() throws {
+    let definition = try XCTUnwrap(CommandCatalog.definition(for: .inventoryMove))
+    XCTAssertEqual(definition.path, ["inventory", "move"])
+    XCTAssertNotNil(definition.fields.first { $0.id == "to" })
+    XCTAssertNil(definition.fields.first { $0.cliSpelling == "--folder" })
+    XCTAssertTrue(definition.fields.contains { $0.cliSpelling == "--confirm-first" })
+    XCTAssertTrue(definition.fields.contains { $0.cliSpelling == "--confirm-second" })
+
+    let objectID = String(repeating: "a", count: 32)
+    let parsed = try CommandParser.parse(
+      ["inventory", "move", objectID, "--to", "general"]
+    )
+    XCTAssertEqual(parsed.kind, .inventoryMove)
+    XCTAssertEqual(parsed.fieldValues["inventory-id"], [objectID])
+    XCTAssertEqual(parsed.fieldValues["to"], ["general"])
+
+    XCTAssertThrowsError(
+      try CommandParser.parse(
+        ["inventory", "move", objectID, "--folder", "general"]
+      )
+    ) { error in
+      let issue = (error as? MikroKhorosError)?.issue
+      XCTAssertEqual(issue?.code, "command.invalid")
+      XCTAssertTrue(issue?.message.contains("unknown argument '--folder'") == true)
+    }
+  }
+
+  func testCanonicalInventoryDuplicateAndListUseScopesNotFolders() throws {
+    let duplicate = try XCTUnwrap(CommandCatalog.find(path: "inventory duplicate"))
+    XCTAssertEqual(duplicate.kind, .inventoryFork)
+    XCTAssertTrue(duplicate.requiresSelectedWorld)
+    XCTAssertEqual(
+      duplicate.fields.map(\.id),
+      ["inventory-id", "name"]
+    )
+    XCTAssertFalse(duplicate.fields.contains { $0.id == "folder" || $0.id == "recursive" })
+    XCTAssertFalse(
+      duplicate.fields.contains { $0.cliSpelling == "--folder" || $0.cliSpelling == "--recursive" })
+    XCTAssertNil(CommandCatalog.find(path: "inventory fork"))
+    let objectID = String(repeating: "a", count: 32)
+    let legacyAlias = try CommandParser.parse(["inventory", "fork", objectID])
+    XCTAssertEqual(legacyAlias.kind, .inventoryFork)
+
+    let list = try XCTUnwrap(CommandCatalog.find(path: "inventory list"))
+    XCTAssertEqual(list.kind, .inventoryList)
+    XCTAssertEqual(list.fields.map(\.id), ["all"])
+    XCTAssertFalse(list.fields.contains { $0.id == "folder" || $0.id == "recursive" })
+    XCTAssertFalse(
+      list.fields.contains { $0.cliSpelling == "--folder" || $0.cliSpelling == "--recursive" })
+    XCTAssertTrue(list.longDescription.contains("General"))
+    XCTAssertTrue(list.longDescription.contains("World"))
+
+    for arguments in [
+      ["inventory", "duplicate", objectID, "--folder", "general"],
+      ["inventory", "duplicate", objectID, "--recursive"],
+      ["inventory", "list", "--folder", "general"],
+      ["inventory", "list", "--recursive"],
+    ] {
+      XCTAssertThrowsError(try CommandParser.parse(arguments)) { error in
+        XCTAssertEqual((error as? MikroKhorosError)?.issue.code, "command.invalid")
+      }
+    }
+  }
+
+  func testInventoryMoveGuidedDestinationCompletionIncludesGeneralWorldNameAndID() throws {
+    let root = temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let layout = ProductLayout(canonicalRoot: root)
+    let world = try WorldCreationService(layout: layout).createBareWorld(name: "Move Target")
+
+    let values = MikroKhorosPathContext.$canonicalRootOverride.withValue(root) {
+      CompletionResolver.values(
+        for: .inventoryScope,
+        globals: .init(),
+        configuration: .defaults
+      )
+    }
+
+    XCTAssertEqual(values.first?.lowercased(), "general")
+    XCTAssertTrue(values.contains("general"))
+    XCTAssertTrue(values.contains(world.name))
+    XCTAssertTrue(values.contains(world.id))
+  }
+
+  func testInventoryMoveRunsAgainstARealWorldAndPersistsTheScope() async throws {
+    let root = temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let layout = ProductLayout(canonicalRoot: root)
+    let world = try WorldCreationService(layout: layout).createBareWorld(name: "Move Target")
+
+    let installation = await CommandExecutor.executeTranscript(
+      arguments: ["inventory", "install", "builtin:paper"],
+      layout: layout,
+      maximumOutputBytes: 32_768
+    )
+    XCTAssertEqual(installation.exitStatus, 0, installation.standardError)
+
+    let inventory = try InventoryStore(
+      url: layout.inventoryURL,
+      packageDirectory: layout.packagesDirectoryURL,
+      limits: .defaults,
+      runtimeRegistry: .installedCLI()
+    )
+    let source = try XCTUnwrap(inventory.generalObjects().first)
+    let moved = await CommandExecutor.executeTranscript(
+      arguments: ["inventory", "move", source.id, "--to", world.id],
+      layout: layout,
+      maximumOutputBytes: 32_768
+    )
+
+    XCTAssertEqual(moved.exitStatus, 0, moved.standardError)
+    XCTAssertTrue(moved.standardOutput.contains("inventory_move_preview:"), moved.standardOutput)
+    XCTAssertTrue(moved.standardOutput.contains("status: moved"), moved.standardOutput)
+    XCTAssertTrue(moved.standardOutput.contains("Move Target"), moved.standardOutput)
+
+    let listed = await CommandExecutor.executeTranscript(
+      arguments: ["--world", world.id, "inventory", "list"],
+      layout: layout,
+      maximumOutputBytes: 32_768
+    )
+    XCTAssertEqual(listed.exitStatus, 0, listed.standardError)
+    XCTAssertFalse(listed.standardOutput.contains("package:"), listed.standardOutput)
+    XCTAssertFalse(listed.standardOutput.contains("folder:"), listed.standardOutput)
+
+    let reloaded = try InventoryStore(
+      url: layout.inventoryURL,
+      packageDirectory: layout.packagesDirectoryURL,
+      limits: .defaults,
+      runtimeRegistry: .installedCLI()
+    )
+    XCTAssertEqual(try reloaded.resolve(source.id).worldBinding?.worldID, world.id)
+  }
+
+  func testInventoryDeployAutoDuplicatesGeneralSourceOnceAndRejectsRepeat() async throws {
+    let root = temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let layout = ProductLayout(canonicalRoot: root)
+    let world = try WorldCreationService(layout: layout).createBareWorld(name: "Install Target")
+
+    let installation = await CommandExecutor.executeTranscript(
+      arguments: ["inventory", "install", "builtin:paper"],
+      layout: layout,
+      maximumOutputBytes: 32_768
+    )
+    XCTAssertEqual(installation.exitStatus, 0, installation.standardError)
+
+    let inventory = try InventoryStore(
+      url: layout.inventoryURL,
+      packageDirectory: layout.packagesDirectoryURL,
+      limits: .defaults,
+      runtimeRegistry: .installedCLI()
+    )
+    let general = try XCTUnwrap(inventory.generalObjects().first)
+    let first = await CommandExecutor.executeTranscript(
+      arguments: ["--world", world.id, "inventory", "deploy", general.id],
+      layout: layout,
+      maximumOutputBytes: 32_768
+    )
+    XCTAssertEqual(first.exitStatus, 0, first.standardError)
+    XCTAssertTrue(first.standardOutput.contains("duplicate_parent:"), first.standardOutput)
+    XCTAssertFalse(first.standardOutput.contains("fork_parent:"), first.standardOutput)
+
+    let afterFirst = try InventoryStore(
+      url: layout.inventoryURL,
+      packageDirectory: layout.packagesDirectoryURL,
+      limits: .defaults,
+      runtimeRegistry: .installedCLI()
+    )
+    let forks = try afterFirst.forks(of: general.id, in: world.id)
+    XCTAssertEqual(forks.count, 1)
+    XCTAssertTrue(
+      first.standardOutput.contains("inventory_object_id: \(forks[0].id)"),
+      first.standardOutput
+    )
+
+    let second = await CommandExecutor.executeTranscript(
+      arguments: ["--world", world.id, "inventory", "deploy", general.id],
+      layout: layout,
+      maximumOutputBytes: 32_768
+    )
+    XCTAssertNotEqual(second.exitStatus, 0)
+    XCTAssertTrue(
+      (second.standardError + second.standardOutput).contains("already installed"),
+      second.standardError + second.standardOutput
+    )
+
+    let afterSecond = try InventoryStore(
+      url: layout.inventoryURL,
+      packageDirectory: layout.packagesDirectoryURL,
+      limits: .defaults,
+      runtimeRegistry: .installedCLI()
+    )
+    XCTAssertEqual(try afterSecond.forks(of: general.id, in: world.id).count, 1)
+  }
+
   func testGuidedAndOneShotArgumentsReachTheSameParser() throws {
     let globals = CommandGlobalOptions(
       configurationPath: "/tmp/config.json",
@@ -175,13 +411,12 @@ final class ConsoleTests: XCTestCase {
       worldID: String(repeating: "a", count: 32)
     )
     let fork = InteractiveCommandSubmission(
-      commandPath: "inventory fork",
+      commandPath: "inventory duplicate",
       values: [
         "inventory-id": [String(repeating: "b", count: 32)],
         "name": ["Project"],
-        "folder": ["projects/world-a"],
       ],
-      explicitFieldIDs: ["inventory-id", "name", "folder"],
+      explicitFieldIDs: ["inventory-id", "name"],
       globals: globals,
       stopsQueueOnError: false
     )
@@ -381,7 +616,7 @@ final class ConsoleTests: XCTestCase {
       ),
       .none
     )
-    XCTAssertEqual(completionState.selectedSuggestion, 1)
+    XCTAssertEqual(completionState.selectedSuggestion, 0)
     XCTAssertEqual(completionState.text, "a")
   }
 
@@ -426,6 +661,248 @@ final class ConsoleTests: XCTestCase {
       .none
     )
     XCTAssertEqual(rootPrompt.text, "ask me first")
+  }
+
+  func testSuggestionSeparatesCanonicalValueFromDisplayLabel() {
+    let suggestion = LineEditorSuggestion(
+      acceptedValue: "agent-0123456789abcdef",
+      displayLabel: "Sol",
+      summary: "agent")
+
+    XCTAssertEqual(suggestion.acceptedValue, "agent-0123456789abcdef")
+    XCTAssertEqual(suggestion.value, suggestion.acceptedValue)
+    XCTAssertEqual(suggestion.displayValue, "Sol")
+    XCTAssertEqual(suggestion.action, nil)
+  }
+
+  func testDownThenEnterAcceptsHighlightedKeepCurrentAction() {
+    let suggestions = [
+      LineEditorSuggestion.keepCurrent("8"),
+      LineEditorSuggestion(acceptedValue: "10", displayLabel: "ten"),
+    ]
+    var state = LineEditorState()
+
+    XCTAssertEqual(
+      state.apply(
+        .down,
+        suggestions: suggestions,
+        suggestionsVisible: true,
+        history: [],
+        maximumCharacters: 40),
+      .none)
+    XCTAssertEqual(state.selectedSuggestion, 0)
+    XCTAssertTrue(state.suggestionSelectionActive)
+    XCTAssertEqual(
+      state.apply(
+        .enter,
+        suggestions: suggestions,
+        suggestionsVisible: true,
+        history: [],
+        maximumCharacters: 40),
+      .submit)
+    XCTAssertEqual(
+      state.submissionValue(),
+      LineEditorSuggestionAction.keepCurrent.rawValue)
+  }
+
+  func testDownThenEnterAcceptsHighlightedSuggestionCanonicalValue() {
+    let suggestions = [
+      LineEditorSuggestion(acceptedValue: "10", displayLabel: "ten")
+    ]
+    var state = LineEditorState()
+
+    XCTAssertEqual(
+      state.apply(
+        .down,
+        suggestions: suggestions,
+        suggestionsVisible: true,
+        history: [],
+        maximumCharacters: 40),
+      .none)
+    XCTAssertEqual(state.selectedSuggestion, 0)
+    XCTAssertTrue(state.suggestionSelectionActive)
+    XCTAssertEqual(
+      state.apply(
+        .enter,
+        suggestions: suggestions,
+        suggestionsVisible: true,
+        history: [],
+        maximumCharacters: 40),
+      .submit)
+    XCTAssertEqual(state.submissionValue(), "10")
+  }
+
+  func testKeepCurrentSuggestionIsFirstAndNeverRevealsSecret() {
+    let visible = LineEditorSuggestion.keepCurrent("8")
+    XCTAssertEqual(visible.displayValue, "Keep current value")
+    XCTAssertEqual(visible.summary, "8")
+    XCTAssertEqual(
+      visible.action,
+      .keepCurrent)
+
+    let secret = LineEditorSuggestion.keepCurrent("super-secret", secret: true)
+    XCTAssertEqual(secret.displayValue, "Keep current value")
+    XCTAssertNil(secret.summary)
+    XCTAssertNotEqual(secret.acceptedValue, "super-secret")
+
+    var state = LineEditorState()
+    XCTAssertEqual(
+      state.apply(
+        .down,
+        suggestions: [visible],
+        suggestionsVisible: true,
+        history: [],
+        maximumCharacters: 40),
+      .none)
+    XCTAssertEqual(
+      state.apply(
+        .enter,
+        suggestions: [visible],
+        suggestionsVisible: true,
+        history: [],
+        maximumCharacters: 40),
+      .submit)
+    XCTAssertEqual(
+      state.submissionValue(),
+      LineEditorSuggestionAction.keepCurrent.rawValue)
+  }
+
+  func testTypedManagementOptionResolverKeepsMachineValueAndHydratesSiblings() throws {
+    let option = try ObjectManagementOption(
+      value: "inventory.source",
+      label: "Source object",
+      summary: "General · revision 4",
+      resolvedValues: [
+        "price": .string("8.00"),
+        "target-stock": .number(3),
+        "total-cap": .number(12),
+      ])
+    let request = try ObjectManagementOptionRequest(
+      worldID: "world-a",
+      objectID: "marketplace",
+      actionID: "stock-add",
+      fieldID: "source-object",
+      query: "source",
+      enteredValues: ["source-object": .string(option.value)])
+    let requestBox = ManagementOptionRequestBox()
+    let host = ObjectHumanHostService(
+      listGeneralObjects: { [] },
+      forkAndInstall: { request in
+        try ObjectForkAndInstallResult(
+          generalObjectID: request.generalObjectID,
+          forkedObjectID: "inventory.fork",
+          installedObjectID: "world.instance",
+          worldID: request.worldID)
+      },
+      resolveManagementOptions: { optionRequest in
+        requestBox.value = optionRequest
+        return [option]
+      })
+
+    XCTAssertEqual(try host.resolveManagementOptions(request), [option])
+    XCTAssertEqual(requestBox.value, request)
+    XCTAssertEqual(option.resolvedValues["price"], .string("8.00"))
+    XCTAssertEqual(option.resolvedValues["target-stock"], .number(3))
+  }
+
+  func testTypedManagementOptionPayloadRejectsUnknownKeysDeepValuesAndOversize() throws {
+    XCTAssertThrowsError(
+      try ObjectManagementOptionRequest(
+        worldID: "world-a",
+        objectID: "marketplace",
+        actionID: "stock-add",
+        fieldID: "source-object",
+        enteredValues: ["not a field": .string("value")])
+    ) { error in
+      XCTAssertEqual((error as? MikroKhorosError)?.issue.code, "object.management_options_invalid")
+    }
+
+    var nested: JSONValue = .string("leaf")
+    for _ in 0..<5 { nested = .array([nested]) }
+    XCTAssertThrowsError(
+      try ObjectManagementOption(
+        value: "source",
+        resolvedValues: ["metadata": nested])
+    ) { error in
+      XCTAssertEqual((error as? MikroKhorosError)?.issue.code, "object.management_options_invalid")
+    }
+
+    XCTAssertThrowsError(
+      try ObjectManagementOption(
+        value: String(repeating: "x", count: 257))
+    ) { error in
+      XCTAssertEqual((error as? MikroKhorosError)?.issue.code, "object.management_options_invalid")
+    }
+  }
+
+  func testCurrentValueContractIsDistinctFromDeclarationDefaultAndSupportsInheritance() {
+    let current = CommandFieldCurrentValue(
+      value: "8",
+      source: .stored,
+      generalValue: "6")
+    XCTAssertTrue(current.isPresent)
+    XCTAssertEqual(current.promptValue, "8")
+    XCTAssertTrue(current.hasGeneralValue)
+
+    let secret = CommandFieldCurrentValue(
+      value: "super-secret",
+      source: .stored,
+      isSecret: true,
+      generalValue: "general-secret",
+      generalValueIsSecret: true)
+    XCTAssertTrue(secret.isPresent)
+    XCTAssertNil(secret.value)
+    XCTAssertEqual(secret.promptValue, "set")
+    XCTAssertNil(secret.generalValue)
+
+    let field = CommandCatalog.definition(for: .agentProfileSet).fields.first {
+      $0.id == "working-directory"
+    }
+    XCTAssertEqual(field?.kind, .navigation)
+    XCTAssertEqual(field?.control, .navigation)
+  }
+
+  func testGuidedSubmissionCarriesSemanticFieldActionBesideLiteralValues() {
+    let submission = InteractiveCommandSubmission(
+      commandPath: "inventory configure",
+      values: ["inventory-id": ["object"]],
+      explicitFieldIDs: ["inventory-id", "field"],
+      fieldActions: ["field": .useFromGeneral],
+      globals: .init(),
+      stopsQueueOnError: false)
+
+    XCTAssertEqual(submission.values["field"], nil)
+    XCTAssertEqual(submission.fieldActions["field"], .useFromGeneral)
+    XCTAssertTrue(submission.explicitFieldIDs.contains("field"))
+  }
+
+  func testDefaultCurrentValueResolverReadsPersistedAgentSetting() throws {
+    let root = FileManager.default.temporaryDirectory
+      .appendingPathComponent("mikrokhoros-console-current-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    try MikroKhorosPathContext.$canonicalRootOverride.withValue(root) {
+      let agents = try AgentStore(maximumBytes: RuntimeLimits.defaults.maximumAgentStoreBytes)
+      let record = try agents.create(name: "Sol", maximumActionsPerResponse: 8)
+      try agents.save()
+      let field = try XCTUnwrap(
+        CommandCatalog.definition(for: .agentConfigure).fields.first {
+          $0.id == "max-actions"
+        })
+      let value = try InteractiveConsole.resolveDefaultCurrentValue(
+        definition: CommandCatalog.definition(for: .agentConfigure),
+        field: field,
+        enteredValues: ["agent-id": [record.id]],
+        context: CommandResolutionContext(
+          configuration: .defaults,
+          globals: .init(),
+          worldID: nil))
+
+      XCTAssertEqual(value?.value, "8")
+      XCTAssertEqual(value?.source, .stored)
+      XCTAssertEqual(value?.promptValue, "8")
+    }
   }
 
   func testTokenizerSupportsQuotedCompleteCommandsWithoutShellExpansion() throws {
@@ -518,7 +995,7 @@ final class ConsoleTests: XCTestCase {
       historyURL: directory.appendingPathComponent("history.json")
     )
 
-    XCTAssertEqual(status, 0)
+    XCTAssertEqual(status, 0, terminal.capturedOutput)
     XCTAssertEqual(terminal.beginCount, 1)
     XCTAssertGreaterThanOrEqual(terminal.endCount, 1)
     XCTAssertTrue(terminal.capturedOutput.contains("^C"))
@@ -758,6 +1235,7 @@ final class ConsoleTests: XCTestCase {
   func testOrdinaryErrorContinuesWithTheNextQueuedCommand() async throws {
     let directory = temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: directory) }
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     let previousProductHome = ProcessInfo.processInfo.environment["MIKROKHOROS_HOME"]
     setConsoleProductHome(directory.appendingPathComponent("home").path)
     defer { setConsoleProductHome(previousProductHome) }
@@ -780,7 +1258,7 @@ final class ConsoleTests: XCTestCase {
     }
     terminal.append(events(for: ":quit\n"))
     let status = await task.value
-    XCTAssertEqual(status, 0)
+    XCTAssertEqual(status, 0, terminal.capturedOutput)
     let output = terminal.capturedOutput
     XCTAssertTrue(output.contains("#1  unknown  error"))
     XCTAssertTrue(output.contains("#2  status  success"))
@@ -789,6 +1267,7 @@ final class ConsoleTests: XCTestCase {
   func testGracefulQuitDrainsAPausedQueue() async throws {
     let directory = temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: directory) }
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     let previousProductHome = ProcessInfo.processInfo.environment["MIKROKHOROS_HOME"]
     setConsoleProductHome(directory.appendingPathComponent("home").path)
     defer { setConsoleProductHome(previousProductHome) }
@@ -806,7 +1285,7 @@ final class ConsoleTests: XCTestCase {
     }
 
     let status = await task.value
-    XCTAssertEqual(status, 0)
+    XCTAssertEqual(status, 0, terminal.capturedOutput)
     XCTAssertTrue(terminal.capturedOutput.contains("#1  status  success"))
   }
 
@@ -851,6 +1330,7 @@ final class ConsoleTests: XCTestCase {
   func testBarrierPausesRetainsAndResumesFIFOQueue() async throws {
     let directory = temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: directory) }
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     let previousProductHome = ProcessInfo.processInfo.environment["MIKROKHOROS_HOME"]
     setConsoleProductHome(directory.appendingPathComponent("home").path)
     defer { setConsoleProductHome(previousProductHome) }
@@ -873,7 +1353,7 @@ final class ConsoleTests: XCTestCase {
     }
     terminal.append(events(for: ":queue\n:resume\n:quit\n"))
     let status = await task.value
-    XCTAssertEqual(status, 0)
+    XCTAssertEqual(status, 0, terminal.capturedOutput)
     let output = terminal.capturedOutput
     XCTAssertTrue(output.contains("barrier  #1"))
     XCTAssertTrue(output.contains("pending  #2"))

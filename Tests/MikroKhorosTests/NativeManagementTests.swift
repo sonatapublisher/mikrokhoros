@@ -35,7 +35,11 @@ final class NativeManagementTests: XCTestCase {
       ),
       runtimeRegistry: .installedCLI()
     )
-    let runtime = try testWorldRuntime(inventory: inventory)
+    let runtime = try WorldRuntime(
+      inventory: inventory,
+      treasuryAuthority: testTreasuryAuthorityState,
+      productRoot: root
+    )
     return Fixture(root: root, inventory: inventory, runtime: runtime)
   }
 
@@ -59,6 +63,73 @@ final class NativeManagementTests: XCTestCase {
     XCTAssertNotNil(try runtime.nativeManagementInterface(for: agent.wallet))
     let unregisteredWallet = try WalletObject()
     XCTAssertNil(try runtime.nativeManagementInterface(for: unregisteredWallet))
+  }
+
+  func testPublicNativeMutationRequiresAtomicBoundaryAndPersistsTogether() throws {
+    let fixture = try fixture()
+    defer { try? FileManager.default.removeItem(at: fixture.root) }
+    let runtime = fixture.runtime
+    let agent = try runtime.createAgent(name: "atomic-operator")
+    _ = try runtime.addAgent(agent)
+    let worldURL = fixture.root
+      .appendingPathComponent("worlds", isDirectory: true)
+      .appendingPathComponent("\(runtime.harness.world.hash).json", isDirectory: false)
+    try fixture.inventory.save(garbageCollectCredentials: false)
+    try WorldStore.save(runtime.document, to: worldURL)
+
+    XCTAssertThrowsError(
+      try runtime.runWorldManagementAction(
+        objectID: agent.wallet.hash,
+        actionID: "deposit",
+        inputs: ["2.00", "direct"]
+      )
+    ) { error in
+      XCTAssertEqual(
+        (error as? MikroKhorosError)?.issue.code,
+        "object.management_transaction_required"
+      )
+    }
+    XCTAssertThrowsError(
+      try runtime.runManagementAction(
+        "deposit",
+        inputs: ["2.00", "direct-provider"],
+        on: agent.wallet
+      )
+    ) { error in
+      XCTAssertEqual(
+        (error as? MikroKhorosError)?.issue.code,
+        "object.management_transaction_required"
+      )
+    }
+
+    let productLock = try ProductStateLock(root: fixture.root)
+    let result = try runtime.runWorldManagementActionAtomically(
+      objectID: agent.wallet.hash,
+      actionID: "deposit",
+      inputs: ["2.00", "atomic"],
+      whileHolding: productLock
+    )
+    XCTAssertEqual(result.objectValue?["wallet_id"], .string(agent.wallet.hash))
+
+    let reloadedInventory = try InventoryStore(
+      url: fixture.root.appendingPathComponent("inventory.json"),
+      packageDirectory: fixture.root.appendingPathComponent("packages", isDirectory: true),
+      credentialStore: FileCredentialStore(
+        directory: fixture.root.appendingPathComponent("credentials", isDirectory: true)
+      ),
+      runtimeRegistry: .installedCLI()
+    )
+    let reloaded = try WorldRuntime(
+      document: WorldStore.load(from: worldURL),
+      inventory: reloadedInventory,
+      treasuryAuthority: testTreasuryAuthorityState,
+      productRoot: fixture.root
+    )
+    let reloadedAgent = try XCTUnwrap(reloaded.harness.findAgent(agent.hash))
+    XCTAssertEqual(
+      try reloaded.creditService.balance(for: reloadedAgent.wallet.hash).decimalText,
+      try runtime.creditService.balance(for: agent.wallet.hash).decimalText
+    )
   }
 
   func testNativeWalletManagementActionsAndViewsCanMutateLedgerState() throws {
@@ -344,9 +415,10 @@ final class NativeManagementTests: XCTestCase {
     try runtime.harness.place(second, at: Coordinate(x: 30, y: 30))
     try runtime.setListener(true, objectQuery: item.hash)
 
-    // The later root contains the exact registered Wallet. Moving through the
-    // runtime also records the signed custody boundary, making the snapshot
-    // assertions cover the credit chain and operation journal.
+    // The later root contains the exact registered Wallet, which is a foreign
+    // descendant rather than material owned by this Inventory copy. Moving
+    // through the runtime also records the signed custody boundary, making the
+    // snapshot assertions cover the credit chain and operation journal.
     try runtime.moveWorldObject(
       objectID: agent.wallet.hash,
       to: second.hash,
@@ -364,7 +436,10 @@ final class NativeManagementTests: XCTestCase {
         recursive: true
       )
     ) { error in
-      XCTAssertEqual((error as? MikroKhorosError)?.issue.code, "inventory.copy_in_use")
+      XCTAssertEqual(
+        (error as? MikroKhorosError)?.issue.code,
+        "inventory.copy_foreign_descendant"
+      )
     }
 
     XCTAssertEqual(merchant.prices, pricesBefore)
