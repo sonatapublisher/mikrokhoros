@@ -134,6 +134,36 @@ final class ConsoleTests: XCTestCase {
     XCTAssertTrue(help.contains("Interactive: confirmation behavior"))
     XCTAssertTrue(help.contains("ask me first (false)"))
     XCTAssertTrue(help.contains("proceed without asking (true)"))
+
+    let template = try XCTUnwrap(definition.fields.first { $0.id == "template" })
+    XCTAssertEqual(template.defaultValue, nil)
+    XCTAssertEqual(template.interactiveAliases.displayValue(for: "empty"), "Empty")
+    XCTAssertEqual(template.interactiveAliases.canonicalValue(for: "Empty"), "empty")
+    XCTAssertEqual(
+      template.interactiveAliases.displayValue(for: "default-khoros"), "default-khoros")
+  }
+
+  func testWorldCreateOmittedTemplateRemainsBareAndEmptyIsExplicitChoice() throws {
+    let omitted = try CommandParser.parse(["world", "create"])
+    XCTAssertEqual(omitted.kind, .worldCreate)
+    XCTAssertNil(omitted.fieldValues["template"])
+
+    let explicitEmpty = try CommandParser.parse(
+      ["world", "create", "--template", "empty"]
+    )
+    XCTAssertEqual(explicitEmpty.fieldValues["template"], ["empty"])
+
+    let explicitChoice = InteractiveCommandSubmission(
+      commandPath: "world create",
+      values: ["template": ["empty"]],
+      explicitFieldIDs: ["template"],
+      globals: .init(),
+      stopsQueueOnError: false
+    )
+    XCTAssertEqual(
+      try CommandParser.arguments(for: explicitChoice),
+      ["world", "create", "--template", "empty"]
+    )
   }
 
   func testCanonicalSurfaceHidesImplementationCommandsAndTombstonesLegacyRoutes() throws {
@@ -251,18 +281,108 @@ final class ConsoleTests: XCTestCase {
     XCTAssertTrue(values.contains(world.id))
   }
 
+  func testInventoryDeployAcceptsAnOptionalContainerDestination() throws {
+    let definition = try XCTUnwrap(CommandCatalog.definition(for: .inventoryDeploy))
+    let destination = try XCTUnwrap(definition.fields.first { $0.id == "to" })
+    XCTAssertEqual(destination.completion, .worldObjectID)
+    XCTAssertEqual(destination.defaultValue, .literal("world"))
+    XCTAssertEqual(destination.kind, .objectSelector)
+    XCTAssertEqual(destination.control, .objectPicker)
+    XCTAssertEqual(destination.interactiveAliases.displayValue(for: "world"), "World")
+
+    let sourceID = String(repeating: "a", count: 32)
+    let containerID = String(repeating: "b", count: 32)
+    let parsed = try CommandParser.parse(
+      ["inventory", "deploy", sourceID, "--to", containerID]
+    )
+    XCTAssertEqual(parsed.kind, .inventoryDeploy)
+    XCTAssertEqual(parsed.fieldValues["to"], [containerID])
+  }
+
+  func testWorldObjectViewShowAcceptsRepeatedTypedInputContext() throws {
+    let definition = try XCTUnwrap(CommandCatalog.definition(for: .worldObjectViewShow))
+    let input = try XCTUnwrap(definition.fields.first { $0.id == "input" })
+    XCTAssertEqual(input.cardinality, .repeated)
+    XCTAssertEqual(input.cliSpelling, "--input <input>")
+    XCTAssertEqual(input.label, "view context")
+
+    let objectID = String(repeating: "a", count: 32)
+    let parsed = try CommandParser.parse([
+      "world", "object", "view", "show", objectID, "threads",
+      "--input", "agent=\"agent-id\"",
+      "--input", "unread=false",
+      "--input", "limit=0",
+      "--input", "filters=[]",
+      "--input", "metadata={\"scope\":\"world\"}",
+    ])
+
+    XCTAssertEqual(parsed.kind, .worldObjectViewShow)
+    XCTAssertEqual(
+      parsed.fieldValues["input"],
+      [
+        "agent=\"agent-id\"",
+        "unread=false",
+        "limit=0",
+        "filters=[]",
+        "metadata={\"scope\":\"world\"}",
+      ]
+    )
+  }
+
+  func testWorldObjectViewShowPassesTypedInputContextToTheRuntime() async throws {
+    let root = temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let layout = ProductLayout(canonicalRoot: root)
+    let world = try WorldCreationService(layout: layout).createBareWorld(name: "View Context")
+
+    let created = await CommandExecutor.executeTranscript(
+      arguments: ["agent", "create", "Sol"],
+      layout: layout,
+      maximumOutputBytes: 32_768
+    )
+    XCTAssertEqual(created.exitStatus, 0, created.standardError)
+    let added = await CommandExecutor.executeTranscript(
+      arguments: ["--world", world.id, "agent", "add", "Sol"],
+      layout: layout,
+      maximumOutputBytes: 32_768
+    )
+    XCTAssertEqual(added.exitStatus, 0, added.standardError)
+
+    let configuration = try ConfigurationStore.load(from: layout.configurationURL)
+    let agents = try AgentStore(
+      url: layout.agentURL,
+      maximumBytes: configuration.runtime.maximumAgentStoreBytes
+    )
+    let agent = try XCTUnwrap(agents.allAgents().first)
+    let view = await CommandExecutor.executeTranscript(
+      arguments: [
+        "--world", world.id,
+        "world", "object", "view", "show", agent.genesis.messenger, "threads",
+        "--input", "agent=\"\(agent.id)\"",
+        "--input", "unread=false",
+        "--input", "limit=0",
+      ],
+      layout: layout,
+      maximumOutputBytes: 32_768
+    )
+
+    XCTAssertEqual(view.exitStatus, 0, view.standardError)
+    XCTAssertTrue(view.standardOutput.contains("agent_id:"), view.standardOutput)
+    XCTAssertTrue(view.standardOutput.contains(agent.id), view.standardOutput)
+  }
+
   func testInventoryMoveRunsAgainstARealWorldAndPersistsTheScope() async throws {
     let root = temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
     let layout = ProductLayout(canonicalRoot: root)
     let world = try WorldCreationService(layout: layout).createBareWorld(name: "Move Target")
 
-    let installation = await CommandExecutor.executeTranscript(
-      arguments: ["inventory", "install", "builtin:paper"],
+    let bootstrap = await CommandExecutor.executeTranscript(
+      arguments: ["inventory", "list"],
       layout: layout,
       maximumOutputBytes: 32_768
     )
-    XCTAssertEqual(installation.exitStatus, 0, installation.standardError)
+    XCTAssertEqual(bootstrap.exitStatus, 0, bootstrap.standardError)
 
     let inventory = try InventoryStore(
       url: layout.inventoryURL,
@@ -306,12 +426,12 @@ final class ConsoleTests: XCTestCase {
     let layout = ProductLayout(canonicalRoot: root)
     let world = try WorldCreationService(layout: layout).createBareWorld(name: "Install Target")
 
-    let installation = await CommandExecutor.executeTranscript(
-      arguments: ["inventory", "install", "builtin:paper"],
+    let bootstrap = await CommandExecutor.executeTranscript(
+      arguments: ["inventory", "list"],
       layout: layout,
       maximumOutputBytes: 32_768
     )
-    XCTAssertEqual(installation.exitStatus, 0, installation.standardError)
+    XCTAssertEqual(bootstrap.exitStatus, 0, bootstrap.standardError)
 
     let inventory = try InventoryStore(
       url: layout.inventoryURL,
@@ -360,6 +480,120 @@ final class ConsoleTests: XCTestCase {
       runtimeRegistry: .installedCLI()
     )
     XCTAssertEqual(try afterSecond.forks(of: general.id, in: world.id).count, 1)
+  }
+
+  func testWorldObjectListUsesAuthoritativePathsForPlacedHeldNestedAndAttachedObjects()
+    async throws
+  {
+    let root = temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let layout = ProductLayout(canonicalRoot: root)
+    let world = try WorldCreationService(layout: layout).createBareWorld(name: "Object Locations")
+
+    let created = await CommandExecutor.executeTranscript(
+      arguments: ["agent", "create", "Sol"],
+      layout: layout,
+      maximumOutputBytes: 32_768
+    )
+    XCTAssertEqual(created.exitStatus, 0, created.standardError)
+
+    let added = await CommandExecutor.executeTranscript(
+      arguments: ["--world", world.id, "agent", "add", "Sol"],
+      layout: layout,
+      maximumOutputBytes: 32_768
+    )
+    XCTAssertEqual(added.exitStatus, 0, added.standardError)
+
+    let configuration = try ConfigurationStore.load(from: layout.configurationURL)
+    let agents = try AgentStore(
+      url: layout.agentURL,
+      maximumBytes: configuration.runtime.maximumAgentStoreBytes
+    )
+    let agent = try XCTUnwrap(agents.allAgents().first)
+    let inventory = try InventoryStore(
+      url: layout.inventoryURL,
+      packageDirectory: layout.packagesDirectoryURL,
+      limits: configuration.runtime,
+      runtimeRegistry: .installedCLI()
+    )
+    let paper = try XCTUnwrap(
+      inventory.generalObjects().first(where: { $0.packageID == FirstPartyPackageID.paper })
+    )
+
+    let deployed = await CommandExecutor.executeTranscript(
+      arguments: ["--world", world.id, "inventory", "deploy", paper.id],
+      layout: layout,
+      maximumOutputBytes: 32_768
+    )
+    XCTAssertEqual(deployed.exitStatus, 0, deployed.standardError)
+
+    let listed = await CommandExecutor.executeTranscript(
+      arguments: ["--world", world.id, "world", "object", "list"],
+      layout: layout,
+      maximumOutputBytes: 64_000
+    )
+    XCTAssertEqual(listed.exitStatus, 0, listed.standardError)
+    let output = listed.standardOutput
+    XCTAssertTrue(
+      output.contains("agent:\(agent.id):attachment:backpack"),
+      output
+    )
+    XCTAssertTrue(output.contains("agent:\(agent.id):holding:1"), output)
+    XCTAssertTrue(output.contains("world:\(world.id)/0,0#\(world.id)"), output)
+    XCTAssertTrue(output.contains(agent.genesis.messenger), output)
+    XCTAssertTrue(output.contains("messenger.object"), output)
+    XCTAssertFalse(output.contains("messager.object"), output)
+    XCTAssertFalse(output.contains("detached"), output)
+
+    let shown = await CommandExecutor.executeTranscript(
+      arguments: [
+        "--world", world.id, "world", "object", "show", agent.genesis.messenger,
+      ],
+      layout: layout,
+      maximumOutputBytes: 64_000
+    )
+    XCTAssertEqual(shown.exitStatus, 0, shown.standardError)
+    XCTAssertTrue(shown.standardOutput.contains("messenger.object"), shown.standardOutput)
+    XCTAssertFalse(shown.standardOutput.contains("messager.object"), shown.standardOutput)
+
+    let canonicalTypeFilter = await CommandExecutor.executeTranscript(
+      arguments: [
+        "--world", world.id, "world", "object", "list", "--type", "messenger.object",
+      ],
+      layout: layout,
+      maximumOutputBytes: 64_000
+    )
+    XCTAssertEqual(canonicalTypeFilter.exitStatus, 0, canonicalTypeFilter.standardError)
+    XCTAssertTrue(
+      canonicalTypeFilter.standardOutput.contains("messenger.object"),
+      canonicalTypeFilter.standardOutput
+    )
+    XCTAssertFalse(
+      canonicalTypeFilter.standardOutput.contains("messager.object"),
+      canonicalTypeFilter.standardOutput
+    )
+
+    let reloadedInventory = try InventoryStore(
+      url: layout.inventoryURL,
+      packageDirectory: layout.packagesDirectoryURL,
+      limits: .defaults,
+      runtimeRegistry: .installedCLI()
+    )
+    let messengerSource = try XCTUnwrap(
+      reloadedInventory.generalObjects().first {
+        $0.packageID == FirstPartyPackageID.messenger
+      }
+    )
+    let copies = await CommandExecutor.executeTranscript(
+      arguments: [
+        "--world", world.id, "inventory", "copies", "list", messengerSource.id,
+      ],
+      layout: layout,
+      maximumOutputBytes: 64_000
+    )
+    XCTAssertEqual(copies.exitStatus, 0, copies.standardError)
+    XCTAssertTrue(copies.standardOutput.contains("messenger.object"), copies.standardOutput)
+    XCTAssertFalse(copies.standardOutput.contains("messager.object"), copies.standardOutput)
   }
 
   func testGuidedAndOneShotArgumentsReachTheSameParser() throws {
@@ -735,6 +969,7 @@ final class ConsoleTests: XCTestCase {
   func testKeepCurrentSuggestionIsFirstAndNeverRevealsSecret() {
     let visible = LineEditorSuggestion.keepCurrent("8")
     XCTAssertEqual(visible.displayValue, "Keep current value")
+    XCTAssertEqual(visible.presentationValue, "Keep current value (8)")
     XCTAssertEqual(visible.summary, "8")
     XCTAssertEqual(
       visible.action,
@@ -742,6 +977,7 @@ final class ConsoleTests: XCTestCase {
 
     let secret = LineEditorSuggestion.keepCurrent("super-secret", secret: true)
     XCTAssertEqual(secret.displayValue, "Keep current value")
+    XCTAssertEqual(secret.presentationValue, "Keep current value")
     XCTAssertNil(secret.summary)
     XCTAssertNotEqual(secret.acceptedValue, "super-secret")
 
@@ -765,6 +1001,27 @@ final class ConsoleTests: XCTestCase {
     XCTAssertEqual(
       state.submissionValue(),
       LineEditorSuggestionAction.keepCurrent.rawValue)
+  }
+
+  func testExplicitEmptyCurrentValueSurvivesGuidedArgumentEncoding() throws {
+    let submission = InteractiveCommandSubmission(
+      commandPath: "agent profile set",
+      values: [
+        "agent-id": ["agent"],
+        "adapter": ["local-cli"],
+        "name": [""],
+      ],
+      explicitFieldIDs: ["agent-id", "adapter", "name"],
+      globals: .init(),
+      stopsQueueOnError: false
+    )
+
+    XCTAssertEqual(
+      try CommandParser.arguments(for: submission),
+      ["agent", "profile", "set", "agent", "--adapter", "local-cli", "--name", ""]
+    )
+    let parsed = try CommandParser.parse(try CommandParser.arguments(for: submission))
+    XCTAssertEqual(parsed.fieldValues["name"], [""])
   }
 
   func testTypedManagementOptionResolverKeepsMachineValueAndHydratesSiblings() throws {
@@ -860,6 +1117,14 @@ final class ConsoleTests: XCTestCase {
     }
     XCTAssertEqual(field?.kind, .navigation)
     XCTAssertEqual(field?.control, .navigation)
+  }
+
+  func testCurrentValuePresencePreservesZeroFalseAndEmptyList() {
+    for value in ["0", "false", "[]"] {
+      let current = CommandFieldCurrentValue(value: value, source: .stored)
+      XCTAssertTrue(current.isPresent, value)
+      XCTAssertEqual(current.promptValue, value)
+    }
   }
 
   func testGuidedSubmissionCarriesSemanticFieldActionBesideLiteralValues() {

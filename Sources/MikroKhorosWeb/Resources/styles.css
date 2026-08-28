@@ -617,6 +617,13 @@ body.is-resizing-sidebar * {
   outline-offset: -1px;
 }
 
+/* The exact-object index is a discoverable World utility, not another
+   navigation tree. It uses the same compact sidebar row as Inventory and
+   opens a bounded dialog for the full placed/nested/held/attached index. */
+.world-object-index-row[hidden] {
+  display: none;
+}
+
 .human-view-row {
   margin-bottom: 4px;
 }
@@ -833,6 +840,11 @@ body.is-resizing-sidebar * {
   right: 0;
   width: min(420px, calc(100vw - 36px));
   padding: 12px;
+}
+
+.notification-popover:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
 }
 
 .popover-header {
@@ -1896,6 +1908,138 @@ body.is-resizing-sidebar * {
 
 .agent-add-dialog {
   overflow: visible;
+}
+
+.template-create-dialog {
+  width: min(560px, calc(100vw - 32px));
+  max-height: min(760px, calc(100vh - 32px));
+  overflow: auto;
+}
+
+.template-create-dialog .compact-form {
+  margin-top: 18px;
+}
+
+.field-optional {
+  color: var(--text-tertiary);
+  font-family: var(--font-body);
+  font-size: 11px;
+  font-weight: 400;
+}
+
+.template-create-textarea {
+  min-height: 72px;
+  height: auto;
+  padding: 9px 10px;
+  resize: vertical;
+  line-height: 1.4;
+}
+
+.template-capture-preview {
+  display: grid;
+  gap: 10px;
+  margin-top: 8px;
+  padding: 12px;
+  background: rgba(248, 245, 241, 0.7);
+  border: 1px solid rgba(89, 79, 70, 0.08);
+  border-radius: 16px;
+  corner-shape: var(--smooth-corner);
+}
+
+.template-capture-preview-heading {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  justify-content: space-between;
+}
+
+.template-capture-preview-heading h2 {
+  margin: 0;
+  font-family: var(--font-interface);
+  font-size: 14px;
+  font-variation-settings: "ROND" 100, "wght" 620;
+}
+
+.template-capture-preview-state {
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.template-capture-counts {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.template-capture-count {
+  display: grid;
+  gap: 2px;
+  padding: 8px;
+  background: rgba(255, 255, 255, 0.62);
+  border-radius: 11px;
+  corner-shape: var(--smooth-corner);
+}
+
+.template-capture-count strong {
+  font-family: var(--font-interface);
+  font-size: 17px;
+  font-variation-settings: "ROND" 100, "wght" 650;
+}
+
+.template-capture-count span {
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.template-capture-list {
+  display: grid;
+  gap: 4px;
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.template-capture-list:empty {
+  display: none;
+}
+
+.template-capture-list h3 {
+  margin: 2px 0 0;
+  color: var(--text-primary);
+  font-family: var(--font-interface);
+  font-size: 11px;
+  font-variation-settings: "ROND" 100, "wght" 600;
+}
+
+.template-capture-list ul {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  padding-left: 16px;
+}
+
+.template-capture-list code {
+  font-family: var(--font-mono);
+  font-size: 10px;
+}
+
+.template-create-actions {
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.template-create-actions #templateCreatePreviewButton {
+  margin-left: auto;
+}
+
+@media (max-width: 560px) {
+  .template-create-actions #templateCreatePreviewButton {
+    margin-left: 0;
+  }
+
+  .template-capture-counts {
+    grid-template-columns: 1fr;
+  }
 }
 
 .form-menu-anchor {
@@ -3035,6 +3179,66 @@ body.is-resizing-sidebar * {
   gap: 6px;
 }
 
+/* Inventory uses the same soft-card language as the rest of the human
+   workspace.  These are buttons, so reset the platform button appearance
+   explicitly; otherwise Safari paints an unrelated grey button face. */
+.inventory-object-grid {
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+}
+
+.inventory-object-card {
+  display: grid;
+  grid-template-columns: 25px minmax(0, 1fr);
+  grid-template-rows: auto auto;
+  column-gap: 9px;
+  align-items: center;
+  min-height: 68px;
+  padding: 10px 12px;
+  appearance: none;
+  -webkit-appearance: none;
+  background: rgba(255, 255, 255, 0.3);
+  border: 0;
+  border-radius: 18px;
+  corner-shape: var(--smooth-corner);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.62);
+}
+
+.inventory-object-card:hover,
+.inventory-object-card:focus-visible,
+.inventory-object-card.is-selected {
+  background: rgba(228, 232, 255, 0.72);
+}
+
+.inventory-object-card:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.inventory-object-card > .native-chip-symbol {
+  grid-row: 1 / span 2;
+  width: 23px;
+  height: 23px;
+}
+
+.inventory-object-name,
+.inventory-object-subtitle {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.inventory-object-name {
+  font-family: var(--font-interface);
+  font-size: 13px;
+  font-variation-settings: "ROND" 100, "wght" 600;
+}
+
+.inventory-object-subtitle {
+  color: var(--text-tertiary);
+  font-size: 10px;
+}
+
 .native-holding,
 .native-lifecycle-card {
   display: grid;
@@ -3058,6 +3262,94 @@ body.is-resizing-sidebar * {
 .native-linked-card:hover,
 .native-linked-card:focus-visible {
   background: rgba(255, 255, 255, 0.58);
+}
+
+.object-index-list {
+  display: grid;
+  gap: 4px;
+  max-height: min(520px, 58vh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(98, 92, 85, 0.22) transparent;
+}
+
+.object-index-row {
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: center;
+  width: 100%;
+  min-height: 54px;
+  padding: 7px 9px;
+  color: var(--text-primary);
+  text-align: left;
+  background: rgba(255, 255, 255, 0.28);
+  border: 0;
+  border-radius: var(--row-radius);
+  corner-shape: var(--smooth-corner);
+  transition: background 120ms var(--ease-standard), filter 120ms var(--ease-standard);
+}
+
+.object-index-row:hover,
+.object-index-row:focus-visible {
+  background: rgba(255, 255, 255, 0.62);
+}
+
+.object-index-row .native-chip-symbol {
+  width: 24px;
+  height: 24px;
+}
+
+.object-index-row-copy {
+  display: grid;
+  min-width: 0;
+  gap: 2px;
+}
+
+.object-index-row-title,
+.object-index-row-meta,
+.object-index-row-path {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.object-index-row-title {
+  font-family: var(--font-interface);
+  font-size: 13px;
+  font-variation-settings: "ROND" 100, "wght" 600;
+}
+
+.object-index-row-meta,
+.object-index-row-path,
+.object-index-more {
+  color: var(--text-tertiary);
+  font-family: var(--font-body);
+  font-size: 11px;
+}
+
+.object-index-row-meta {
+  font-family: var(--font-mono);
+  font-size: 10px;
+}
+
+.object-index-row-path {
+  grid-column: 2 / -1;
+}
+
+.object-index-more {
+  justify-self: end;
+  white-space: nowrap;
+}
+
+.object-index-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: flex-end;
+  margin-top: 12px;
 }
 
 .native-holding-slot,
@@ -3171,6 +3463,148 @@ body.is-resizing-sidebar * {
   background: rgba(255, 255, 255, 0.22);
   border-radius: 20px;
   corner-shape: var(--smooth-corner);
+}
+
+/* A package may describe a human workspace (context, thread list, chat, or
+   any other bounded region) without asking this client to understand the
+   object's business domain. */
+.object-workspace-grid {
+  display: grid;
+  grid-template-columns: minmax(148px, 0.72fr) minmax(200px, 1fr) minmax(260px, 1.35fr);
+  gap: 8px;
+  min-width: 0;
+}
+
+.object-using-surface {
+  display: grid;
+  min-width: 0;
+  gap: 10px;
+}
+
+.object-workspace-region {
+  display: grid;
+  min-width: 0;
+  align-content: start;
+  gap: 8px;
+  padding: 12px;
+  background: rgba(255, 255, 255, 0.3);
+  border-radius: 18px;
+  corner-shape: var(--smooth-corner);
+}
+
+.object-workspace-region-header {
+  display: grid;
+  gap: 3px;
+}
+
+.object-workspace-region-header h3 {
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  font-family: var(--font-interface);
+  font-size: 13px;
+  font-variation-settings: "ROND" 100, "wght" 610;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.object-workspace-region-header p {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.object-workspace-items {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  max-height: 340px;
+  overflow-y: auto;
+}
+
+.object-workspace-item {
+  display: grid;
+  min-width: 0;
+  gap: 3px;
+  padding: 8px 9px;
+  color: var(--text-primary);
+  text-align: left;
+  appearance: none;
+  -webkit-appearance: none;
+  background: rgba(255, 255, 255, 0.3);
+  border: 0;
+  border-radius: 12px;
+  corner-shape: var(--smooth-corner);
+}
+
+.object-workspace-item:hover,
+.object-workspace-item:focus-visible,
+.object-workspace-item.is-selected {
+  background: rgba(228, 232, 255, 0.72);
+}
+
+.object-workspace-item:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.object-workspace-item-title,
+.object-workspace-item-detail,
+.object-workspace-item-time {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.object-workspace-item-title {
+  font-family: var(--font-interface);
+  font-size: 12px;
+  font-variation-settings: "ROND" 100, "wght" 585;
+  white-space: nowrap;
+}
+
+.object-workspace-item-detail {
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.object-workspace-item-time {
+  color: var(--text-tertiary);
+  font-size: 10px;
+}
+
+.object-workspace-empty {
+  margin: 4px 0;
+  color: var(--text-tertiary);
+  font-size: 11px;
+}
+
+.object-workspace-region-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.object-workspace-composer {
+  display: grid;
+  min-width: 0;
+  gap: 8px;
+  margin-top: 2px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(41, 38, 35, 0.08);
+}
+
+.object-workspace-composer .generated-field {
+  min-width: 0;
+  padding: 0;
+  background: transparent;
+}
+
+.object-workspace-composer .web-textarea {
+  min-height: 92px;
+  resize: vertical;
 }
 
 .object-interface-section {
@@ -3551,6 +3985,15 @@ body.is-resizing-sidebar * {
   background: rgba(255, 255, 255, 0.26);
   border-radius: 20px;
   corner-shape: var(--smooth-corner);
+}
+
+.template-domain-list {
+  margin-bottom: 8px;
+}
+
+.template-create-row {
+  color: var(--accent);
+  font-variation-settings: "ROND" 100, "wght" 585;
 }
 
 .template-overflow-anchor {
@@ -4304,6 +4747,26 @@ body.is-resizing-sidebar * {
   accent-color: var(--accent);
 }
 
+.operation-checkbox {
+  display: flex;
+  gap: 9px;
+  align-items: center;
+  min-height: 36px;
+  padding: 7px 10px;
+  color: var(--text-primary);
+  font-size: 12px;
+  background: rgba(255, 255, 255, 0.34);
+  border-radius: 12px;
+  corner-shape: var(--smooth-corner);
+}
+
+.operation-checkbox input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
 .operation-actions {
   display: flex;
   flex-wrap: wrap;
@@ -4656,6 +5119,10 @@ button.help-topic:focus-visible {
   .native-exact-metadata-grid,
   .management-definition,
   .management-contract-schemas {
+    grid-template-columns: 1fr;
+  }
+
+  .object-workspace-grid {
     grid-template-columns: 1fr;
   }
 

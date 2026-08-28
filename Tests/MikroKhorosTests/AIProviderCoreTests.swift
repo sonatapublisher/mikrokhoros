@@ -765,8 +765,7 @@ final class AIProviderCoreTests: XCTestCase {
     }
   }
 
-  func testSchemaSevenDecodesToEightWithEmptyContinuationsAndBoundedContinuationValidation() throws
-  {
+  func testSchemaSevenDecodesToNineWithEmptyContinuationsAndBoundedContinuationValidation() throws {
     var object = try XCTUnwrap(
       JSONSerialization.jsonObject(with: JSONEncoder().encode(WorldDocument())) as? [String: Any]
     )
@@ -774,7 +773,7 @@ final class AIProviderCoreTests: XCTestCase {
     object.removeValue(forKey: "providerContinuations")
     let legacy = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
     let migrated = try JSONDecoder().decode(WorldDocument.self, from: legacy)
-    XCTAssertEqual(migrated.schemaVersion, 8)
+    XCTAssertEqual(migrated.schemaVersion, WorldDocument.currentSchemaVersion)
     XCTAssertTrue(migrated.providerContinuations.isEmpty)
 
     XCTAssertThrowsError(
@@ -814,11 +813,14 @@ final class AIProviderCoreTests: XCTestCase {
     let migrated = try WorldStore.loadMigratingIfNeeded(
       from: worldURL, root: root
     )
-    XCTAssertEqual(migrated.schemaVersion, 8)
+    XCTAssertEqual(migrated.schemaVersion, WorldDocument.currentSchemaVersion)
     let durableObject = try XCTUnwrap(
       JSONSerialization.jsonObject(with: Data(contentsOf: worldURL)) as? [String: Any]
     )
-    XCTAssertEqual(durableObject["schemaVersion"] as? Int, 8)
+    XCTAssertEqual(
+      durableObject["schemaVersion"] as? Int,
+      WorldDocument.currentSchemaVersion
+    )
     XCTAssertNotNil(durableObject["providerContinuations"])
 
     try legacy.write(to: worldURL, options: .atomic)

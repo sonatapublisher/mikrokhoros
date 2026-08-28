@@ -70,6 +70,63 @@ final class MerchantSupplyTests: XCTestCase {
     return agent
   }
 
+  /// Legacy auto-restock fixtures still need the same immutable materialization
+  /// evidence as production objects.  This keeps the test focused on the
+  /// durable-world rejection instead of relying on a source-less constructor.
+  private func legacyAutoRestockShop() throws -> (
+    shop: MikroObject,
+    merchant: MerchantObject,
+    item: MikroObject
+  ) {
+    let packageHash = String(repeating: "a", count: 64)
+    let sourceID = InventoryIdentity.make()
+    func lineage() -> ObjectLineage {
+      let operationID = InventoryIdentity.make()
+      return ObjectLineage(
+        packageID: "legacy.shop.fixture",
+        packageVersion: "1.0.0",
+        packageHash: packageHash,
+        inventoryObjectID: sourceID,
+        inventoryRevision: 1,
+        deploymentID: operationID,
+        materializationOperationID: operationID,
+        materializationReason: .legacyMigration
+      )
+    }
+
+    let shop = try MikroObject(
+      typeName: "shop.object",
+      name: "Legacy Shop",
+      summary: "A legacy compatibility shop.",
+      origin: .package,
+      lineage: lineage(),
+      hash: InventoryIdentity.make()
+    )
+    try shop.addContainerCapability()
+    let item = try MikroObject(
+      typeName: "apple.object",
+      name: "apple",
+      summary: "A legacy compatibility item.",
+      durability: 3,
+      origin: .package,
+      lineage: lineage(),
+      hash: InventoryIdentity.make()
+    )
+    let merchant = try MerchantObject(
+      shopHash: shop.hash,
+      prices: [item.hash: Decimal(string: "2.00")!],
+      autoRestock: true,
+      origin: .package,
+      lineage: lineage(),
+      hash: InventoryIdentity.make()
+    )
+    try merchant.lock(authority: .system, owner: merchant.hash, reason: "merchant_anchor")
+    try shop.container!.place(merchant, at: .origin)
+    try item.lock(MerchantObject.shopInventoryLock(for: merchant.hash))
+    try shop.container!.place(item, at: Coordinate(x: 1, y: 0))
+    return (shop: shop, merchant: merchant, item: item)
+  }
+
   /// Removing a concrete item is a world mutation, not a test-only graph
   /// shortcut.  Keep the journal in sync so replay sees the same deletion
   /// before it replays later deployment events.
@@ -241,12 +298,8 @@ final class MerchantSupplyTests: XCTestCase {
     let buyer = try runtime.createAgent(name: "direct-buyer")
     _ = try runtime.addAgent(buyer)
     try runtime.deposit(try CreditAmount.parse("5"), to: buyer.wallet)
-    let item = try AppleObject(durability: 3)
-    let shop = try createShop(
-      name: "Legacy Shop",
-      inventory: [PricedObject(item, price: 2)],
-      autoRestock: true
-    )
+    let shop = try legacyAutoRestockShop()
+    let item = shop.item
     try runtime.harness.place(shop.shop)
 
     let balanceBefore = try runtime.creditService.balance(for: buyer.wallet.hash)

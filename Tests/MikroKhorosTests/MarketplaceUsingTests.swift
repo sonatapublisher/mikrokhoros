@@ -487,4 +487,45 @@ final class MarketplaceUsingTests: XCTestCase {
       "1.0.0"
     )
   }
+
+  func testBackpackSourceCannotBeInstalledOrStockedThroughHumanUsingHost() throws {
+    let fixture = try marketplaceFixture()
+    defer { try? FileManager.default.removeItem(at: fixture.root) }
+    _ = try fixture.inventory.ensureBuiltInSources()
+    let backpack = try XCTUnwrap(
+      fixture.inventory.generalObjects().first {
+        $0.packageID == FirstPartyPackageID.backpack
+      }
+    )
+    let worldURL =
+      fixture.root
+      .appendingPathComponent("worlds", isDirectory: true)
+      .appendingPathComponent(
+        "\(fixture.runtime.harness.world.hash).json",
+        isDirectory: false
+      )
+    try fixture.inventory.save(garbageCollectCredentials: false)
+    try WorldStore.save(fixture.runtime.document, to: worldURL)
+    let lock = try ProductStateLock(root: fixture.root)
+
+    XCTAssertThrowsError(
+      try fixture.runtime.runWorldManagementActionAtomically(
+        objectID: fixture.marketplace.hash,
+        actionID: "stock-add",
+        inputs: [backpack.id, "1", "0", "0"],
+        whileHolding: lock
+      )
+    ) { error in
+      XCTAssertEqual(
+        (error as? MikroKhorosError)?.issue.code,
+        "object.fixed_agent_attachment"
+      )
+    }
+    XCTAssertTrue(fixture.runtime.restockRules.isEmpty)
+    XCTAssertTrue(
+      fixture.inventory.generalObjects().contains(where: {
+        $0.id == backpack.id && !$0.deleted
+      })
+    )
+  }
 }

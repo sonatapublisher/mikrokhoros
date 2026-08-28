@@ -118,6 +118,22 @@ public struct WorldAgentSnapshot: Codable, Equatable, Sendable {
 
 public struct WorldObjectSnapshot: Codable, Equatable, Sendable {
   public let id: String
+  /// Exact reusable source and immutable definition-node provenance.  These
+  /// fields distinguish a concrete World instance from its Inventory source
+  /// without exposing package-installation UI or private state.
+  public let sourceID: String?
+  public let sourceRevision: Int?
+  public let definitionID: String?
+  /// Content hash of the verified definition artifact used to materialize
+  /// this exact instance.  The browser may display this as a stable lineage
+  /// identity; it must never be used as an authority shortcut.
+  public let definitionHash: String?
+  public let definitionNodeKey: String?
+  public let materializationOperationID: String?
+  /// A bounded, human-readable spelling of the immutable materialization
+  /// reason. Associated identity remains in the exact lineage and is not
+  /// interpreted by presentation clients.
+  public let materializationReason: String?
   public let name: String
   public let type: String
   public let summary: String
@@ -129,29 +145,102 @@ public struct WorldObjectSnapshot: Codable, Equatable, Sendable {
   /// Whether the exact object can be moved through the world-object move
   /// operation from its current structural location.
   public let canMove: Bool
+  /// Exact host authority for lifecycle-fixed attachments. This must not be
+  /// inferred from a generic inability to move or delete an anchored object.
+  public let fixedAttachment: Bool
+  public let attachmentRole: String?
+  public let canDrop: Bool
+  public let canDelete: Bool
+  public let deleteBlockReason: String?
+  public let pinEligible: Bool
+  public let locationKind: String
   public let path: String
   public let visual: WorldVisualIdentitySnapshot
 
   public init(
     id: String,
+    sourceID: String? = nil,
+    sourceRevision: Int? = nil,
+    definitionID: String? = nil,
+    definitionHash: String? = nil,
+    definitionNodeKey: String? = nil,
+    materializationOperationID: String? = nil,
+    materializationReason: String? = nil,
     name: String,
     type: String,
     summary: String,
     coordinate: WorldCoordinateSnapshot?,
     hasContainer: Bool,
     canMove: Bool,
+    fixedAttachment: Bool = false,
+    attachmentRole: String? = nil,
+    canDrop: Bool = false,
+    canDelete: Bool = true,
+    deleteBlockReason: String? = nil,
+    pinEligible: Bool = true,
+    locationKind: String = "space",
     path: String,
     visual: WorldVisualIdentitySnapshot
   ) {
     self.id = id
+    self.sourceID = sourceID
+    self.sourceRevision = sourceRevision
+    self.definitionID = definitionID
+    self.definitionHash = definitionHash
+    self.definitionNodeKey = definitionNodeKey
+    self.materializationOperationID = materializationOperationID
+    self.materializationReason = materializationReason
     self.name = name
     self.type = type
     self.summary = summary
     self.coordinate = coordinate
     self.hasContainer = hasContainer
     self.canMove = canMove
+    self.fixedAttachment = fixedAttachment
+    self.attachmentRole = attachmentRole
+    self.canDrop = canDrop
+    self.canDelete = canDelete
+    self.deleteBlockReason = deleteBlockReason
+    self.pinEligible = pinEligible
+    self.locationKind = locationKind
     self.path = path
     self.visual = visual
+  }
+}
+
+/// A cursor-paged exact-object index for one World.  The page is derived from
+/// the authoritative ``ObjectLocationIndex`` and therefore includes objects
+/// in world space, nested containers, agent holdings, and fixed attachments.
+/// `concreteObjectCount` is the complete count, not the current page length.
+public struct WorldObjectIndexPageSnapshot: Codable, Equatable, Sendable {
+  public let state: WorldProjectionState
+  public let message: String?
+  public let worldID: String?
+  public let objects: [WorldObjectSnapshot]
+  public let concreteObjectCount: Int
+  public let nextCursor: String?
+  public let availability: WebProjectionAvailability
+
+  private enum CodingKeys: String, CodingKey {
+    case state, message, worldID, objects, concreteObjectCount, nextCursor, availability
+  }
+
+  public init(
+    state: WorldProjectionState,
+    message: String? = nil,
+    worldID: String? = nil,
+    objects: [WorldObjectSnapshot] = [],
+    concreteObjectCount: Int = 0,
+    nextCursor: String? = nil,
+    availability: WebProjectionAvailability = .ready
+  ) {
+    self.state = state
+    self.message = message
+    self.worldID = worldID
+    self.objects = objects
+    self.concreteObjectCount = concreteObjectCount
+    self.nextCursor = nextCursor
+    self.availability = availability
   }
 }
 
@@ -318,7 +407,17 @@ public struct WorldPageSnapshot: Codable, Equatable, Sendable {
   /// selected map container, while this collection is the navigation surface
   /// for objects installed at the World level.
   public let usingObjects: [WorldObjectSnapshot]
+  /// Every exact concrete object reachable from the World object graph,
+  /// including nested objects, held objects, and fixed agent attachments.
+  /// This is deliberately distinct from both Inventory sources and the
+  /// selected-space occupancy in ``objects``.
+  public let objectIndex: [WorldObjectSnapshot]
   public let objects: [WorldObjectSnapshot]
+  /// The complete concrete-object count before the bounded projection is
+  /// applied. Clients can therefore say “Concrete objects” without confusing
+  /// this value with ``inventoryObjectCount`` or silently presenting a
+  /// truncated row count as the World total.
+  public let concreteObjectCount: Int
   public let notifications: [WorldNotificationSnapshot]
 
   /// Compatibility accessor for older clients.  It is intentionally derived
@@ -333,9 +432,9 @@ public struct WorldPageSnapshot: Codable, Equatable, Sendable {
 
   private enum CodingKeys: String, CodingKey {
     case state, message, worlds, currentWorldID, selectedWorldID, worldName
-    case container, focusedAgentID, primaryAgents, otherAgents, usingObjects, objects
+    case container, focusedAgentID, primaryAgents, otherAgents, usingObjects, objectIndex, objects
     case notifications, reports
-    case inventoryObjectCount, availability
+    case inventoryObjectCount, concreteObjectCount, availability
   }
 
   public init(
@@ -350,10 +449,12 @@ public struct WorldPageSnapshot: Codable, Equatable, Sendable {
     primaryAgents: [WorldAgentSnapshot] = [],
     otherAgents: [WorldAgentSnapshot] = [],
     usingObjects: [WorldObjectSnapshot] = [],
+    objectIndex: [WorldObjectSnapshot] = [],
     objects: [WorldObjectSnapshot] = [],
     notifications: [WorldNotificationSnapshot] = [],
     reports: [WorldNotificationSnapshot] = [],
     inventoryObjectCount: Int = 0,
+    concreteObjectCount: Int = 0,
     availability: WebProjectionAvailability = .ready
   ) {
     self.state = state
@@ -367,6 +468,7 @@ public struct WorldPageSnapshot: Codable, Equatable, Sendable {
     self.primaryAgents = primaryAgents
     self.otherAgents = otherAgents
     self.usingObjects = usingObjects
+    self.objectIndex = objectIndex
     self.objects = objects
     // New callers use `notifications`; old callers can still pass `reports`.
     // Prefer the canonical argument whenever it has content and otherwise
@@ -374,6 +476,7 @@ public struct WorldPageSnapshot: Codable, Equatable, Sendable {
     // initializer source-compatible without ever concatenating duplicates.
     self.notifications = notifications.isEmpty ? reports : notifications
     self.inventoryObjectCount = inventoryObjectCount
+    self.concreteObjectCount = concreteObjectCount
     self.availability = availability
   }
 
@@ -396,6 +499,11 @@ public struct WorldPageSnapshot: Codable, Equatable, Sendable {
         [WorldObjectSnapshot].self,
         forKey: .usingObjects
       ) ?? []
+    objectIndex =
+      try values.decodeIfPresent(
+        [WorldObjectSnapshot].self,
+        forKey: .objectIndex
+      ) ?? []
     objects = try values.decode([WorldObjectSnapshot].self, forKey: .objects)
     let hasCanonicalNotifications = values.contains(.notifications)
     notifications =
@@ -409,6 +517,9 @@ public struct WorldPageSnapshot: Codable, Equatable, Sendable {
         forKey: .reports
       ) ?? [])
     inventoryObjectCount = try values.decode(Int.self, forKey: .inventoryObjectCount)
+    concreteObjectCount =
+      try values.decodeIfPresent(Int.self, forKey: .concreteObjectCount)
+      ?? objectIndex.count
     availability =
       try values.decodeIfPresent(
         WebProjectionAvailability.self,
@@ -429,11 +540,13 @@ public struct WorldPageSnapshot: Codable, Equatable, Sendable {
     try values.encode(primaryAgents, forKey: .primaryAgents)
     try values.encode(otherAgents, forKey: .otherAgents)
     try values.encode(usingObjects, forKey: .usingObjects)
+    try values.encode(objectIndex, forKey: .objectIndex)
     try values.encode(objects, forKey: .objects)
     // Encode only the canonical key.  `reports` is accepted solely when
     // decoding legacy snapshots.
     try values.encode(notifications, forKey: .notifications)
     try values.encode(inventoryObjectCount, forKey: .inventoryObjectCount)
+    try values.encode(concreteObjectCount, forKey: .concreteObjectCount)
     try values.encode(availability, forKey: .availability)
   }
 
@@ -678,7 +791,7 @@ public final class WorldProjectionService: @unchecked Sendable {
     container: String? = nil,
     focus: String? = nil
   ) throws -> WorldPageSnapshot {
-    try withReadContext { context in
+    return try withReadContext { context in
       try snapshot(
         world: world ?? defaultWorldSelector,
         container: container,
@@ -890,6 +1003,150 @@ public final class WorldProjectionService: @unchecked Sendable {
     try objectSnapshot(world: world, object: object)
   }
 
+  /// Returns one deterministic cursor page of every exact object in a World.
+  /// The cursor is the last object ID returned by the previous page.  A
+  /// missing cursor object is tolerated by seeking to the first greater ID,
+  /// which lets a stored browser cursor survive deletion without duplicating
+  /// or exposing an unbounded response.
+  public func objectIndexSnapshot(
+    world exactWorldID: String,
+    cursor: String? = nil,
+    limit requestedLimit: Int = 128
+  ) throws -> WorldObjectIndexPageSnapshot {
+    guard InventoryIdentity.isValid(exactWorldID) else {
+      throw WorldProjectionError.invalidSelector
+    }
+    if let cursor, !InventoryIdentity.isValid(cursor) {
+      throw WorldProjectionError.invalidSelector
+    }
+    guard (1...Self.maximumObjectEntries).contains(requestedLimit) else {
+      throw WorldProjectionError.invalidSelector
+    }
+
+    return try withReadContext { context in
+      try objectIndexSnapshot(
+        world: exactWorldID,
+        cursor: cursor,
+        limit: requestedLimit,
+        readContext: context
+      )
+    }
+  }
+
+  /// Cursor-paged exact-object projection using an existing read transaction.
+  /// This is used by Web routes that already coordinate several reads under a
+  /// single ProductReadContext.
+  public func objectIndexSnapshot(
+    world exactWorldID: String,
+    cursor: String? = nil,
+    limit requestedLimit: Int = 128,
+    readContext: ProductReadContext
+  ) throws -> WorldObjectIndexPageSnapshot {
+    guard readContext.layout == layout else {
+      throw WebProjectionFailure.invalidRequiredState
+    }
+    guard InventoryIdentity.isValid(exactWorldID),
+      (1...Self.maximumObjectEntries).contains(requestedLimit),
+      cursor == nil || InventoryIdentity.isValid(cursor!)
+    else { throw WorldProjectionError.invalidSelector }
+
+    do {
+      let catalog = try readContext.catalog()
+      return try readContext.withCanonicalRoot {
+        guard let record = catalog.document.worlds.first(where: { $0.id == exactWorldID }) else {
+          throw WorldProjectionError.invalidSelector
+        }
+        let document = try readContext.worldDocument(worldID: record.id)
+        guard document.worldID == exactWorldID, document.credit != nil else {
+          throw WorldProjectionError.unavailable
+        }
+        let runtime = try readContext.worldRuntime(worldID: record.id)
+        let locationIndex = try makeObjectLocationIndex(runtime: runtime)
+        let records = locationIndex.records
+        let startIndex: Int
+        if let cursor {
+          startIndex = records.firstIndex(where: { $0.objectHash > cursor }) ?? records.count
+        } else {
+          startIndex = 0
+        }
+        let pageRecords = Array(records.dropFirst(startIndex).prefix(requestedLimit))
+        let page = try pageRecords.map { location -> WorldObjectSnapshot in
+          guard let object = runtime.harness.findObject(location.objectHash),
+            object !== runtime.harness.world
+          else { throw WorldProjectionError.unavailable }
+          return try makeObjectPageSnapshot(
+            object,
+            location: location,
+            runtime: runtime
+          )
+        }
+        let nextCursor: String?
+        if startIndex + page.count < records.count, let last = page.last {
+          nextCursor = last.id
+        } else {
+          nextCursor = nil
+        }
+        return WorldObjectIndexPageSnapshot(
+          state: .available,
+          worldID: exactWorldID,
+          objects: page,
+          concreteObjectCount: records.count,
+          nextCursor: nextCursor,
+          availability: .ready
+        )
+      }
+    } catch WorldProjectionError.invalidSelector {
+      throw WorldProjectionError.invalidSelector
+    } catch WorldProjectionError.unavailable {
+      return WorldObjectIndexPageSnapshot(
+        state: .unavailable,
+        message: WorldPageSnapshot.unavailableMessage,
+        worldID: exactWorldID,
+        availability: WebProjectionAvailability(
+          issues: [
+            WebProjectionIssue(
+              code: "world_object_index_unavailable",
+              scope: "world_object_index",
+              subjectID: exactWorldID
+            )
+          ]
+        )
+      )
+    } catch let error as WebProjectionFailure {
+      if propagateOperationalFailures { throw error }
+      return WorldObjectIndexPageSnapshot(
+        state: .unavailable,
+        message: WorldPageSnapshot.unavailableMessage,
+        worldID: exactWorldID,
+        availability: WebProjectionAvailability(
+          issues: [
+            WebProjectionIssue(
+              code: error == .productBusy ? "product_busy" : "world_object_index_unavailable",
+              scope: "world_object_index",
+              subjectID: exactWorldID
+            )
+          ]
+        )
+      )
+    } catch {
+      if propagateOperationalFailures { throw WebProjectionFailure.internalFailure }
+      return WorldObjectIndexPageSnapshot(
+        state: .unavailable,
+        message: WorldPageSnapshot.unavailableMessage,
+        worldID: exactWorldID,
+        availability: WebProjectionAvailability(
+          issues: [
+            WebProjectionIssue(
+              code: "world_object_index_unavailable",
+              scope: "world_object_index",
+              subjectID: exactWorldID
+            )
+          ]
+        )
+      )
+    }
+  }
+
   private func snapshot(
     world worldSelector: String?,
     container containerID: String?,
@@ -900,6 +1157,7 @@ public final class WorldProjectionService: @unchecked Sendable {
     do {
       let catalog = try readContext.catalog()
       let inventory = try readContext.inventoryStore()
+      let humanInventorySourceCount = inventory.humanInventoryObjects().count
       return try readContext.withCanonicalRoot {
         let worlds = Self.boundedWorldPickerEntries(
           catalog.allWorlds().map {
@@ -916,7 +1174,7 @@ public final class WorldProjectionService: @unchecked Sendable {
             message: WorldPageSnapshot.emptyMessage,
             worlds: worlds,
             currentWorldID: catalog.document.currentWorldID,
-            inventoryObjectCount: inventory.allInventoryObjects().count
+            inventoryObjectCount: humanInventorySourceCount
           )
         }
 
@@ -946,7 +1204,7 @@ public final class WorldProjectionService: @unchecked Sendable {
               message: WorldPageSnapshot.emptyMessage,
               worlds: worlds,
               currentWorldID: catalog.document.currentWorldID,
-              inventoryObjectCount: inventory.allInventoryObjects().count
+              inventoryObjectCount: humanInventorySourceCount
             )
           }
           record = current
@@ -965,7 +1223,7 @@ public final class WorldProjectionService: @unchecked Sendable {
             selectedWorldID: record.id,
             containerID: containerID,
             focusID: focusID,
-            inventoryObjectCount: inventory.allInventoryObjects().count
+            inventoryObjectCount: humanInventorySourceCount
           )
         } catch WorldProjectionError.invalidSelector {
           throw WorldProjectionError.invalidSelector
@@ -975,7 +1233,7 @@ public final class WorldProjectionService: @unchecked Sendable {
             currentWorldID: catalog.document.currentWorldID,
             selectedWorldID: record.id,
             worldName: record.name,
-            inventoryObjectCount: inventory.allInventoryObjects().count,
+            inventoryObjectCount: humanInventorySourceCount,
             issue: WebProjectionIssue(
               code: "world_unavailable",
               scope: "world",
@@ -990,7 +1248,7 @@ public final class WorldProjectionService: @unchecked Sendable {
               currentWorldID: catalog.document.currentWorldID,
               selectedWorldID: record.id,
               worldName: record.name,
-              inventoryObjectCount: inventory.allInventoryObjects().count,
+              inventoryObjectCount: humanInventorySourceCount,
               issue: WebProjectionIssue(
                 code: "world_not_initialized",
                 scope: "world",
@@ -1007,7 +1265,7 @@ public final class WorldProjectionService: @unchecked Sendable {
               currentWorldID: catalog.document.currentWorldID,
               selectedWorldID: record.id,
               worldName: record.name,
-              inventoryObjectCount: inventory.allInventoryObjects().count,
+              inventoryObjectCount: humanInventorySourceCount,
               issue: WebProjectionIssue(
                 code: "world_document_unavailable",
                 scope: "world",
@@ -1021,7 +1279,7 @@ public final class WorldProjectionService: @unchecked Sendable {
               currentWorldID: catalog.document.currentWorldID,
               selectedWorldID: record.id,
               worldName: record.name,
-              inventoryObjectCount: inventory.allInventoryObjects().count,
+              inventoryObjectCount: humanInventorySourceCount,
               issue: WebProjectionIssue(
                 code: "world_projection_unavailable",
                 scope: "world",
@@ -1036,7 +1294,7 @@ public final class WorldProjectionService: @unchecked Sendable {
             currentWorldID: catalog.document.currentWorldID,
             selectedWorldID: record.id,
             worldName: record.name,
-            inventoryObjectCount: inventory.allInventoryObjects().count,
+            inventoryObjectCount: humanInventorySourceCount,
             issue: WebProjectionIssue(
               code: "world_projection_unavailable",
               scope: "world",
@@ -1246,6 +1504,33 @@ public final class WorldProjectionService: @unchecked Sendable {
         return nil
       }
     }
+    // The universal index is derived from the authoritative structural graph,
+    // not from Inventory records and not from the selected map container.  It
+    // therefore keeps exact identities visible while an object moves between
+    // a World space, a nested container, an agent holding, or a fixed
+    // attachment such as the Backpack.
+    let locationIndex = try makeObjectLocationIndex(runtime: runtime)
+    let concreteObjectCount = locationIndex.records.count
+    let indexedObjectDTO = locationIndex.records.prefix(Self.maximumObjectEntries).compactMap {
+      location -> WorldObjectSnapshot? in
+      do {
+        guard let object = runtime.harness.findObject(location.objectHash),
+          object !== runtime.harness.world
+        else { throw WorldProjectionError.unavailable }
+        return try makeObjectPageSnapshot(
+          object,
+          location: location,
+          runtime: runtime
+        )
+      } catch {
+        recordIssue(
+          code: "object_index_entry_unavailable",
+          scope: "world_object_index",
+          subjectID: location.objectHash
+        )
+        return nil
+      }
+    }
     let notifications = projectedNotifications(runtime, recordIssue: recordIssue)
     return WorldPageSnapshot(
       state: .available,
@@ -1258,9 +1543,11 @@ public final class WorldProjectionService: @unchecked Sendable {
       primaryAgents: primaryDTO,
       otherAgents: Self.boundedOtherAgentEntries(otherDTO),
       usingObjects: Array(usingObjectDTO),
+      objectIndex: Array(indexedObjectDTO),
       objects: Self.boundedObjectEntries(objectDTO),
       notifications: notifications,
       inventoryObjectCount: inventoryObjectCount,
+      concreteObjectCount: concreteObjectCount,
       availability: WebProjectionAvailability(issues: issues)
     )
   }
@@ -1379,14 +1666,27 @@ public final class WorldProjectionService: @unchecked Sendable {
     coordinate: Coordinate,
     runtime: WorldRuntime
   ) throws -> WorldObjectSnapshot {
-    WorldObjectSnapshot(
+    let lineage = try visibleLineage(for: object, runtime: runtime)
+    return WorldObjectSnapshot(
       id: object.hash,
-      name: object.name,
+      sourceID: lineage?.inventoryObjectID,
+      sourceRevision: lineage?.inventoryRevision,
+      definitionID: lineage?.definitionID,
+      definitionHash: lineage?.packageHash,
+      definitionNodeKey: lineage?.definitionNodeKey,
+      materializationOperationID: lineage?.materializationOperationID,
+      materializationReason: lineage.map {
+        materializationReasonDescription($0.materializationReason)
+      },
+      name: humanObjectName(object, lineage: lineage),
       type: object.typeName,
       summary: object.summary,
       coordinate: WorldCoordinateSnapshot(coordinate),
       hasContainer: object.container != nil,
       canMove: !(object is AnchoredWorldObject),
+      canDelete: !(object is AnchoredWorldObject),
+      deleteBlockReason: object is AnchoredWorldObject ? "protected anchored object" : nil,
+      locationKind: parent.owner === runtime.harness.world ? "world-space" : "container-space",
       path: objectPath(object, parent: parent, coordinate: coordinate, runtime: runtime),
       visual: try StableVisualIdentity.snapshot(for: object.hash)
     )
@@ -1396,14 +1696,29 @@ public final class WorldProjectionService: @unchecked Sendable {
     _ object: MikroObject,
     runtime: WorldRuntime
   ) throws -> WorldObjectSnapshot {
-    WorldObjectSnapshot(
+    let lineage = try visibleLineage(for: object, runtime: runtime)
+    return WorldObjectSnapshot(
       id: object.hash,
-      name: object.name,
+      sourceID: lineage?.inventoryObjectID,
+      sourceRevision: lineage?.inventoryRevision,
+      definitionID: lineage?.definitionID,
+      definitionHash: lineage?.packageHash,
+      definitionNodeKey: lineage?.definitionNodeKey,
+      materializationOperationID: lineage?.materializationOperationID,
+      materializationReason: lineage.map {
+        materializationReasonDescription($0.materializationReason)
+      },
+      name: humanObjectName(object, lineage: lineage),
       type: object.typeName,
       summary: object.summary,
       coordinate: object.coordinate.map(WorldCoordinateSnapshot.init),
       hasContainer: object.container != nil,
       canMove: !(object is AnchoredWorldObject),
+      canDelete: !(object is AnchoredWorldObject),
+      deleteBlockReason: object is AnchoredWorldObject ? "protected anchored object" : nil,
+      locationKind: object.parentSpace?.owner === runtime.harness.world
+        ? "world-space"
+        : "container-space",
       path: objectPath(object, runtime: runtime),
       visual: try StableVisualIdentity.snapshot(for: object.hash)
     )
@@ -1417,6 +1732,7 @@ public final class WorldProjectionService: @unchecked Sendable {
     location: AgentLocationRecord,
     runtime: WorldRuntime
   ) throws -> WorldObjectSnapshot {
+    let lineage = try visibleLineage(for: object, runtime: runtime)
     let coordinate = object.coordinate.map(WorldCoordinateSnapshot.init)
     let path: String
     if location.owner != nil {
@@ -1429,17 +1745,104 @@ public final class WorldProjectionService: @unchecked Sendable {
     } else {
       path = location.locationPath.description
     }
+    let attachmentRole = fixedAttachmentRole(
+      object,
+      location: location,
+      runtime: runtime
+    )
+    let fixedAttachment = attachmentRole != nil
+    let anchored = object is AnchoredWorldObject
+    let locationKind: String
+    if fixedAttachment {
+      locationKind = "attachment"
+    } else if location.owner?.holding != nil {
+      locationKind = "holding"
+    } else if location.owner != nil {
+      locationKind = "agent-container"
+    } else if object.parentSpace?.owner === runtime.harness.world {
+      locationKind = "world-space"
+    } else {
+      locationKind = "container-space"
+    }
     return WorldObjectSnapshot(
       id: object.hash,
-      name: object.name,
+      sourceID: lineage?.inventoryObjectID,
+      sourceRevision: lineage?.inventoryRevision,
+      definitionID: lineage?.definitionID,
+      definitionHash: lineage?.packageHash,
+      definitionNodeKey: lineage?.definitionNodeKey,
+      materializationOperationID: lineage?.materializationOperationID,
+      materializationReason: lineage.map {
+        materializationReasonDescription($0.materializationReason)
+      },
+      name: humanObjectName(object, lineage: lineage),
       type: object.typeName,
       summary: object.summary,
       coordinate: coordinate,
       hasContainer: object.container != nil,
       canMove: canMove(object, location: location),
+      fixedAttachment: fixedAttachment,
+      attachmentRole: attachmentRole,
+      canDrop: !fixedAttachment && location.owner?.holding != nil,
+      canDelete: !fixedAttachment && !anchored,
+      deleteBlockReason: fixedAttachment
+        ? "The Backpack is a fixed agent attachment. Use backpack open or backpack close."
+        : anchored ? "protected anchored object" : nil,
+      pinEligible: true,
+      locationKind: locationKind,
       path: path,
       visual: try StableVisualIdentity.snapshot(for: object.hash)
     )
+  }
+
+  /// Schema 9 has no source-less visible concrete objects.  Legacy schema 7/8
+  /// projections retain their optional compatibility fields, but a migrated
+  /// schema-9 graph fails closed instead of emitting a row that a client could
+  /// mistake for a valid object.
+  private func visibleLineage(
+    for object: MikroObject,
+    runtime: WorldRuntime
+  ) throws -> ObjectLineage? {
+    guard let lineage = object.lineage else {
+      if runtime.document.schemaVersion >= WorldDocument.currentSchemaVersion {
+        throw WorldProjectionError.unavailable
+      }
+      return nil
+    }
+    return lineage
+  }
+
+  /// Canonical human title for a concrete object. Persisted native runtime
+  /// names retain legacy spellings such as `messager`; human projections use
+  /// the verified first-party definition graph instead of leaking those
+  /// compatibility details.
+  private func humanObjectName(
+    _ object: MikroObject,
+    lineage: ObjectLineage?
+  ) -> String {
+    guard let lineage,
+      FirstPartyPackageID.all.contains(lineage.packageID),
+      let manifest = try? FirstPartyPackageCatalog.manifest(named: lineage.packageID)
+    else { return object.name }
+    if lineage.definitionNodeKey == "root" { return manifest.displayName }
+    guard let owned = manifest.ownedObjects.first(where: { $0.id == lineage.definitionNodeKey })
+    else { return object.name }
+    let name = owned.object.name
+    guard let first = name.first else { return object.name }
+    return first.uppercased() + name.dropFirst()
+  }
+
+  private func materializationReasonDescription(_ reason: MaterializationReason) -> String {
+    switch reason {
+    case .deployment: return "deployment"
+    case .humanInstall: return "human_install"
+    case .explicitDuplicate: return "explicit_duplicate"
+    case .agentProvisioning: return "agent_provisioning"
+    case .template: return "template"
+    case .restock: return "restock"
+    case .objectOperation: return "object_operation"
+    case .legacyMigration: return "legacy_migration"
+    }
   }
 
   private func makeObjectLocationIndex(runtime: WorldRuntime) throws -> ObjectLocationIndex {
@@ -1460,6 +1863,17 @@ public final class WorldProjectionService: @unchecked Sendable {
     guard !(object is AnchoredWorldObject) else { return false }
     if object.parentSpace != nil && object.coordinate != nil { return true }
     return location.owner?.holding != nil
+  }
+
+  private func fixedAttachmentRole(
+    _ object: MikroObject,
+    location: AgentLocationRecord,
+    runtime: WorldRuntime
+  ) -> String? {
+    guard location.owner?.holding == nil,
+      runtime.harness.agents.contains(where: { $0.backpack === object })
+    else { return nil }
+    return "backpack"
   }
 
   /// Adapts the world runtime's object interface into the same bounded,
@@ -1524,6 +1938,13 @@ public final class WorldProjectionService: @unchecked Sendable {
         "inventory_object_id": .string(objectLineage.inventoryObjectID),
         "inventory_revision": .number(Double(objectLineage.inventoryRevision)),
         "deployment_id": .string(objectLineage.deploymentID),
+        "definition_id": .string(objectLineage.definitionID),
+        "definition_hash": .string(objectLineage.packageHash),
+        "definition_node_key": .string(objectLineage.definitionNodeKey),
+        "materialization_operation_id": .string(objectLineage.materializationOperationID),
+        "materialization_reason": .string(
+          materializationReasonDescription(objectLineage.materializationReason)
+        ),
       ])
     } else {
       lineage = .null
@@ -1532,7 +1953,7 @@ public final class WorldProjectionService: @unchecked Sendable {
       "identity": .object([
         "object_id": .string(object.hash),
         "type": .string(String(object.typeName.prefix(256))),
-        "name": .string(String(object.name.prefix(256))),
+        "name": .string(String(humanObjectName(object, lineage: object.lineage).prefix(256))),
         "instance_revision": .number(Double(object.instanceRevision)),
       ]),
       "location": .object([

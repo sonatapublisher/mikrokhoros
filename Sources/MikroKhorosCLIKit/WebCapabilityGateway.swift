@@ -189,6 +189,8 @@ public enum CLIWebCapabilityRegistry {
       "Unavailable in the local browser because this command exposes an administrative source snapshot. Use the local CLI."
     case .inventoryMove:
       "Unavailable in the local browser because moving an Inventory object between scopes requires two confirmations and a five-second lock. Use the local CLI."
+    case .worldTemplateCreate:
+      "Unavailable in the local browser because template capture is a local CLI workflow until the Templates view provides its preview."
     default:
       nil
     }
@@ -346,7 +348,8 @@ public enum CLIWebCapabilityRegistry {
       .inventoryRestockCreate, .inventoryRestockList, .inventoryRestockShow,
       .inventoryRestockSet, .inventoryRestockRun, .inventoryRestockDelete:
       .inventory
-    case .worldTemplateList, .worldTemplateShow, .worldTemplateStatus, .worldTemplateApply:
+    case .worldTemplateList, .worldTemplateShow, .worldTemplateCreate, .worldTemplateStatus,
+      .worldTemplateApply:
       .templates
     case .libraryFetch, .libraryList, .worldList, .worldUse, .worldCreate, .worldRename,
       .worldDelete, .worldShow, .worldInspect, .worldExport, .worldObjectList,
@@ -403,6 +406,7 @@ public enum CLIWebCapabilityRegistry {
       .inventoryRestockSet, .inventoryRestockRun, .inventoryRestockDelete:
       "Restocking"
     case .worldTemplateList, .worldTemplateShow: "Template catalog"
+    case .worldTemplateCreate: "Template authoring"
     case .worldTemplateStatus, .worldTemplateApply: "World application"
     case .worldList, .worldUse, .worldCreate, .worldRename, .worldDelete: "World catalog"
     case .worldShow, .worldInspect, .worldExport: "State and journal"
@@ -422,7 +426,7 @@ public enum CLIWebCapabilityRegistry {
       .inventoryReportsList, .inventoryReportsShow, .inventoryReportsFollow,
       .inventoryRestockCreate, .inventoryRestockList, .inventoryRestockShow,
       .inventoryRestockSet, .inventoryRestockRun, .inventoryRestockDelete,
-      .worldTemplateStatus, .worldTemplateApply:
+      .worldTemplateCreate, .worldTemplateStatus, .worldTemplateApply:
       .explicitWorld
     case .agentRemove, .agentRetry, .agentShell:
       .assignmentDerived
@@ -497,7 +501,8 @@ public enum CLIWebCapabilityRegistry {
       .inventoryActionRun, .inventoryDeploy, .inventoryCopiesDelete,
       .inventoryListenEnable, .inventoryListenDisable, .inventoryRestockCreate,
       .inventoryRestockSet, .inventoryRestockRun, .inventoryRestockDelete,
-      .worldUse, .worldCreate, .worldRename, .worldDelete, .worldTemplateApply,
+      .worldUse, .worldCreate, .worldRename, .worldDelete, .worldTemplateCreate,
+      .worldTemplateApply,
       .worldObjectActionRun, .worldObjectMove, .dataReset:
       false
     }
@@ -1170,10 +1175,17 @@ public final class CLIWebCapabilityGateway: WebCapabilityServing,
     context: WebCapabilityContext,
     expectedProductStateFingerprint: String? = nil
   ) async -> WebCapabilityExecutionResult {
+    // A declared World view is a typed ObjectSDK projection. The browser
+    // presentation renderer consumes that exact JSON value; routing it through
+    // the CLI's human renderer would turn it into display text and destroy the
+    // structured boundary. Keep ordinary browser command transcripts human-
+    // readable, but preserve this projection as canonical JSON.
+    let outputMode: OutputMode =
+      request.definition.kind == .worldObjectViewShow ? .json : .human
     let globals = CommandGlobalOptions(
       configurationPath: context.layout.configurationURL.path,
       worldID: request.exactWorldID,
-      outputMode: .human,
+      outputMode: outputMode,
       colorMode: .never
     )
     let submission = InteractiveCommandSubmission(

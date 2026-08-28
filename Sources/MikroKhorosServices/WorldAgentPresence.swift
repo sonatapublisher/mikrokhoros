@@ -228,37 +228,134 @@ public final class WorldAgentPresenceService: @unchecked Sendable {
       throw WorldAgentPresenceError.alreadyPresent
     }
 
+    return try addAgent(
+      worldID: worldRecord.id,
+      agentID: source.id,
+      coordinate: coordinate,
+      autoAdapt: autoAdapt,
+      runtime: runtime,
+      agents: agents,
+      inventory: inventory,
+      worldURL: worldURL,
+      whileHolding: lock
+    )
+  }
+
+  /// Performs the same atomic agent placement using stores that the caller
+  /// already loaded while holding the product lock.  This is the composition
+  /// seam used by the CLI: it prevents a second lock acquisition while still
+  /// ensuring that World, Agent assignment, Inventory references, and the
+  /// recoverable transaction all go through one application operation.
+  public func addAgent(
+    worldID: String,
+    agentID: String,
+    coordinate: Coordinate,
+    autoAdapt: Bool,
+    runtime: WorldRuntime,
+    agents: AgentStore,
+    inventory: InventoryStore,
+    worldURL: URL,
+    whileHolding productLock: ProductStateLock
+  ) throws -> WorldAgentAdditionResult {
+    guard InventoryIdentity.isValid(worldID), InventoryIdentity.isValid(agentID) else {
+      throw WorldAgentPresenceError.invalidSelector
+    }
+    try productLock.validate(protecting: layout.canonicalRoot)
+    guard let runtimeInventory = runtime.inventory,
+      runtime.document.worldID == worldID,
+      runtime.harness.world.hash == worldID,
+      runtimeInventory === inventory
+    else {
+      throw WorldAgentPresenceError.unavailable
+    }
+    let expectedWorldURL = try layout.worldURL(for: worldID)
+      .resolvingSymlinksInPath().standardizedFileURL
+    guard worldURL.resolvingSymlinksInPath().standardizedFileURL == expectedWorldURL else {
+      throw MikroKhorosError.runtime(
+        "world.storage_mismatch",
+        "agent placement is not bound to the selected World file",
+        details: ["world_id": worldID]
+      )
+    }
+    guard
+      agents.url.resolvingSymlinksInPath().standardizedFileURL
+        == layout.agentURL.resolvingSymlinksInPath().standardizedFileURL,
+      inventory.url.resolvingSymlinksInPath().standardizedFileURL
+        == layout.inventoryURL.resolvingSymlinksInPath().standardizedFileURL
+    else {
+      throw MikroKhorosError.runtime(
+        "product.storage_mismatch",
+        "agent placement is not bound to the selected product stores"
+      )
+    }
+    guard let source = agents.document.agents.first(where: { $0.id == agentID }) else {
+      throw WorldAgentPresenceError.invalidSelector
+    }
+    if let assignment = source.worldAssignment, assignment.worldID != worldID {
+      throw WorldAgentPresenceError.assignedElsewhere
+    }
+    if runtime.harness.findAgent(source.id)?.isInWorld == true {
+      throw WorldAgentPresenceError.alreadyPresent
+    }
+
     let priorAgents = agents.document
     let priorInventory = inventory.document
-    let transaction = try ProductStateTransaction.begin(
+    let transaction = LegacyProductTransactionBoundary(
+      root: layout.canonicalRoot,
       targets: [agents.url, inventory.url, worldURL],
-      affectedWorldIDs: [worldRecord.id],
-      root: layout.canonicalRoot
+      affectedWorldIDs: [worldID]
     )
     do {
-      let agent = try runtime.registerAgent(source)
-      let placement = try runtime.addAgent(
-        agent,
-        at: coordinate,
-        autoAdapt: autoAdapt
-      )
-      _ = try agents.assign(source.id, toWorld: worldRecord.id)
-      try saveWorld(runtime, to: worldURL)
-      try agents.save()
-      try transaction.commit()
-      return WorldAgentAdditionResult(
-        worldID: worldRecord.id,
-        agentID: source.id,
-        name: source.name,
-        requested: WorldCoordinateSnapshot(placement.requested),
-        actual: WorldCoordinateSnapshot(placement.actual),
-        adapted: placement.adapted
-      )
-    } catch {
-      try? agents.restoreDocument(priorAgents, persist: false)
-      try? inventory.restoreDocument(priorInventory, persist: false)
-      try? transaction.rollback()
-      throw error
+      let result = try transaction.runLegacy {
+        let agent = try runtime.registerAgent(source)
+        let placement = try runtime.addAgent(
+          agent,
+          at: coordinate,
+          autoAdapt: autoAdapt
+        )
+        _ = try agents.assign(source.id, toWorld: worldID)
+        try saveWorld(runtime, to: worldURL)
+        try agents.save()
+        return WorldAgentAdditionResult(
+          worldID: worldID,
+          agentID: source.id,
+          name: source.name,
+          requested: WorldCoordinateSnapshot(placement.requested),
+          actual: WorldCoordinateSnapshot(placement.actual),
+          adapted: placement.adapted
+        )
+      }
+      return result
+    } catch let operationError {
+      // The transaction has already restored durable files.  Restore the
+      // caller's lock-confined repository snapshots as well; never hide a
+      // failure here because a stale in-memory assignment can overwrite the
+      // recovered files on the next command.
+      var recoveryErrors: [String] = []
+      do {
+        try agents.restoreDocument(priorAgents, persist: false)
+      } catch let error {
+        recoveryErrors.append("agents: " + String(describing: error))
+      }
+      do {
+        try inventory.restoreDocument(priorInventory, persist: false)
+      } catch let error {
+        recoveryErrors.append("inventory: " + String(describing: error))
+      }
+      if !recoveryErrors.isEmpty {
+        throw MikroKhorosError.runtime(
+          "product.transaction_recovery_required",
+          "agent placement failed and its in-memory product state could not be restored",
+          details: [
+            "operation_error": String(describing: operationError),
+            "recovery_error": recoveryErrors.joined(separator: "; "),
+          ],
+          suggestions: [
+            "run `khoros doctor` after restoring access to the affected product files"
+          ]
+        )
+      }
+      throw operationError
     }
   }
 

@@ -14,7 +14,10 @@
 
 import Foundation
 import MikroKhoros
+import MikroKhorosApplication
+import MikroKhorosDomain
 import MikroKhorosServices
+import MikroKhorosTemplates
 
 #if os(Windows)
   import WinSDK
@@ -76,12 +79,50 @@ private struct Arguments {
 }
 
 private enum CLI {
-  static func coordinate(_ source: String) throws -> Coordinate {
+  /// Human-facing output uses the canonical Messenger label.  The native
+  /// runtime still keeps decoding and persisted legacy `messager.object`
+  /// values intact, so this translation must stay at the presentation
+  /// boundary and never be applied to a stored object or manifest.
+  static func humanObjectType(_ typeName: String) -> String {
+    typeName == "messager.object" ? "messenger.object" : typeName
+  }
+
+  /// Translate the canonical human filter back to the native runtime alias.
+  /// This keeps `world object list --type messenger.object` useful while the
+  /// persisted/runtime type remains the legacy value during compatibility.
+  static func runtimeObjectType(_ typeName: String) -> String {
+    typeName == "messenger.object" ? "messager.object" : typeName
+  }
+
+  /// Apply the same narrow legacy-label translation to administrative and
+  /// management JSON projections.  Only an exact object `type` value is
+  /// changed; arbitrary strings and persisted/runtime payloads are untouched.
+  static func humanObjectProjection(_ value: JSONValue) -> JSONValue {
+    switch value {
+    case .array(let values):
+      return .array(values.map(humanObjectProjection))
+    case .object(let values):
+      var projected: [String: JSONValue] = [:]
+      for (key, value) in values {
+        let nested = humanObjectProjection(value)
+        if key == "type", case .string(let typeName) = nested {
+          projected[key] = .string(humanObjectType(typeName))
+        } else {
+          projected[key] = nested
+        }
+      }
+      return .object(projected)
+    case .string, .number, .bool, .null:
+      return value
+    }
+  }
+
+  static func coordinate(_ source: String) throws -> MikroKhoros.Coordinate {
     let parts = source.split(separator: ",", omittingEmptySubsequences: false)
     guard parts.count == 2, let x = Int(parts[0]), let y = Int(parts[1]) else {
       throw MikroKhorosError.command("coordinate must use x,y integer syntax")
     }
-    return Coordinate(x: x, y: y)
+    return MikroKhoros.Coordinate(x: x, y: y)
   }
 
   static func decimal(_ source: String, label: String) throws -> Decimal {
@@ -201,7 +242,9 @@ private enum CLI {
   ) {
     let slots = Array(
       [HoldingNumber.one, .two, .three, .four].map { index in
-        agent.holdings[index].map { scalar("\($0.typeName)#\($0.hash)") } ?? "null"
+        agent.holdings[index].map {
+          scalar("\(humanObjectType($0.typeName))#\($0.hash)")
+        } ?? "null"
       })
     return (
       slot1: slots[0],
@@ -448,7 +491,15 @@ extension CommandExecutor {
               configurationURL: configurationURL
             )
           )
-          try configurationCommand(&arguments, url: configurationURL)
+          try configurationCommand(
+            &arguments,
+            url: configurationURL,
+            productLock: stateLock,
+            layout: ProductLayout(
+              canonicalRoot: MikroKhorosPaths.root,
+              configurationURL: configurationURL
+            )
+          )
           withExtendedLifetime(stateLock) {}
           return 0
         case .dataReset:
@@ -478,6 +529,18 @@ extension CommandExecutor {
             configurationURL: configurationURL
           )
         )
+        // Bootstrap is an explicit product mutation owned by the
+        // application/service boundary.  Do it before opening the command's
+        // Inventory snapshot so a fresh or reset product always exposes the
+        // complete canonical General source catalog.  The service reuses the
+        // lock already held by this runner and protects Inventory plus every
+        // retained built-in artifact with one recoverable transaction.
+        try PersistentProductBootstrapService(
+          layout: ProductLayout(
+            canonicalRoot: MikroKhorosPaths.root,
+            configurationURL: configurationURL
+          )
+        ).bootstrap(whileHolding: acquiredStateLock!)
         let configuration = try ConfigurationStore.load(from: configurationURL)
         let agents = try AgentStore(
           maximumBytes: configuration.runtime.maximumAgentStoreBytes
@@ -495,8 +558,16 @@ extension CommandExecutor {
           worlds: worlds
         )
         if parsed.kind == .worldTemplateList || parsed.kind == .worldTemplateShow {
-          try worldTemplateCatalogCommand(&arguments)
-          withExtendedLifetime(stateLock) {}
+          let layout = ProductLayout(
+            canonicalRoot: MikroKhorosPaths.root,
+            configurationURL: configurationURL
+          )
+          // The persistent template service owns its own read lock. Release
+          // the startup lock before entering it so catalog reads cannot
+          // self-deadlock on the runner's already-loaded state.
+          stateLock = nil
+          acquiredStateLock = nil
+          try worldTemplateCatalogCommand(&arguments, layout: layout)
           return 0
         }
         if [.worldList, .worldUse, .worldRename, .worldDelete]
@@ -509,19 +580,31 @@ extension CommandExecutor {
             agents: agents,
             inventory: inventory,
             configuration: configuration,
-            treasuryAuthority: treasuryAuthority
+            treasuryAuthority: treasuryAuthority,
+            productLock: stateLock,
+            layout: ProductLayout(
+              canonicalRoot: MikroKhorosPaths.root,
+              configurationURL: configurationURL
+            )
           )
           withExtendedLifetime(stateLock) {}
           return 0
         }
         if parsed.kind == .worldCreate {
+          let layout = ProductLayout(
+            canonicalRoot: MikroKhorosPaths.root,
+            configurationURL: configurationURL
+          )
+          // WorldCreationService is the application boundary for both Empty
+          // and templated worlds. It acquires the canonical product lock and
+          // reloads authoritative stores itself, including user templates.
+          // Do not call it while retaining this runner-owned startup lock.
+          stateLock = nil
+          acquiredStateLock = nil
           try worldCreateCommand(
             &arguments,
             worldQuery: worldQuery,
-            layout: ProductLayout(
-              canonicalRoot: MikroKhorosPaths.root,
-              configurationURL: configurationURL
-            ),
+            layout: layout,
             worlds: worlds,
             configuration: configuration,
             inventory: inventory,
@@ -627,11 +710,21 @@ extension CommandExecutor {
             runtime: runtime
           )
         }
-        if followsNotifications || parsed.kind == .inventoryMove {
+        let usesWorldCellMutationService =
+          (parsed.kind == .inventoryDeploy
+            && isWorldRootInstall(parsed, runtime: runtime))
+          || (parsed.kind == .inventoryCopiesDelete
+            && isExactWorldCellDelete(parsed))
+        if followsNotifications || parsed.kind == .inventoryMove || usesWorldCellMutationService
+          || parsed.kind == .worldTemplateCreate
+        {
           // Inventory scope moves acquire the product lock themselves at the
-          // durable commit boundary. Release the runner's load lock before
-          // entering the command so a move with confirmations cannot deadlock
-          // while it waits for its own transaction lock.
+          // durable commit boundary. World-cell mutations use the same
+          // service-owned lock. Release the runner's load lock before
+          // entering those commands so a confirmation or transaction cannot
+          // deadlock while waiting for its own product lock. Container-target
+          // deployment and broad copy deletion retain the runner lock and use
+          // their legacy compatibility paths below.
           stateLock = nil
           acquiredStateLock = nil
         }
@@ -673,14 +766,26 @@ extension CommandExecutor {
             &arguments,
             runtime: runtime,
             agents: agents,
+            inventory: inventory,
             worldURL: concreteWorldURL,
-            worldQuery: worldQuery
+            worldQuery: worldQuery,
+            productLock: stateLock,
+            layout: ProductLayout(
+              canonicalRoot: MikroKhorosPaths.root,
+              configurationURL: configurationURL
+            )
           )
         case .agentShell:
           try shellCommand(
             &arguments,
             runtime: runtime,
+            inventory: inventory,
             worldURL: concreteWorldURL,
+            productLock: stateLock,
+            layout: ProductLayout(
+              canonicalRoot: MikroKhorosPaths.root,
+              configurationURL: configurationURL
+            ),
             presentation: PresentationEnvironment.resolve(
               globals: parsed.globals,
               configuration: configuration,
@@ -688,7 +793,16 @@ extension CommandExecutor {
             )
           )
         case .libraryFetch, .libraryList:
-          try await libraryCommand(&arguments, runtime: runtime, worldURL: concreteWorldURL)
+          try await libraryCommand(
+            &arguments,
+            runtime: runtime,
+            worldURL: concreteWorldURL,
+            productLock: stateLock,
+            layout: ProductLayout(
+              canonicalRoot: MikroKhorosPaths.root,
+              configurationURL: configurationURL
+            )
+          )
         case .inventoryInstall, .inventoryPackageList, .inventoryPackageShow,
           .inventoryPackageAvailable, .inventoryPackageRemove, .inventoryCreate,
           .inventoryFolderCreate, .inventoryFolderList, .inventoryFolderShow,
@@ -710,15 +824,33 @@ extension CommandExecutor {
             worldURL: concreteWorldURL,
             worldFilter: worldQuery,
             worlds: worlds,
-            treasuryAuthority: treasuryAuthority
+            treasuryAuthority: treasuryAuthority,
+            productLock: stateLock,
+            layout: ProductLayout(
+              canonicalRoot: MikroKhorosPaths.root,
+              configurationURL: configurationURL
+            )
+          )
+        case .worldTemplateCreate:
+          try worldTemplateCreateCommand(
+            &arguments,
+            runtime: runtime,
+            layout: ProductLayout(
+              canonicalRoot: MikroKhorosPaths.root,
+              configurationURL: configurationURL
+            )
           )
         case .worldTemplateStatus, .worldTemplateApply:
           try worldTemplateCommand(
             &arguments,
             inventory: inventory,
             runtime: runtime,
-            worldURL: concreteWorldURL,
-            worldQuery: worldQuery
+            worldQuery: worldQuery,
+            productLock: stateLock,
+            layout: ProductLayout(
+              canonicalRoot: MikroKhorosPaths.root,
+              configurationURL: configurationURL
+            )
           )
         case .worldShow, .worldInspect, .worldExport:
           try worldCommand(&arguments, runtime: runtime)
@@ -735,7 +867,11 @@ extension CommandExecutor {
             &arguments,
             inventory: inventory,
             runtime: runtime,
-            productLock: stateLock
+            productLock: stateLock,
+            layout: ProductLayout(
+              canonicalRoot: MikroKhorosPaths.root,
+              configurationURL: configurationURL
+            )
           )
         case .worldList, .worldUse, .worldCreate, .worldRename, .worldDelete,
           .worldTemplateList, .worldTemplateShow:
@@ -904,6 +1040,9 @@ extension CommandExecutor {
         destructive: destructive,
         confirmed: confirmed
       )
+      try PersistentProductBootstrapService(
+        layout: ProductLayout(canonicalRoot: MikroKhorosPaths.root)
+      ).bootstrap()
       printDataResetResult(result)
       return
     }
@@ -937,6 +1076,9 @@ extension CommandExecutor {
     }
 
     let result = try service.confirmSecond(token: challenge.token)
+    try PersistentProductBootstrapService(
+      layout: ProductLayout(canonicalRoot: MikroKhorosPaths.root)
+    ).bootstrap()
     printDataResetResult(result, removedEntryCount: preview.dataEntryCount)
   }
 
@@ -982,7 +1124,9 @@ extension CommandExecutor {
 
   private static func configurationCommand(
     _ arguments: inout Arguments,
-    url: URL
+    url: URL,
+    productLock: ProductStateLock,
+    layout: ProductLayout
   ) throws {
     let operation = arguments.pop() ?? "show"
     switch operation {
@@ -1009,7 +1153,13 @@ extension CommandExecutor {
       let value = try arguments.require("configuration value")
       try arguments.requireEmpty()
       let changed = try key.setting(value, in: ConfigurationStore.load(from: url))
-      try ConfigurationStore.save(changed, to: url)
+      try runApplicationMutation(
+        .configuration,
+        productLock: productLock,
+        layout: layout
+      ) {
+        try ConfigurationStore.save(changed, to: url)
+      }
       print("updated: \(CLI.scalar(key.path))")
       print("value: \(key.value(in: changed))")
       print("applies: next_invocation")
@@ -1022,7 +1172,13 @@ extension CommandExecutor {
       } else {
         changed = .defaults
       }
-      try ConfigurationStore.save(changed, to: url)
+      try runApplicationMutation(
+        .configuration,
+        productLock: productLock,
+        layout: layout
+      ) {
+        try ConfigurationStore.save(changed, to: url)
+      }
       if let key {
         print("reset: \(CLI.scalar(key.path))")
         print("value: \(key.value(in: changed))")
@@ -1326,30 +1482,235 @@ extension CommandExecutor {
   }
 
   private static func worldTemplateCatalogCommand(
-    _ arguments: inout Arguments
+    _ arguments: inout Arguments,
+    layout: ProductLayout
   ) throws {
     guard arguments.pop() == "template" else {
       throw MikroKhorosError.command("missing world template operation")
     }
     let operation = try arguments.require("world template operation")
-    let catalog = WorldTemplateCatalog.installedCLI()
+    let templateService = PersistentWorldTemplateProductService(layout: layout)
+    let choices = try templateService.choices(includeEmpty: false)
+    let legacyCatalog = WorldTemplateCatalog.installedCLI()
     switch operation {
     case "list":
       try arguments.requireEmpty()
       print("templates:")
-      for definition in catalog.definitions {
-        print("  - id: \(CLI.scalar(definition.id))")
-        print("    version: \(CLI.scalar(definition.version))")
-        print("    name: \(CLI.scalar(definition.displayName))")
-        print("    components: \(definition.components.count)")
+      for choice in choices {
+        print("  - id: \(CLI.scalar(choice.id.rawValue))")
+        print("    version: \(CLI.scalar(choice.version.description))")
+        print("    name: \(CLI.scalar(choice.displayName))")
+        print("    origin: \(CLI.scalar(choice.origin.rawValue))")
+        print("    default: \(choice.isDefault)")
+        print("    content_hash: \(choice.contentHash.map { CLI.scalar($0.rawValue) } ?? "null")")
+        if choice.origin == .builtIn,
+          let definition = try? legacyCatalog.resolve(choice.id.rawValue)
+        {
+          print("    components: \(definition.components.count)")
+        } else if choice.origin == .user,
+          case .user(let selectionID, let version, let contentHash) = choice.selection,
+          let version,
+          let contentHash,
+          let resolved = try? templateService.resolve(
+            .user(id: selectionID, version: version, contentHash: contentHash)
+          ),
+          case .user(let definition) = resolved
+        {
+          print("    sources: \(definition.sources.count)")
+          print("    nodes: \(definition.nodes.count)")
+        }
       }
     case "show":
-      let definition = try catalog.resolve(arguments.require("template id"))
+      let rawSelection = try arguments.require("template id")
       try arguments.requireEmpty()
-      printWorldTemplateDefinition(definition)
+      let selection = try resolveTemplateSelection(rawSelection, layout: layout)
+      switch try templateService.resolve(selection) {
+      case .empty:
+        print("template:")
+        print("  id: \"empty\"")
+        print("  origin: \"built-in\"")
+        print("  version: \"1.0.0\"")
+        print("  components: 0")
+      case .builtIn(let descriptor):
+        if let definition = try? legacyCatalog.resolve(descriptor.id.rawValue) {
+          printWorldTemplateDefinition(definition)
+        } else {
+          print("template:")
+          print("  id: \(CLI.scalar(descriptor.id.rawValue))")
+          print("  version: \(CLI.scalar(descriptor.version.description))")
+          print("  name: \(CLI.scalar(descriptor.displayName))")
+          print("  summary: \(CLI.scalar(descriptor.summary))")
+          print("  origin: \"built-in\"")
+          let contentHash = descriptor.contentHash.map { CLI.scalar($0.rawValue) } ?? "null"
+          print("  content_hash: \(contentHash)")
+        }
+      case .user(let definition):
+        printUserWorldTemplateDefinition(definition)
+      }
     default:
       throw MikroKhorosError.command("unknown world template operation '\(operation)'")
     }
+  }
+
+  /// Resolves the exact human selector emitted by template completion. A
+  /// user template token includes `id@version#contentHash`; accepting a bare
+  /// user ID is still convenient, but it is immediately resolved to the
+  /// current version and hash before any world mutation is attempted.
+  private static func resolveTemplateSelection(
+    _ rawValue: String,
+    layout: ProductLayout
+  ) throws -> MikroKhorosTemplates.WorldTemplateSelection {
+    let raw = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !raw.isEmpty else {
+      throw MikroKhorosError.command("template selection cannot be empty")
+    }
+    if raw.caseInsensitiveCompare("empty") == .orderedSame {
+      return .empty
+    }
+
+    let service = PersistentWorldTemplateProductService(layout: layout)
+    let choices = try service.choices(includeEmpty: true)
+    if let exact = choices.first(where: {
+      $0.id.rawValue == raw || $0.displayName.caseInsensitiveCompare(raw) == .orderedSame
+    }) {
+      return exact.selection
+    }
+
+    guard let hashSeparator = raw.lastIndex(of: "#"),
+      hashSeparator < raw.endIndex,
+      let versionSeparator = raw[..<hashSeparator].lastIndex(of: "@"),
+      versionSeparator > raw.startIndex
+    else {
+      throw MikroKhorosError.runtime(
+        "world_template.not_found",
+        "the selected world template does not exist",
+        details: ["template": raw],
+        suggestions: ["run `world template list` to see available templates"]
+      )
+    }
+    let id = String(raw[..<versionSeparator])
+    let versionStart = raw.index(after: versionSeparator)
+    let version = String(raw[versionStart..<hashSeparator])
+    let hashStart = raw.index(after: hashSeparator)
+    let contentHash = String(raw[hashStart...])
+    guard !id.isEmpty, !version.isEmpty, !contentHash.isEmpty else {
+      throw MikroKhorosError.command("user template selection must be id@version#content-hash")
+    }
+    let selection = MikroKhorosTemplates.WorldTemplateSelection.user(
+      id: MikroKhorosDomain.TemplateID(id),
+      version: MikroKhorosDomain.SemanticVersion(version),
+      contentHash: MikroKhorosDomain.ContentHash(contentHash)
+    )
+    _ = try service.resolve(selection)
+    return selection
+  }
+
+  private static func printUserWorldTemplateDefinition(
+    _ definition: UserWorldTemplateDefinition
+  ) {
+    print("template:")
+    print("  id: \(CLI.scalar(definition.id.rawValue))")
+    print("  version: \(CLI.scalar(definition.version.description))")
+    print("  name: \(CLI.scalar(definition.displayName))")
+    print("  summary: \(CLI.scalar(definition.summary))")
+    print("  origin: \"user\"")
+    print("  content_hash: \(CLI.scalar(definition.contentHash.rawValue))")
+    print(
+      "  captured_from_world: \(definition.capturedFromWorldID.map { CLI.scalar($0.rawValue) } ?? "null")"
+    )
+    print("  sources: \(definition.sources.count)")
+    print("  nodes: \(definition.nodes.count)")
+  }
+
+  private static func printUserTemplateCapturePreview(
+    _ preview: UserWorldTemplateCreationPreview
+  ) {
+    let capture = preview.capture
+    print("template_preview:")
+    print("  id: \(CLI.scalar(preview.request.templateID.rawValue))")
+    print("  version: \(CLI.scalar(preview.request.version.description))")
+    print("  name: \(CLI.scalar(preview.request.displayName))")
+    print("  world_id: \(CLI.scalar(capture.worldID.rawValue))")
+    print("  world_name: \(CLI.scalar(capture.worldName))")
+    print("  world_fingerprint: \(CLI.scalar(capture.worldFingerprint))")
+    print("  included_object_count: \(capture.includedObjectCount)")
+    print("  included_source_count: \(capture.includedSourceCount)")
+    print("  excluded_object_count: \(capture.exclusions.count)")
+    if capture.exclusions.isEmpty {
+      print("  exclusions: []")
+    } else {
+      print("  exclusions:")
+      for exclusion in capture.exclusions {
+        print("    - object_id: \(CLI.scalar(exclusion.objectID.rawValue))")
+        print("      reason: \(CLI.scalar(exclusion.reason.rawValue))")
+        print(
+          "      ancestor_object_id: \(exclusion.ancestorObjectID.map { CLI.scalar($0.rawValue) } ?? "null")"
+        )
+      }
+    }
+    if capture.issues.isEmpty {
+      print("  issues: []")
+    } else {
+      print("  issues:")
+      for issue in capture.issues {
+        print("    - code: \(CLI.scalar(issue.code))")
+        print("      message: \(CLI.scalar(issue.message))")
+        print(
+          "      object_id: \(issue.objectID.map { CLI.scalar($0.rawValue) } ?? "null")"
+        )
+      }
+    }
+    print("  can_create: \(capture.canCreate)")
+  }
+
+  private static func worldTemplateCreateCommand(
+    _ arguments: inout Arguments,
+    runtime: WorldRuntime,
+    layout: ProductLayout
+  ) throws {
+    guard arguments.pop() == "template" else {
+      throw MikroKhorosError.command("missing world template operation")
+    }
+    guard try arguments.require("world template operation") == "create" else {
+      throw MikroKhorosError.command("unknown world template operation")
+    }
+    let templateID = try arguments.require("template id")
+    guard let displayName = try arguments.value(for: "--name") else {
+      throw MikroKhorosError.command("--name is required when creating a template")
+    }
+    let summary = try arguments.value(for: "--summary") ?? ""
+    let yes = arguments.flag("--yes")
+    try arguments.requireEmpty()
+
+    let request = CreateUserWorldTemplateRequest(
+      worldID: MikroKhorosDomain.WorldID(runtime.harness.world.hash),
+      templateID: MikroKhorosDomain.TemplateID(templateID),
+      displayName: displayName,
+      summary: summary
+    )
+    let service = PersistentWorldTemplateProductService(layout: layout)
+    let preview = try service.preview(request)
+    printUserTemplateCapturePreview(preview)
+    guard preview.capture.canCreate else {
+      throw MikroKhorosError.runtime(
+        "world_template.capture_invalid",
+        "the selected World cannot be captured as a template",
+        details: ["issue_count": String(preview.capture.issues.count)],
+        suggestions: ["remove the listed unmaterializable objects and try again"]
+      )
+    }
+    try requireConfirmation(
+      yes: yes,
+      question: "Create immutable template \(CLI.scalar(displayName)) from this World?"
+    )
+    let result = try service.create(request)
+    print("template:")
+    print("  status: created")
+    print("  id: \(CLI.scalar(result.record.id.rawValue))")
+    print("  version: \(CLI.scalar(result.record.version.description))")
+    print("  name: \(CLI.scalar(result.record.displayName))")
+    print("  content_hash: \(CLI.scalar(result.record.contentHash.rawValue))")
+    print("  immutable: true")
   }
 
   private static func worldCatalogCommand(
@@ -1359,7 +1720,9 @@ extension CommandExecutor {
     agents: AgentStore,
     inventory: InventoryStore,
     configuration: RuntimeConfiguration,
-    treasuryAuthority: TreasuryAuthorityState
+    treasuryAuthority: TreasuryAuthorityState,
+    productLock: ProductStateLock?,
+    layout: ProductLayout
   ) throws {
     let expectedOperation: String
     switch kind {
@@ -1417,9 +1780,18 @@ extension CommandExecutor {
         }
       }
     case .worldUse:
-      let record = try worlds.use(arguments.require("world"))
+      let query = try arguments.require("world")
       try arguments.requireEmpty()
-      try worlds.save()
+      let record = try runApplicationMutation(
+        .worldSelection,
+        productLock: productLock,
+        layout: layout,
+        worlds: worlds
+      ) {
+        let record = try worlds.use(query)
+        try worlds.save()
+        return record
+      }
       print("world:")
       print("  id: \(CLI.scalar(record.id))")
       print("  name: \(CLI.scalar(record.name))")
@@ -1434,12 +1806,17 @@ extension CommandExecutor {
         from: worldURL,
         maximumBytes: configuration.runtime.maximumWorldBytes
       )
-      let priorCatalog = worlds.document
-      let transaction = try ProductStateTransaction.begin(
-        targets: [worlds.url, worldURL],
-        affectedWorldIDs: [record.id]
-      )
-      do {
+      _ = try runApplicationMutation(
+        .crossStoreWorld(
+          worldID: record.id,
+          includesCatalog: true,
+          includesAgents: false,
+          includesInventory: false
+        ),
+        productLock: productLock,
+        layout: layout,
+        worlds: worlds
+      ) {
         document.worldName = name
         _ = try worlds.rename(record.id, name: name)
         try WorldStore.save(
@@ -1448,30 +1825,31 @@ extension CommandExecutor {
           maximumBytes: configuration.runtime.maximumWorldBytes
         )
         try worlds.save()
-        try transaction.commit()
-        print("world:")
-        print("  id: \(CLI.scalar(record.id))")
-        print("  name: \(CLI.scalar(name))")
-        print("  status: renamed")
-      } catch {
-        try? worlds.restoreDocument(priorCatalog, persist: false)
-        try? transaction.rollback()
-        throw error
+        return ()
       }
+      print("world:")
+      print("  id: \(CLI.scalar(record.id))")
+      print("  name: \(CLI.scalar(name))")
+      print("  status: renamed")
     case .worldDelete:
       let record = try worlds.resolve(arguments.require("world"))
       let yes = arguments.flag("--yes")
       try arguments.requireEmpty()
       try requireConfirmation(yes: yes, question: "Delete world '\(record.name)'?")
       let worldURL = try WorldStore.url(for: record.id)
-      let priorCatalog = worlds.document
-      let priorAgents = agents.document
-      let priorInventory = inventory.document
-      let transaction = try ProductStateTransaction.begin(
-        targets: [worlds.url, worldURL, agents.url, inventory.url],
-        affectedWorldIDs: [record.id]
-      )
-      do {
+      let clearedAgents = try runApplicationMutation(
+        .crossStoreWorld(
+          worldID: record.id,
+          includesCatalog: true,
+          includesAgents: true,
+          includesInventory: true
+        ),
+        productLock: productLock,
+        layout: layout,
+        inventory: inventory,
+        agents: agents,
+        worlds: worlds
+      ) {
         let clearedAgents = agents.clearAssignments(toWorld: record.id)
         inventory.removeWorldReferences(for: record.id)
         _ = try worlds.remove(record.id)
@@ -1483,22 +1861,16 @@ extension CommandExecutor {
         if FileManager.default.fileExists(atPath: worldURL.path) {
           try FileManager.default.removeItem(at: worldURL)
         }
-        try transaction.commit()
-        inventory.garbageCollectUnreferencedCredentials()
-        print("world:")
-        print("  id: \(CLI.scalar(record.id))")
-        print("  name: \(CLI.scalar(record.name))")
-        print("  status: deleted")
-        print("  cleared_agent_assignments: \(clearedAgents.count)")
-        print("  recoverable: false")
-        print("current_world: \(worlds.document.currentWorldID.map(CLI.scalar) ?? "null")")
-      } catch {
-        try? worlds.restoreDocument(priorCatalog, persist: false)
-        try? agents.restoreDocument(priorAgents, persist: false)
-        try? inventory.restoreDocument(priorInventory, persist: false)
-        try? transaction.rollback()
-        throw error
+        return clearedAgents.count
       }
+      inventory.garbageCollectUnreferencedCredentials()
+      print("world:")
+      print("  id: \(CLI.scalar(record.id))")
+      print("  name: \(CLI.scalar(record.name))")
+      print("  status: deleted")
+      print("  cleared_agent_assignments: \(clearedAgents)")
+      print("  recoverable: false")
+      print("current_world: \(worlds.document.currentWorldID.map(CLI.scalar) ?? "null")")
     default:
       preconditionFailure("worldCatalogCommand received a non-catalog command")
     }
@@ -1524,79 +1896,76 @@ extension CommandExecutor {
       )
     }
     let suppliedName = try arguments.value(for: "--name")
-    let templateID = try arguments.value(for: "--template")
+    // The guided console presents default-khoros first, but the one-shot
+    // command deliberately keeps omission as Empty for script
+    // compatibility. An explicit Empty choice is equivalent and remains
+    // visible in the interactive form.
+    let suppliedTemplate = try arguments.value(for: "--template")
     let yes = arguments.flag("--yes")
     try arguments.requireEmpty()
-    let definition = try templateID.map { try WorldTemplateCatalog.installedCLI().resolve($0) }
-    let name = suppliedName ?? definition?.id ?? "world"
-    if templateID == nil {
-      let created = try WorldCreationService(layout: layout).createBareWorldAssumingLocked(
-        name: name,
-        configuration: configuration,
-        worlds: worlds,
-        inventory: inventory,
-        treasuryAuthority: treasuryAuthority
-      )
-      let worldURL = try layout.worldURL(for: created.id)
-      print("world:")
-      print("  id: \(CLI.scalar(created.id))")
-      print("  name: \(CLI.scalar(created.name))")
-      print("  file: \(CLI.scalar(worldURL.path))")
-      print("  template: null")
-      print("  status: created")
-      print("  current: true")
-      return
+    let selection: MikroKhorosTemplates.WorldTemplateSelection
+    if let suppliedTemplate {
+      selection = try resolveTemplateSelection(suppliedTemplate, layout: layout)
+    } else {
+      selection = .empty
     }
-    let document = WorldDocument(worldName: name)
-    let worldURL = try WorldStore.url(for: document.worldID)
-    let runtime = try WorldRuntime(
-      document: document,
-      configuration: configuration,
-      inventory: inventory,
-      treasuryAuthority: treasuryAuthority
-    )
-    let service = WorldTemplateService()
-    let plan = try templateID.map {
-      try service.preflight(templateID: $0, inventory: inventory, runtime: runtime)
-    }
-    if let plan { try confirmTemplateInventory(plan, yes: yes) }
-    let priorInventory = inventory.document
-    let priorCatalog = worlds.document
-    let transaction = try ProductStateTransaction.begin(
-      targets: [inventory.url, worlds.url, worldURL],
-      affectedWorldIDs: [document.worldID]
-    )
-    do {
-      let result = try plan.map { try service.apply($0, inventory: inventory, runtime: runtime) }
-      try saveWorld(runtime)
-      _ = try worlds.register(document: runtime.document)
-      try worlds.save()
-      try transaction.commit()
-      if let result {
-        printTemplateApplication(result, runtime: runtime, worldStatus: "created")
-      } else {
-        print("world:")
-        print("  id: \(CLI.scalar(runtime.harness.world.hash))")
-        print("  name: \(CLI.scalar(name))")
-        print("  file: \(CLI.scalar(worldURL.path))")
-        print("  template: null")
-        print("  status: created")
-        print("  current: true")
+    let name: String
+    if let suppliedName {
+      name = suppliedName
+    } else {
+      switch selection {
+      case .empty:
+        name = "world"
+      case .builtIn(let id), .user(let id, _, _):
+        name = id.rawValue
       }
-    } catch {
-      try? inventory.restoreDocument(priorInventory)
-      try? worlds.restoreDocument(priorCatalog, persist: false)
-      try? transaction.rollback()
-      throw error
     }
+    if case .empty = selection {
+      // Keep compiler-visible use of the legacy setup arguments while the
+      // actual mutation stays in WorldCreationService below. They are loaded
+      // by the runner for the surrounding command boundary and intentionally
+      // not handed to a direct store mutation here.
+      _ = worlds
+      _ = configuration
+      _ = inventory
+      _ = treasuryAuthority
+    } else {
+      try requireConfirmation(
+        yes: yes,
+        question: "Create World \(CLI.scalar(name)) from the selected template?"
+      )
+    }
+
+    let created = try WorldCreationService(layout: layout).createWorld(
+      name: name,
+      selection: selection
+    )
+    let worldURL = try layout.worldURL(for: created.id)
+    print("world:")
+    print("  id: \(CLI.scalar(created.id))")
+    print("  name: \(CLI.scalar(created.name))")
+    print("  file: \(CLI.scalar(worldURL.path))")
+    switch selection {
+    case .empty:
+      print("  template: null")
+    case .builtIn(let id):
+      print("  template: \(CLI.scalar(id.rawValue))")
+    case .user(let id, let version, let contentHash):
+      print("  template: \(CLI.scalar(id.rawValue))")
+      print("  template_version: \(version.map { CLI.scalar($0.description) } ?? "null")")
+      print("  template_content_hash: \(contentHash.map { CLI.scalar($0.rawValue) } ?? "null")")
+    }
+    print("  status: created")
+    print("  current: true")
   }
 
   private static func worldTemplateCommand(
     _ arguments: inout Arguments,
     inventory: InventoryStore,
     runtime: WorldRuntime,
-    worldURL: URL,
-    worldQuery: String?
+    worldQuery: String?,
+    productLock: ProductStateLock?,
+    layout: ProductLayout
   ) throws {
     guard arguments.pop() == "template" else {
       throw MikroKhorosError.command("missing world template operation")
@@ -1631,12 +2000,17 @@ extension CommandExecutor {
         return
       }
       try confirmTemplateInventory(plan, yes: yes)
-      let priorInventory = inventory.document
-      let transaction = try ProductStateTransaction.begin(
-        targets: [inventory.url, worldURL],
-        affectedWorldIDs: [runtime.harness.world.hash]
-      )
-      do {
+      let result = try runApplicationMutation(
+        .crossStoreWorld(
+          worldID: runtime.harness.world.hash,
+          includesCatalog: false,
+          includesAgents: false,
+          includesInventory: true
+        ),
+        productLock: productLock,
+        layout: layout,
+        inventory: inventory
+      ) {
         let result = try service.apply(
           plan,
           inventory: inventory,
@@ -1646,17 +2020,13 @@ extension CommandExecutor {
         if !result.runtime.deployedObjectIDs.isEmpty {
           try saveWorld(runtime)
         }
-        try transaction.commit()
-        printTemplateApplication(
-          result,
-          runtime: runtime,
-          worldStatus: "existing"
-        )
-      } catch {
-        try? inventory.restoreDocument(priorInventory)
-        try? transaction.rollback()
-        throw error
+        return result
       }
+      printTemplateApplication(
+        result,
+        runtime: runtime,
+        worldStatus: "existing"
+      )
     default:
       throw MikroKhorosError.command("unknown world template operation '\(operation)'")
     }
@@ -1693,8 +2063,6 @@ extension CommandExecutor {
     let priorInventory = inventory.document
     let priorAgents = agents.document
     let priorCatalog = worlds.document
-    let inventoryExisted = FileManager.default.fileExists(atPath: inventory.url.path)
-    let agentStoreExisted = FileManager.default.fileExists(atPath: agents.url.path)
     let configurationExisted = FileManager.default.fileExists(atPath: configurationURL.path)
     let transaction = try ProductStateTransaction.begin(
       targets: [configurationURL, inventory.url, agents.url, worlds.url, worldURL],
@@ -1724,25 +2092,22 @@ extension CommandExecutor {
         ),
         originalDocument
       )
-    } catch {
-      try? inventory.restoreDocument(priorInventory)
-      try? agents.restoreDocument(priorAgents)
-      try? worlds.restoreDocument(priorCatalog, persist: false)
-      if !inventoryExisted { try? FileManager.default.removeItem(at: inventory.url) }
-      if !agentStoreExisted { try? FileManager.default.removeItem(at: agents.url) }
-      try? transaction.rollback()
-      throw error
+    } catch let error {
+      try rollbackInitialization(
+        after: error,
+        transaction: transaction,
+        inventory: inventory,
+        priorInventory: priorInventory,
+        agents: agents,
+        priorAgents: priorAgents,
+        worlds: worlds,
+        priorCatalog: priorCatalog
+      )
     }
     let runtime = prepared.runtime
     let plan = prepared.plan
     if !plan.collisions.isEmpty {
-      try? inventory.restoreDocument(priorInventory)
-      try? agents.restoreDocument(priorAgents)
-      try? worlds.restoreDocument(priorCatalog, persist: false)
-      if !inventoryExisted { try? FileManager.default.removeItem(at: inventory.url) }
-      if !agentStoreExisted { try? FileManager.default.removeItem(at: agents.url) }
-      try? transaction.rollback()
-      throw MikroKhorosError.runtime(
+      let error = MikroKhorosError.runtime(
         "world_template.placement_conflict",
         "default-khoros cannot be initialized because a landmark position is occupied",
         details: [
@@ -1754,23 +2119,37 @@ extension CommandExecutor {
           "use explicit `world template apply default-khoros --auto-adapt` if adaptation is intended",
         ]
       )
+      try rollbackInitialization(
+        after: error,
+        transaction: transaction,
+        inventory: inventory,
+        priorInventory: priorInventory,
+        agents: agents,
+        priorAgents: priorAgents,
+        worlds: worlds,
+        priorCatalog: priorCatalog
+      )
     }
     let createsAgent = runtime.document.agents.isEmpty
     if createsAgent, runtime.harness.world.container?.object(at: .origin) != nil {
-      try? inventory.restoreDocument(priorInventory)
-      try? agents.restoreDocument(priorAgents)
-      try? worlds.restoreDocument(priorCatalog, persist: false)
-      if !inventoryExisted { try? FileManager.default.removeItem(at: inventory.url) }
-      if !agentStoreExisted { try? FileManager.default.removeItem(at: agents.url) }
-      try? transaction.rollback()
-      throw MikroKhorosError.runtime(
+      let error = MikroKhorosError.runtime(
         "placement.occupied",
         "the default agent origin is occupied",
-        details: ["position": Coordinate.origin.description],
+        details: ["position": MikroKhoros.Coordinate.origin.description],
         suggestions: [
           "move the occupant, then run `khoros init` again",
           "create and add an agent explicitly at another coordinate",
         ]
+      )
+      try rollbackInitialization(
+        after: error,
+        transaction: transaction,
+        inventory: inventory,
+        priorInventory: priorInventory,
+        agents: agents,
+        priorAgents: priorAgents,
+        worlds: worlds,
+        priorCatalog: priorCatalog
       )
     }
 
@@ -1802,6 +2181,28 @@ extension CommandExecutor {
         try worlds.save()
       }
       if agents.document != priorAgents { try agents.save() }
+      // Resolve every output row before committing. Fresh default-khoros
+      // applications materialize from General -> World duplicates, whereas
+      // trusted legacy applications may still use canonical template-source
+      // records. The applied plan already carries the exact source identity
+      // for both paths; looking up only the retired template-source shape
+      // after commit could report failure after durable state had succeeded.
+      let canonicalSources = try templateResult.plan.components.map { component in
+        guard let sourceID = component.inventoryObjectID,
+          let source = inventory.allInventoryObjects().first(where: { $0.id == sourceID })
+        else {
+          throw MikroKhorosError.runtime(
+            "world_template.source_missing",
+            "a canonical source disappeared before initialization commit"
+          )
+        }
+        return (
+          component: component.definition.key,
+          source: source,
+          status: templateResult.createdInventoryObjectIDs.contains(source.id)
+            ? "created" : "existing"
+        )
+      }
       try transaction.commit()
       print("initialization:")
       print("  configuration: \(configurationExisted ? "existing" : "created")")
@@ -1828,27 +2229,11 @@ extension CommandExecutor {
         print("      status: \(status)")
       }
       print("  canonical_sources:")
-      for definition in templateResult.plan.definition.components {
-        guard
-          let source = try inventory.templateSource(
-            templateID: templateResult.plan.definition.id,
-            templateVersion: templateResult.plan.definition.version,
-            componentKey: definition.key
-          )
-        else {
-          throw MikroKhorosError.runtime(
-            "world_template.source_missing",
-            "a canonical source disappeared before initialization output"
-          )
-        }
-        let status =
-          templateResult.createdInventoryObjectIDs.contains(
-            source.id
-          ) ? "created" : "existing"
-        print("    - component: \(CLI.scalar(definition.key))")
-        print("      inventory_object_id: \(CLI.scalar(source.id))")
-        print("      revision: \(source.revision)")
-        print("      status: \(status)")
+      for canonical in canonicalSources {
+        print("    - component: \(CLI.scalar(canonical.component))")
+        print("      inventory_object_id: \(CLI.scalar(canonical.source.id))")
+        print("      revision: \(canonical.source.revision)")
+        print("      status: \(canonical.status)")
       }
       print("components:")
       for component in templateResult.runtime.application.components {
@@ -1865,24 +2250,78 @@ extension CommandExecutor {
         print("agent:")
         print("  status: created")
         print("  id: \(CLI.scalar(createdAgent.hash))")
-        print("  position: \(CLI.scalar(Coordinate.origin.description))")
+        print("  position: \(CLI.scalar(MikroKhoros.Coordinate.origin.description))")
         print("  holding_1_eye_id: \(CLI.scalar(createdAgent.holdings[.one]!.hash))")
         print("  profile: null")
       } else {
         print("agent:")
         print("  status: skipped")
       }
-    } catch {
-      try? inventory.restoreDocument(priorInventory)
-      try? agents.restoreDocument(priorAgents)
-      try? worlds.restoreDocument(priorCatalog, persist: false)
-      if !inventoryExisted { try? FileManager.default.removeItem(at: inventory.url) }
-      if !agentStoreExisted { try? FileManager.default.removeItem(at: agents.url) }
-      if !configurationExisted { try? FileManager.default.removeItem(at: configurationURL) }
-      if !worldExisted { try? FileManager.default.removeItem(at: worldURL) }
-      try? transaction.rollback()
-      throw error
+    } catch let error {
+      try rollbackInitialization(
+        after: error,
+        transaction: transaction,
+        inventory: inventory,
+        priorInventory: priorInventory,
+        agents: agents,
+        priorAgents: priorAgents,
+        worlds: worlds,
+        priorCatalog: priorCatalog
+      )
     }
+  }
+
+  /// Restore every in-memory repository and then let the durable transaction
+  /// restore the exact files it backed up.  Initialization has several
+  /// preflight exits as well as an apply/commit path; all of them must preserve
+  /// the original failure only when recovery actually succeeded.  A failed
+  /// restore is a separate product-state failure and cannot be hidden behind
+  /// the user-facing placement/configuration error.
+  private static func rollbackInitialization(
+    after operationError: Error,
+    transaction: ProductStateTransaction,
+    inventory: InventoryStore,
+    priorInventory: InventoryDocument,
+    agents: AgentStore,
+    priorAgents: AgentStoreDocument,
+    worlds: WorldCatalogStore,
+    priorCatalog: WorldCatalogDocument
+  ) throws -> Never {
+    var recoveryErrors: [String] = []
+    do {
+      try inventory.restoreDocument(priorInventory, persist: false)
+    } catch {
+      recoveryErrors.append("inventory: \(error)")
+    }
+    do {
+      try agents.restoreDocument(priorAgents, persist: false)
+    } catch {
+      recoveryErrors.append("agents: \(error)")
+    }
+    do {
+      try worlds.restoreDocument(priorCatalog, persist: false)
+    } catch {
+      recoveryErrors.append("world catalog: \(error)")
+    }
+    do {
+      try transaction.rollback()
+    } catch {
+      recoveryErrors.append("transaction: \(error)")
+    }
+    guard recoveryErrors.isEmpty else {
+      throw MikroKhorosError.runtime(
+        "product.transaction_recovery_required",
+        "initialization failed and the product state could not be fully restored",
+        details: [
+          "operation_error": String(describing: operationError),
+          "recovery_error": recoveryErrors.joined(separator: "; "),
+        ],
+        suggestions: [
+          "run `khoros doctor` after restoring access to the affected product files"
+        ]
+      )
+    }
+    throw operationError
   }
 
   private static func confirmTemplateInventory(
@@ -2040,8 +2479,11 @@ extension CommandExecutor {
     _ arguments: inout Arguments,
     runtime: WorldRuntime,
     agents: AgentStore,
+    inventory: InventoryStore,
     worldURL: URL,
-    worldQuery: String?
+    worldQuery: String?,
+    productLock: ProductStateLock?,
+    layout: ProductLayout
   ) async throws {
     let operation = try arguments.require("agent operation")
     switch operation {
@@ -2051,12 +2493,20 @@ extension CommandExecutor {
         try CLI.integer($0, label: "maximum actions")
       }
       try arguments.requireEmpty()
-      let source = try agents.create(
-        name: name,
-        maximumActionsPerResponse:
-          maximum ?? runtime.configuration.agents.maximumActionsPerResponse
-      )
-      try agents.save()
+      let source = try runApplicationMutation(
+        .agentCreation,
+        productLock: productLock,
+        layout: layout,
+        agents: agents
+      ) {
+        let source = try agents.create(
+          name: name,
+          maximumActionsPerResponse:
+            maximum ?? runtime.configuration.agents.maximumActionsPerResponse
+        )
+        try agents.save()
+        return source
+      }
       print(CLI.userAgentSummary(source))
     case "list":
       try arguments.requireEmpty()
@@ -2093,12 +2543,22 @@ extension CommandExecutor {
       }
       let maximum = try CLI.integer(value, label: "maximum actions")
       try arguments.requireEmpty()
-      let source = try agents.setMaximumActions(maximum, for: query)
-      if let agent = runtime.harness.findAgent(source.id) {
-        try runtime.setMaximumActionsPerResponse(maximum, for: agent)
-        try saveWorld(runtime)
+      let resolved = try agents.resolve(query)
+      let source = try runApplicationMutation(
+        .agentConfiguration(worldID: resolved.worldAssignment?.worldID),
+        productLock: productLock,
+        layout: layout,
+        inventory: inventory,
+        agents: agents
+      ) {
+        let source = try agents.setMaximumActions(maximum, for: query)
+        if let agent = runtime.harness.findAgent(source.id) {
+          try runtime.setMaximumActionsPerResponse(maximum, for: agent)
+          try saveWorld(runtime)
+        }
+        try agents.save()
+        return source
       }
-      try agents.save()
       print(
         CLI.userAgentSummary(
           source,
@@ -2123,16 +2583,39 @@ extension CommandExecutor {
           suggestions: ["select the assigned world or create another agent"]
         )
       }
-      let agent = try runtime.registerAgent(source)
-      let placement = try runtime.addAgent(agent, at: coordinate, autoAdapt: autoAdapt)
-      _ = try agents.assign(source.id, toWorld: targetWorld)
-      try saveWorld(runtime)
-      try agents.save()
-      print("world: \(CLI.scalar(targetWorld))")
-      print("requested: \(CLI.scalar(placement.requested.description))")
-      print("actual: \(CLI.scalar(placement.actual.description))")
-      print("adapted: \(placement.adapted)")
-      try await handleReadyAgents(runtime: runtime, worldURL: worldURL)
+      guard let productLock else {
+        throw MikroKhorosError.runtime(
+          "persistence.lock_not_held",
+          "agent placement requires the product lock"
+        )
+      }
+      let result = try WorldAgentPresenceService(layout: layout).addAgent(
+        worldID: targetWorld,
+        agentID: source.id,
+        coordinate: coordinate,
+        autoAdapt: autoAdapt,
+        runtime: runtime,
+        agents: agents,
+        inventory: inventory,
+        worldURL: worldURL,
+        whileHolding: productLock
+      )
+      print("world: \(CLI.scalar(result.worldID))")
+      print("agent: \(CLI.scalar(result.agentID))")
+      print(
+        "requested: \(CLI.scalar(MikroKhoros.Coordinate(x: result.requested.x, y: result.requested.y).description))"
+      )
+      print(
+        "actual: \(CLI.scalar(MikroKhoros.Coordinate(x: result.actual.x, y: result.actual.y).description))"
+      )
+      print("adapted: \(result.adapted)")
+      try await handleReadyAgents(
+        runtime: runtime,
+        inventory: inventory,
+        worldURL: worldURL,
+        productLock: productLock,
+        layout: layout
+      )
     case "remove":
       let targetWorld = try requireWorldTarget(worldQuery, runtime: runtime)
       let source = try agents.resolve(arguments.require("agent id"))
@@ -2145,25 +2628,48 @@ extension CommandExecutor {
         )
       }
       let agent = try runtime.harness.resolveAgent(source.id)
-      try runtime.removeAgent(agent)
-      try saveWorld(runtime)
+      try runApplicationMutation(
+        .agentRemoval(worldID: targetWorld),
+        productLock: productLock,
+        layout: layout,
+        inventory: inventory,
+        agents: agents
+      ) {
+        try runtime.removeAgent(agent)
+        try saveWorld(runtime)
+      }
       print("world: \(CLI.scalar(targetWorld))")
       print("removed_from_world: \(CLI.scalar(agent.hash))")
-      try await handleReadyAgents(runtime: runtime, worldURL: worldURL)
+      try await handleReadyAgents(
+        runtime: runtime,
+        inventory: inventory,
+        worldURL: worldURL,
+        productLock: productLock,
+        layout: layout
+      )
     case "profile":
       try await profileCommand(
         &arguments,
         runtime: runtime,
         agents: agents,
-        worldURL: worldURL
+        inventory: inventory,
+        worldURL: worldURL,
+        productLock: productLock,
+        layout: layout
       )
     case "retry":
       let agent = try runtime.harness.resolveAgent(arguments.require("agent id"))
       try arguments.requireEmpty()
-      if let turn = try await handlePendingRequestPersistingInvalidation(
-        runtime: runtime, agent: agent
+      let outcome = try await runApplicationMutation(
+        .worldRuntime(worldID: runtime.harness.world.hash),
+        productLock: productLock,
+        layout: layout,
+        inventory: inventory
       ) {
-        try saveWorld(runtime)
+        try await persistPendingRequest(runtime: runtime, agent: agent)
+      }
+      if let requestError = outcome.failure { throw requestError }
+      if let turn = outcome.turn {
         print(turn.text)
       } else {
         print("events: []")
@@ -2178,7 +2684,10 @@ extension CommandExecutor {
     _ arguments: inout Arguments,
     runtime: WorldRuntime,
     agents: AgentStore,
-    worldURL: URL
+    inventory: InventoryStore,
+    worldURL: URL,
+    productLock: ProductStateLock?,
+    layout: ProductLayout
   ) async throws {
     let operation = try arguments.require("profile operation")
     let source = try agents.resolve(arguments.require("agent id"))
@@ -2292,31 +2801,52 @@ extension CommandExecutor {
         serviceTier: serviceTier,
         workingDirectory: workingDirectory
       )
-      _ = try agents.setProfile(profile, for: source.id)
-      if let agent {
-        try runtime.attachProfile(profile, to: agent)
-        try saveWorld(runtime)
+      _ = try runApplicationMutation(
+        .agentProfile(worldID: source.worldAssignment?.worldID),
+        productLock: productLock,
+        layout: layout,
+        inventory: inventory,
+        agents: agents
+      ) {
+        let updated = try agents.setProfile(profile, for: source.id)
+        if let agent {
+          try runtime.attachProfile(profile, to: agent)
+          try saveWorld(runtime)
+        }
+        try agents.save()
+        return updated
       }
-      try agents.save()
       print("profile: \(CLI.scalar(profile.id))")
       print("adapter: \(CLI.scalar(profile.adapterID))")
       print("latest_unread_queued: \(agent.map { !$0.pendingBroadcasts.isEmpty } ?? false)")
-      if let agent, agent.isInWorld, !agent.pendingBroadcasts.isEmpty,
-        let turn = try await handlePendingRequestPersistingInvalidation(
-          runtime: runtime, agent: agent
+      if let agent, agent.isInWorld, !agent.pendingBroadcasts.isEmpty {
+        let outcome = try await runApplicationMutation(
+          .worldRuntime(worldID: runtime.harness.world.hash),
+          productLock: productLock,
+          layout: layout,
+          inventory: inventory,
+          operation: { try await persistPendingRequest(runtime: runtime, agent: agent) }
         )
-      {
-        try saveWorld(runtime)
-        print(turn.text)
+        if let requestError = outcome.failure { throw requestError }
+        if let turn = outcome.turn { print(turn.text) }
       }
     case "clear":
       try arguments.requireEmpty()
-      _ = try agents.setProfile(nil, for: source.id)
-      if let agent {
-        try runtime.detachProfile(from: agent)
-        try saveWorld(runtime)
+      _ = try runApplicationMutation(
+        .agentProfile(worldID: source.worldAssignment?.worldID),
+        productLock: productLock,
+        layout: layout,
+        inventory: inventory,
+        agents: agents
+      ) {
+        let updated = try agents.setProfile(nil, for: source.id)
+        if let agent {
+          try runtime.detachProfile(from: agent)
+          try saveWorld(runtime)
+        }
+        try agents.save()
+        return updated
       }
-      try agents.save()
       print("profile: null")
     default:
       throw MikroKhorosError.command("profile operation must be set or clear")
@@ -2326,42 +2856,56 @@ extension CommandExecutor {
   private static func shellCommand(
     _ arguments: inout Arguments,
     runtime: WorldRuntime,
+    inventory: InventoryStore,
     worldURL: URL,
+    productLock: ProductStateLock?,
+    layout: ProductLayout,
     presentation: PresentationEnvironment
   ) throws {
     let agent = try runtime.harness.resolveAgent(arguments.require("agent id"))
     var actions: [String] = []
     while let action = try arguments.value(for: "--action") { actions.append(action) }
     try arguments.requireEmpty()
-    if !actions.isEmpty {
-      let turn = try runtime.run(actions.joined(separator: "\n"), for: agent)
-      try saveWorld(runtime)
-      print(turn.text)
-      if turn.status == .error { throw CommandReportedFailure() }
-      return
+    var reportedFailure = false
+    try runApplicationMutation(
+      .worldRuntime(worldID: runtime.harness.world.hash),
+      productLock: productLock,
+      layout: layout,
+      inventory: inventory
+    ) {
+      if !actions.isEmpty {
+        let turn = try runtime.run(actions.joined(separator: "\n"), for: agent)
+        try saveWorld(runtime)
+        print(turn.text)
+        reportedFailure = turn.status == .error
+        return
+      }
+      if CommandRuntimeIO.active === StandardCommandIO.shared {
+        try InteractiveAgentShell.run(
+          agent: agent,
+          runtime: runtime,
+          worldURL: worldURL,
+          color: presentation.colorEnabled
+        )
+        return
+      }
+      print("Enter raw in-world actions. Use :quit to close the human shell.")
+      while let action = try CommandRuntimeIO.readLine() {
+        if action == ":quit" || action == ":exit" { break }
+        let turn = try runtime.run(action, for: agent)
+        try saveWorld(runtime)
+        print(turn.text)
+      }
     }
-    if CommandRuntimeIO.active === StandardCommandIO.shared {
-      try InteractiveAgentShell.run(
-        agent: agent,
-        runtime: runtime,
-        worldURL: worldURL,
-        color: presentation.colorEnabled
-      )
-      return
-    }
-    print("Enter raw in-world actions. Use :quit to close the human shell.")
-    while let action = try CommandRuntimeIO.readLine() {
-      if action == ":quit" || action == ":exit" { break }
-      let turn = try runtime.run(action, for: agent)
-      try saveWorld(runtime)
-      print(turn.text)
-    }
+    if reportedFailure { throw CommandReportedFailure() }
   }
 
   private static func libraryCommand(
     _ arguments: inout Arguments,
     runtime: WorldRuntime,
-    worldURL: URL
+    worldURL: URL,
+    productLock: ProductStateLock?,
+    layout: ProductLayout
   ) async throws {
     let operation = try arguments.require("library operation")
     switch operation {
@@ -2373,19 +2917,33 @@ extension CommandExecutor {
         source,
         maximumBytes: runtime.configuration.runtime.maximumProviderResponseBytes
       )
-      let document = try runtime.addLibraryDocument(
-        title: requestedTitle ?? fetched.title,
-        sourceURL: fetched.sourceURL,
-        content: fetched.content
-      )
-      try saveWorld(runtime)
+      let document = try runApplicationMutation(
+        .library(worldID: runtime.harness.world.hash),
+        productLock: productLock,
+        layout: layout,
+        inventory: runtime.inventory
+      ) {
+        let document = try runtime.addLibraryDocument(
+          title: requestedTitle ?? fetched.title,
+          sourceURL: fetched.sourceURL,
+          content: fetched.content
+        )
+        try saveWorld(runtime)
+        return document
+      }
       print("document:")
       print("  id: \(CLI.scalar(document.hash))")
       print("  title: \(CLI.scalar(document.title))")
       print("  source: \(CLI.scalar(document.sourceURL))")
       print("  characters: \(document.content.count)")
       print("  position: \(CLI.scalar(document.coordinate?.description ?? "unknown"))")
-      try await handleReadyAgents(runtime: runtime, worldURL: worldURL)
+      try await handleReadyAgents(
+        runtime: runtime,
+        inventory: runtime.inventory,
+        worldURL: worldURL,
+        productLock: productLock,
+        layout: layout
+      )
     case "list":
       try arguments.requireEmpty()
       if runtime.libraryDocuments.isEmpty {
@@ -2411,14 +2969,31 @@ extension CommandExecutor {
     worldURL: URL,
     worldFilter: String?,
     worlds: WorldCatalogStore,
-    treasuryAuthority: TreasuryAuthorityState
+    treasuryAuthority: TreasuryAuthorityState,
+    productLock: ProductStateLock?,
+    layout: ProductLayout
   ) async throws {
     let operation = try arguments.require("inventory operation")
     switch operation {
     case "install":
       let source = try arguments.require("object source")
       try arguments.requireEmpty()
-      let result = try await inventory.install(from: source)
+      guard let productLock else {
+        throw MikroKhorosError.runtime(
+          "persistence.lock_not_held",
+          "Inventory source installation requires the product lock"
+        )
+      }
+      let result = try await InventoryInstallApplicationService(
+        layout: ProductLayout(canonicalRoot: MikroKhorosPaths.root)
+      ).install(
+        InventorySourceInstallationRequest(
+          source: source,
+          acquisitionPolicy: ObjectPackageAcquisitionContext.policy
+        ),
+        inventory: inventory,
+        whileHolding: productLock
+      )
       print("object:")
       print("  source: \(CLI.scalar(source))")
       print("  status: added")
@@ -2455,17 +3030,25 @@ extension CommandExecutor {
           suggestions: ["repeat the command with --world \(runtime.harness.world.hash)"]
         )
       }
-      let fork = try inventory.fork(
-        id: object.id,
-        worldID: runtime.harness.world.hash,
-        name: name
-      )
+      let fork = try runApplicationMutation(
+        .inventoryDuplicate,
+        productLock: productLock,
+        layout: layout,
+        inventory: inventory
+      ) {
+        try inventory.fork(
+          id: object.id,
+          worldID: runtime.harness.world.hash,
+          name: name
+        )
+      }
       try printInventoryObject(fork, inventory: inventory)
     case "list":
       let includeDeleted = arguments.flag("--all")
       try arguments.requireEmpty()
-      let objects = inventory.allInventoryObjects(includeDeleted: includeDeleted).filter { object in
-        (worldFilter == nil || object.worldBinding?.worldID == runtime.harness.world.hash)
+      let objects = inventory.humanInventoryObjects(includeDeleted: includeDeleted).filter {
+        object in
+        worldFilter == nil || object.worldBinding?.worldID == runtime.harness.world.hash
       }
       if objects.isEmpty {
         print("inventory_objects: []")
@@ -2491,13 +3074,35 @@ extension CommandExecutor {
     case "interface":
       let object = try inventory.resolve(arguments.require("Inventory object id"))
       try arguments.requireEmpty()
-      print(try JSONOutput.render(runtime.managementInterface(for: object.id)))
+      print(
+        try JSONOutput.render(
+          CLI.humanObjectProjection(runtime.managementInterface(for: object.id))
+        )
+      )
     case "configure":
-      try inventoryConfigureCommand(&arguments, inventory: inventory, runtime: runtime)
+      try inventoryConfigureCommand(
+        &arguments,
+        inventory: inventory,
+        runtime: runtime,
+        productLock: productLock,
+        layout: layout
+      )
     case "secret":
-      try inventorySecretCommand(&arguments, inventory: inventory, runtime: runtime)
+      try inventorySecretCommand(
+        &arguments,
+        inventory: inventory,
+        runtime: runtime,
+        productLock: productLock,
+        layout: layout
+      )
     case "capability":
-      try inventoryCapabilityCommand(&arguments, inventory: inventory, runtime: runtime)
+      try inventoryCapabilityCommand(
+        &arguments,
+        inventory: inventory,
+        runtime: runtime,
+        productLock: productLock,
+        layout: layout
+      )
     case "delete":
       let object = try inventory.resolve(arguments.require("Inventory object id"))
       let yes = arguments.flag("--yes")
@@ -2517,11 +3122,23 @@ extension CommandExecutor {
         yes: yes,
         question: "Delete Inventory object \(object.id)?"
       )
-      let deleted = try inventory.delete(id: object.id)
+      let deleted = try runApplicationMutation(
+        .inventoryDelete(existingCredentialHandles: existingCredentialHandles(in: layout)),
+        productLock: productLock,
+        layout: layout,
+        inventory: inventory
+      ) {
+        try inventory.delete(id: object.id)
+      }
       print("deleted_inventory_object: \(CLI.scalar(deleted.id))")
       print("world_copies_changed: false")
     case "action":
-      try inventoryActionCommand(&arguments, inventory: inventory)
+      try inventoryActionCommand(
+        &arguments,
+        inventory: inventory,
+        productLock: productLock,
+        layout: layout
+      )
     case "view":
       try inventoryViewCommand(
         &arguments,
@@ -2531,18 +3148,59 @@ extension CommandExecutor {
     case "deploy":
       let source = try inventory.resolve(arguments.require("Inventory object id"))
       let coordinate = try arguments.value(for: "--at").map(CLI.coordinate) ?? .origin
+      let destinationQuery = try arguments.value(for: "--to") ?? "world"
       let autoAdapt = arguments.flag("--auto-adapt")
       try arguments.requireEmpty()
-      let priorInventory = inventory.document
-      let transaction = try ProductStateTransaction.begin(
-        targets: [inventory.url, worldURL],
-        affectedWorldIDs: [runtime.harness.world.hash]
-      )
-      let deployment: ObjectDeploymentRecord
-      do {
-        deployment = try runtime.deployInventoryObject(
+
+      // A root-World install is the same Add-object use case as an empty-cell
+      // click.  Route it through the application boundary so General source
+      // auto-duplicate, exact World-source reuse, Inventory persistence, and
+      // World persistence are one transaction.  The runner deliberately
+      // releases its startup lock before entering this service (see the
+      // dispatch gate above); otherwise the service would wait on itself.
+      if isWorldRootDestination(destinationQuery, runtime: runtime) {
+        let service = try WorldCellMutationService(
+          inventory: inventory,
+          root: MikroKhorosPaths.root,
+          configuration: runtime.configuration,
+          transactionBoundary: ProductApplicationTransactionCoordinator(
+            layout: layout
+          )
+        )
+        let deployment = try service.add(
+          sourceID: source.id,
+          worldID: runtime.harness.world.hash,
+          at: coordinate,
+          autoAdapt: autoAdapt
+        )
+        let installedSource = try inventory.resolve(
+          deployment.snapshot.lineage.inventoryObjectID
+        )
+        printDeployment(
+          deployment,
+          source: installedSource,
+          worldID: runtime.harness.world.hash
+        )
+        break
+      }
+
+      // Container/local-space placement remains a compatibility path.  It
+      // still uses the runner's lock and transaction; it is intentionally not
+      // represented as a World-cell Add operation.
+      let deployment = try runApplicationMutation(
+        .crossStoreWorld(
+          worldID: runtime.harness.world.hash,
+          includesCatalog: false,
+          includesAgents: false,
+          includesInventory: true
+        ),
+        productLock: productLock,
+        layout: layout,
+        inventory: inventory
+      ) {
+        let deployment = try runtime.deployInventoryObject(
           source.id,
-          to: "world",
+          to: destinationQuery,
           at: coordinate,
           autoAdapt: autoAdapt
         )
@@ -2551,25 +3209,7 @@ extension CommandExecutor {
         // transaction so neither side can survive alone after a failure.
         try inventory.save(garbageCollectCredentials: false)
         try saveWorld(runtime)
-        try transaction.commit()
-      } catch let operationError {
-        var rollbackFailed = false
-        do {
-          try inventory.restoreDocument(priorInventory, persist: false)
-        } catch {
-          rollbackFailed = true
-        }
-        do {
-          try transaction.rollback()
-        } catch {
-          rollbackFailed = true
-        }
-        if rollbackFailed {
-          throw MikroKhorosError.persistence(
-            "the failed World installation could not restore the complete product state; recovery is required"
-          )
-        }
-        throw operationError
+        return deployment
       }
       let installedSource = try inventory.resolve(
         deployment.snapshot.lineage.inventoryObjectID
@@ -2584,14 +3224,18 @@ extension CommandExecutor {
         &arguments,
         inventory: inventory,
         runtime: runtime,
-        worldURL: worldURL
+        worldURL: worldURL,
+        productLock: productLock,
+        layout: layout
       )
     case "listen":
       try inventoryListenCommand(
         &arguments,
         inventory: inventory,
         runtime: runtime,
-        worldURL: worldURL
+        worldURL: worldURL,
+        productLock: productLock,
+        layout: layout
       )
     case "reports":
       try await worldNotificationsCommand(
@@ -2619,7 +3263,9 @@ extension CommandExecutor {
         &arguments,
         inventory: inventory,
         runtime: runtime,
-        worldURL: worldURL
+        worldURL: worldURL,
+        productLock: productLock,
+        layout: layout
       )
     default:
       throw MikroKhorosError.command("unknown inventory operation '\(operation)'")
@@ -2653,7 +3299,10 @@ extension CommandExecutor {
     let service = try InventoryScopeMoveService(
       inventory: inventory,
       root: MikroKhorosPaths.root,
-      configuration: runtime.configuration
+      configuration: runtime.configuration,
+      transactionBoundary: ProductApplicationTransactionCoordinator(
+        layout: ProductLayout(canonicalRoot: MikroKhorosPaths.root)
+      )
     )
     let preview = try service.preview(id: objectID, to: destination)
     printInventoryScopeMovePreview(preview, worlds: worlds)
@@ -2957,7 +3606,9 @@ extension CommandExecutor {
   private static func inventoryConfigureCommand(
     _ arguments: inout Arguments,
     inventory: InventoryStore,
-    runtime: WorldRuntime
+    runtime: WorldRuntime,
+    productLock: ProductStateLock?,
+    layout: ProductLayout
   ) throws {
     let object = try inventory.resolve(arguments.require("Inventory object id"))
     let assignments = try arguments.repeatedValues(for: "--set")
@@ -2983,14 +3634,23 @@ extension CommandExecutor {
       }
       values[fieldID] = try managementValue(raw, field: field)
     }
-    let updated = try inventory.configure(id: object.id, setting: values, unsetting: unsets)
+    let updated = try runApplicationMutation(
+      .inventoryConfiguration,
+      productLock: productLock,
+      layout: layout,
+      inventory: inventory
+    ) {
+      try inventory.configure(id: object.id, setting: values, unsetting: unsets)
+    }
     try printInventoryObject(updated, inventory: inventory)
   }
 
   private static func inventorySecretCommand(
     _ arguments: inout Arguments,
     inventory: InventoryStore,
-    runtime: WorldRuntime
+    runtime: WorldRuntime,
+    productLock: ProductStateLock?,
+    layout: ProductLayout
   ) throws {
     let operation = try arguments.require("secret operation")
     let object = try inventory.resolve(arguments.require("Inventory object id"))
@@ -3018,14 +3678,28 @@ extension CommandExecutor {
       } else {
         data = Data(try readHiddenSecret(prompt: "Secret: ").utf8)
       }
-      let updated = try inventory.setSecret(id: object.id, fieldID: field, value: data)
+      let updated = try runApplicationMutation(
+        .inventorySecret(existingCredentialHandles: existingCredentialHandles(in: layout)),
+        productLock: productLock,
+        layout: layout,
+        inventory: inventory
+      ) {
+        try inventory.setSecret(id: object.id, fieldID: field, value: data)
+      }
       print("inventory_object_id: \(CLI.scalar(updated.id))")
       print("field: \(CLI.scalar(field))")
       print("present: true")
       print("revision: \(updated.revision)")
     case "clear":
       try arguments.requireEmpty()
-      let updated = try inventory.clearSecret(id: object.id, fieldID: field)
+      let updated = try runApplicationMutation(
+        .inventorySecret(existingCredentialHandles: existingCredentialHandles(in: layout)),
+        productLock: productLock,
+        layout: layout,
+        inventory: inventory
+      ) {
+        try inventory.clearSecret(id: object.id, fieldID: field)
+      }
       print("inventory_object_id: \(CLI.scalar(updated.id))")
       print("field: \(CLI.scalar(field))")
       print("present: false")
@@ -3038,7 +3712,9 @@ extension CommandExecutor {
   private static func inventoryCapabilityCommand(
     _ arguments: inout Arguments,
     inventory: InventoryStore,
-    runtime: WorldRuntime
+    runtime: WorldRuntime,
+    productLock: ProductStateLock?,
+    layout: ProductLayout
   ) throws {
     let operation = try arguments.require("capability operation")
     let object = try inventory.resolve(arguments.require("Inventory object id"))
@@ -3058,10 +3734,16 @@ extension CommandExecutor {
           }
           return capability
         })
-      let updated =
+      let updated = try runApplicationMutation(
+        .inventoryCapability,
+        productLock: productLock,
+        layout: layout,
+        inventory: inventory
+      ) {
         operation == "grant"
-        ? try inventory.grant(id: object.id, capabilities: capabilities)
-        : try inventory.revoke(id: object.id, capabilities: capabilities)
+          ? try inventory.grant(id: object.id, capabilities: capabilities)
+          : try inventory.revoke(id: object.id, capabilities: capabilities)
+      }
       printCapabilities(updated)
       print("revision: \(updated.revision)")
     default:
@@ -3071,7 +3753,9 @@ extension CommandExecutor {
 
   private static func inventoryActionCommand(
     _ arguments: inout Arguments,
-    inventory: InventoryStore
+    inventory: InventoryStore,
+    productLock: ProductStateLock?,
+    layout: ProductLayout
   ) throws {
     let operation = try arguments.require("action operation")
     let object = try inventory.resolve(arguments.require("Inventory object id"))
@@ -3116,15 +3800,29 @@ extension CommandExecutor {
         )
       }
       let submitted = try resolveManagementInputs(assignments, action: action)
-      let result = try inventory.runAction(
-        id: object.id,
-        actionID: actionID,
-        inputs: action.parameters.map { submitted[$0]! }
-      )
+      let invoke = {
+        try inventory.runAction(
+          id: object.id,
+          actionID: actionID,
+          inputs: action.parameters.map { submitted[$0]! }
+        )
+      }
+      let result =
+        if action.mutating {
+          try runApplicationMutation(
+            .inventoryAction,
+            productLock: productLock,
+            layout: layout,
+            inventory: inventory,
+            operation: invoke
+          )
+        } else {
+          try invoke()
+        }
       print("inventory_object_id: \(CLI.scalar(result.0.id))")
       print("action: \(CLI.scalar(actionID))")
       print("revision: \(result.0.revision)")
-      print("result: \(try inlineJSON(result.1))")
+      print("result: \(try inlineJSON(CLI.humanObjectProjection(result.1)))")
     default:
       throw MikroKhorosError.command("action operation must be list or run")
     }
@@ -3159,7 +3857,9 @@ extension CommandExecutor {
       try arguments.requireEmpty()
       print(
         try JSONOutput.render(
-          inventory.renderView(id: object.id, viewID: viewID, worldObject: selected)
+          CLI.humanObjectProjection(
+            inventory.renderView(id: object.id, viewID: viewID, worldObject: selected)
+          )
         )
       )
     default:
@@ -3171,7 +3871,9 @@ extension CommandExecutor {
     _ arguments: inout Arguments,
     inventory: InventoryStore,
     runtime: WorldRuntime,
-    worldURL: URL
+    worldURL: URL,
+    productLock: ProductStateLock?,
+    layout: ProductLayout
   ) throws {
     let operation = try arguments.require("copies operation")
     switch operation {
@@ -3187,6 +3889,7 @@ extension CommandExecutor {
         deploymentID: deploymentID,
         listenedOnly: listened
       )
+      let locations = try objectLocationIndex(for: runtime)
       if objects.isEmpty {
         print("copies: []")
       } else {
@@ -3194,9 +3897,10 @@ extension CommandExecutor {
         for object in objects {
           print("  - object_id: \(CLI.scalar(object.hash))")
           print("    deployment_id: \(CLI.scalar(object.lineage!.deploymentID))")
+          print("    type: \(CLI.scalar(CLI.humanObjectType(object.typeName)))")
           print("    source_revision: \(object.lineage!.inventoryRevision)")
           print("    listened: \(runtime.listeners.contains(object.hash))")
-          print("    location: \(CLI.scalar(objectLocation(object, harness: runtime.harness)))")
+          print("    location: \(CLI.scalar(try objectLocation(object, index: locations)))")
         }
       }
     case "show":
@@ -3209,7 +3913,9 @@ extension CommandExecutor {
           "the selected object is not an Inventory-backed world copy"
         )
       }
-      var snapshot = try runtime.harness.administrativeSnapshot(for: object.hash)
+      var snapshot = CLI.humanObjectProjection(
+        try runtime.harness.administrativeSnapshot(for: object.hash)
+      )
       if case .object(var values) = snapshot {
         values["listener_enabled"] = .bool(runtime.listeners.contains(object.hash))
         let notificationCount = WorldNotificationProjection.orderedSnapshots(from: runtime)
@@ -3238,6 +3944,8 @@ extension CommandExecutor {
       let recursive = arguments.flag("--recursive")
       let dryRun = arguments.flag("--dry-run")
       let yes = arguments.flag("--yes")
+      let confirmFirst = arguments.flag("--confirm-first")
+      let confirmSecond = arguments.flag("--confirm-second")
       try arguments.requireEmpty()
       let selectedFamilies =
         (objectIDs.isEmpty ? 0 : 1) + (deploymentIDs.isEmpty ? 0 : 1)
@@ -3245,6 +3953,37 @@ extension CommandExecutor {
       guard selectedFamilies == 1 else {
         throw MikroKhorosError.command(
           "choose exactly one deletion scope: --object, --deployment, or --all"
+        )
+      }
+
+      // One exact object in the selected World is the cell-delete use case.
+      // It has a stricter authority boundary than the historical broad copy
+      // scopes: resolve the selector once, verify its source lineage, then
+      // let WorldCellMutationService recompute the exact impact under the
+      // product lock.  Deployment/all scopes remain below for compatibility.
+      if objectIDs.count == 1, deploymentIDs.isEmpty, !all {
+        let objectQuery = objectIDs.first!
+        let object = try runtime.harness.resolveObject(objectQuery)
+        guard object.lineage?.inventoryObjectID == source.id else {
+          throw MikroKhorosError.runtime(
+            "inventory.copy_scope_mismatch",
+            "the selected World object does not descend from this Inventory source",
+            details: ["object": object.hash, "inventory_object": source.id]
+          )
+        }
+        return try inventoryCellDeleteCommand(
+          inventory: inventory,
+          runtime: runtime,
+          object: object,
+          dryRun: dryRun,
+          yes: yes,
+          confirmFirst: confirmFirst,
+          confirmSecond: confirmSecond
+        )
+      }
+      guard !confirmFirst && !confirmSecond else {
+        throw MikroKhorosError.command(
+          "--confirm-first and --confirm-second are supported only for one exact --object cell deletion"
         )
       }
       let scope: WorldCopyDeleteScope =
@@ -3265,15 +4004,174 @@ extension CommandExecutor {
         yes: yes,
         question: "Delete \(preview.affectedObjectIDs.count) concrete world object(s)?"
       )
-      _ = try runtime.deleteCopies(
-        inventoryID: source.id,
-        scope: scope,
-        recursive: recursive
-      )
-      try saveWorld(runtime)
+      try runApplicationMutation(
+        .worldRuntime(worldID: runtime.harness.world.hash),
+        productLock: productLock,
+        layout: layout,
+        inventory: inventory
+      ) {
+        _ = try runtime.deleteCopies(
+          inventoryID: source.id,
+          scope: scope,
+          recursive: recursive
+        )
+        try saveWorld(runtime)
+      }
       print("status: deleted")
     default:
       throw MikroKhorosError.command("copies operation must be list, show, or delete")
+    }
+  }
+
+  /// Routes one exact World object through the cell mutation application
+  /// service.  Broad deployment/all copy scopes stay on the compatibility
+  /// path above, but a cell selection must not silently fall back to a source
+  /// deletion or a one-click recursive mutation.
+  private static func inventoryCellDeleteCommand(
+    inventory: InventoryStore,
+    runtime: WorldRuntime,
+    object: MikroObject,
+    dryRun: Bool,
+    yes: Bool,
+    confirmFirst: Bool,
+    confirmSecond: Bool
+  ) throws {
+    let service = try WorldCellMutationService(
+      inventory: inventory,
+      root: MikroKhorosPaths.root,
+      configuration: runtime.configuration,
+      transactionBoundary: ProductApplicationTransactionCoordinator(
+        layout: ProductLayout(canonicalRoot: MikroKhorosPaths.root)
+      )
+    )
+    let preview = try service.previewDelete(
+      worldID: runtime.harness.world.hash,
+      objectID: object.hash
+    )
+    printWorldCellDeletionPreview(preview)
+    guard !dryRun else {
+      print("status: dry_run")
+      return
+    }
+
+    if !preview.requiresTwoStepConfirmation {
+      try requireConfirmation(
+        yes: yes,
+        question: "Delete exact World object \(object.hash)?"
+      )
+      _ = try service.delete(
+        worldID: runtime.harness.world.hash,
+        objectID: object.hash
+      )
+      print("status: deleted")
+      return
+    }
+
+    guard isInteractiveInput || (confirmFirst && confirmSecond) else {
+      throw MikroKhorosError.runtime(
+        "world.cell_delete_confirmation_required",
+        "deleting this exact World object affects a subtree or live custody binding",
+        details: [
+          "required_flags": "--confirm-first --confirm-second",
+          "affected_objects": String(preview.affectedObjectIDs.count),
+          "custody_objects": String(preview.custodyObjectIDs.count),
+          "agent_bindings": String(preview.agentBindingIDs.count),
+        ],
+        suggestions: [
+          "repeat with --confirm-first --confirm-second; the service still enforces the five-second delay"
+        ]
+      )
+    }
+
+    let challenge = try service.beginDelete(
+      worldID: runtime.harness.world.hash,
+      objectID: object.hash
+    )
+    do {
+      if isInteractiveInput {
+        guard
+          try askWorldCellDeleteConfirmation(
+            "Delete \(challenge.preview.affectedObjectIDs.count) exact World object(s) and all selected contents"
+          )
+        else {
+          service.cancelConfirmation(token: challenge.token)
+          throw MikroKhorosError.runtime(
+            "command.cancelled",
+            "World object deletion cancelled"
+          )
+        }
+      }
+
+      _ = try service.confirmFirst(token: challenge.token)
+      print("first_confirmation: accepted")
+      print(
+        "second_confirmation: locked (about \(challenge.secondsUntilUnlocked(at: Date())) seconds)"
+      )
+      try awaitWorldCellDeleteUnlock(challenge)
+      print("second_confirmation: unlocked")
+
+      if isInteractiveInput {
+        guard
+          try askWorldCellDeleteConfirmation(
+            "Confirm permanently deleting the exact World object set"
+          )
+        else {
+          service.cancelConfirmation(token: challenge.token)
+          throw MikroKhorosError.runtime(
+            "command.cancelled",
+            "World object deletion cancelled"
+          )
+        }
+      }
+
+      _ = try service.confirmSecond(token: challenge.token)
+      print("status: deleted")
+    } catch {
+      // A challenge is single-use once the second step starts; cancelling is
+      // harmless there and closes all earlier error/cancel paths.
+      service.cancelConfirmation(token: challenge.token)
+      throw error
+    }
+  }
+
+  private static func printWorldCellDeletionPreview(
+    _ preview: WorldCellDeletionPreview
+  ) {
+    print("world_cell_deletion_preview:")
+    print("  world_id: \(CLI.scalar(preview.worldID))")
+    print("  object_id: \(CLI.scalar(preview.objectID))")
+    print("  inventory_source_id: \(CLI.scalar(preview.inventoryObjectID))")
+    print("  requires_two_confirmations: \(preview.requiresTwoStepConfirmation)")
+    print("  affected_objects: \(preview.affectedObjectIDs.count)")
+    print("  custody_objects: \(preview.custodyObjectIDs.count)")
+    print("  agent_bindings: \(preview.agentBindingIDs.count)")
+    if !preview.affectedObjectIDs.isEmpty {
+      print("  affected_object_ids:")
+      for id in preview.affectedObjectIDs { print("    - \(CLI.scalar(id))") }
+    }
+  }
+
+  private static func askWorldCellDeleteConfirmation(_ question: String) throws -> Bool {
+    guard isInteractiveInput else { return false }
+    guard let answer = try CommandRuntimeIO.readLine(prompt: "\(question) [y/N]: ") else {
+      return false
+    }
+    switch answer.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+    case "y", "yes": return true
+    default: return false
+    }
+  }
+
+  private static func awaitWorldCellDeleteUnlock(
+    _ challenge: WorldCellDeletionChallenge
+  ) throws {
+    while true {
+      let remaining = challenge.unlocksAt.timeIntervalSince(Date())
+      guard remaining > 0 else { return }
+      // The interactive console is synchronous, so use the same bounded
+      // runtime sleep mechanism as other CLI confirmation paths without
+      // weakening the service's timestamp check.
+      Thread.sleep(forTimeInterval: min(1, max(0.001, remaining)))
     }
   }
 
@@ -3281,15 +4179,24 @@ extension CommandExecutor {
     _ arguments: inout Arguments,
     inventory: InventoryStore,
     runtime: WorldRuntime,
-    worldURL: URL
+    worldURL: URL,
+    productLock: ProductStateLock?,
+    layout: ProductLayout
   ) throws {
     let operation = try arguments.require("listener operation")
     switch operation {
     case "enable", "disable":
       let query = try arguments.require("world object id")
       try arguments.requireEmpty()
-      try runtime.setListener(operation == "enable", objectQuery: query)
-      try saveWorld(runtime)
+      try runApplicationMutation(
+        .worldListener(worldID: runtime.harness.world.hash),
+        productLock: productLock,
+        layout: layout,
+        inventory: inventory
+      ) {
+        try runtime.setListener(operation == "enable", objectQuery: query)
+        try saveWorld(runtime)
+      }
       let object = try runtime.harness.resolveObject(query)
       print("object_id: \(CLI.scalar(object.hash))")
       print("listener_enabled: \(operation == "enable")")
@@ -3395,7 +4302,9 @@ extension CommandExecutor {
     _ arguments: inout Arguments,
     inventory: InventoryStore,
     runtime: WorldRuntime,
-    worldURL: URL
+    worldURL: URL,
+    productLock: ProductStateLock?,
+    layout: ProductLayout
   ) throws {
     let operation = try arguments.require("restock operation")
     switch operation {
@@ -3410,14 +4319,22 @@ extension CommandExecutor {
       let coordinate = try arguments.value(for: "--at").map(CLI.coordinate) ?? .origin
       let autoAdapt = arguments.flag("--auto-adapt")
       try arguments.requireEmpty()
-      let rule = try runtime.createRestockRule(
-        inventoryID: inventoryID,
-        merchantQuery: merchant,
-        price: price,
-        at: coordinate,
-        autoAdapt: autoAdapt
-      )
-      try saveWorld(runtime)
+      let rule = try runApplicationMutation(
+        .worldRestock(worldID: runtime.harness.world.hash),
+        productLock: productLock,
+        layout: layout,
+        inventory: inventory
+      ) {
+        let rule = try runtime.createRestockRule(
+          inventoryID: inventoryID,
+          merchantQuery: merchant,
+          price: price,
+          at: coordinate,
+          autoAdapt: autoAdapt
+        )
+        try saveWorld(runtime)
+        return rule
+      }
       printRestockRule(rule)
     case "list":
       let inventoryID = try arguments.value(for: "--inventory").map {
@@ -3460,8 +4377,16 @@ extension CommandExecutor {
         throw MikroKhorosError.command("restock set requires --price or --enabled")
       }
       try arguments.requireEmpty()
-      let rule = try runtime.updateRestockRule(query, price: price, enabled: enabled)
-      try saveWorld(runtime)
+      let rule = try runApplicationMutation(
+        .worldRestock(worldID: runtime.harness.world.hash),
+        productLock: productLock,
+        layout: layout,
+        inventory: inventory
+      ) {
+        let rule = try runtime.updateRestockRule(query, price: price, enabled: enabled)
+        try saveWorld(runtime)
+        return rule
+      }
       printRestockRule(rule)
     case "run":
       let query = try arguments.require("restock rule id")
@@ -3471,8 +4396,16 @@ extension CommandExecutor {
         } ?? 1
       try arguments.requireEmpty()
       let before = try runtime.resolveRestockRule(query).createdObjectIDs.count
-      let rule = try runtime.runRestockRule(query, count: count)
-      try saveWorld(runtime)
+      let rule = try runApplicationMutation(
+        .worldRestock(worldID: runtime.harness.world.hash),
+        productLock: productLock,
+        layout: layout,
+        inventory: inventory
+      ) {
+        let rule = try runtime.runRestockRule(query, count: count)
+        try saveWorld(runtime)
+        return rule
+      }
       printRestockRule(rule)
       print("created_now: \(rule.createdObjectIDs.count - before)")
     case "delete":
@@ -3481,8 +4414,15 @@ extension CommandExecutor {
       try arguments.requireEmpty()
       let rule = try runtime.resolveRestockRule(query)
       try requireConfirmation(yes: yes, question: "Delete restock rule \(rule.id)?")
-      try runtime.deleteRestockRule(rule.id)
-      try saveWorld(runtime)
+      try runApplicationMutation(
+        .worldRestock(worldID: runtime.harness.world.hash),
+        productLock: productLock,
+        layout: layout,
+        inventory: inventory
+      ) {
+        try runtime.deleteRestockRule(rule.id)
+        try saveWorld(runtime)
+      }
       print("deleted_restock_rule: \(CLI.scalar(rule.id))")
       print("existing_stock_changed: false")
     default:
@@ -3678,16 +4618,51 @@ extension CommandExecutor {
     }
   }
 
-  private static func objectLocation(_ object: MikroObject, harness: Harness) -> String {
-    if let pair = harness.agents.lazy.compactMap({ agent in
-      HoldingNumber.allCases.first(where: { agent.holdings[$0] === object }).map { (agent, $0) }
-    }).first {
-      return "holding \(pair.1.rawValue) of agent #\(pair.0.hash)"
+  /// Resolves the one authoritative location for a concrete object.
+  ///
+  /// `MikroObject.parentSpace` only describes a direct container edge and
+  /// cannot represent an agent attachment or holding root. Building the same
+  /// bounded index used by WorldRuntime's projections gives the CLI a
+  /// complete path for every valid object and makes a valid Backpack
+  /// attachment impossible to mis-report as `detached`.
+  private static func objectLocationIndex(for runtime: WorldRuntime) throws -> ObjectLocationIndex {
+    let (maximumDepth, overflow) = runtime.harness.limits.maximumObjectInvocationDepth
+      .multipliedReportingOverflow(by: 64)
+    guard !overflow, maximumDepth > 0 else {
+      throw MikroKhorosError.runtime(
+        "world.object_location_unavailable",
+        "the world object location index cannot be constructed"
+      )
     }
-    if let space = object.parentSpace, let coordinate = object.coordinate {
-      return "\(coordinate)@\(harness.spacePath(space))"
+    let index: ObjectLocationIndex
+    do {
+      index = try ObjectLocationIndex(
+        world: runtime.harness.world,
+        registeredObjects: runtime.harness.objects,
+        agents: runtime.harness.agents,
+        maxDepth: maximumDepth
+      )
+    } catch {
+      throw MikroKhorosError.runtime(
+        "world.object_location_unavailable",
+        "the selected world has no authoritative object locations"
+      )
     }
-    return "detached"
+    return index
+  }
+
+  private static func objectLocation(
+    _ object: MikroObject,
+    index: ObjectLocationIndex
+  ) throws -> String {
+    guard let location = index.location(for: object) else {
+      throw MikroKhorosError.runtime(
+        "world.object_location_unavailable",
+        "the selected world object has no authoritative location",
+        details: ["object_id": object.hash]
+      )
+    }
+    return location.locationPath.description
   }
 
   private static func encodableJSON<Value: Encodable>(_ value: Value) throws -> JSONValue {
@@ -3741,6 +4716,35 @@ extension CommandExecutor {
       )
     }
     return submitted
+  }
+
+  /// Parses the generic context passed to a world-object view. Views do not
+  /// own an action parameter list: their declared result is output-only, while
+  /// `enteredValues` is bounded context for navigation/composer views. Keep
+  /// the same `key=value` surface as world actions, but preserve JSON types so
+  /// `false`, `0`, empty collections, and nested selectors are not flattened
+  /// into strings before the SDK host sees them.
+  private static func resolveManagementViewInputs(
+    _ assignments: [String]
+  ) throws -> [String: JSONValue] {
+    var values: [String: JSONValue] = [:]
+    for assignment in assignments {
+      let (key, rawValue) = try splitAssignment(assignment)
+      guard values[key] == nil else {
+        throw MikroKhorosError.command("management view input '\(key)' is repeated")
+      }
+      guard key.count <= 128, !key.contains(where: { $0.isWhitespace || $0.isNewline }) else {
+        throw MikroKhorosError.command(
+          "management view input field must be a bounded single-line identifier"
+        )
+      }
+      // Keep the action-input convention for unquoted text (and for an
+      // intentionally empty string), while decoding JSON literals/arrays/
+      // objects into their native `JSONValue` shape when supplied.
+      let value = StructuredTextParser.parse(rawValue) ?? .string(rawValue)
+      values[key] = value
+    }
+    return values
   }
 
   private static func managementInputText(_ value: JSONValue) -> String {
@@ -3842,7 +4846,8 @@ extension CommandExecutor {
       .inventoryRestockList, .inventoryRestockShow, .inventoryRestockSet,
       .inventoryRestockRun, .inventoryRestockDelete, .worldList, .worldUse,
       .worldCreate, .worldRename, .worldDelete, .worldTemplateList,
-      .worldTemplateShow, .worldTemplateStatus, .worldTemplateApply, .worldShow,
+      .worldTemplateShow, .worldTemplateCreate, .worldTemplateStatus,
+      .worldTemplateApply, .worldShow,
       .worldInspect, .worldExport, .worldObjectList, .worldObjectShow,
       .worldObjectInterface, .worldObjectActionList, .worldObjectActionRun,
       .worldObjectViewList, .worldObjectViewShow, .worldObjectMove:
@@ -3859,6 +4864,7 @@ extension CommandExecutor {
       .inventoryReportsFollow, .inventoryRestockCreate, .inventoryRestockList,
       .inventoryRestockShow, .inventoryRestockSet, .inventoryRestockRun,
       .inventoryRestockDelete, .worldTemplateStatus, .worldTemplateApply,
+      .worldTemplateCreate,
       .worldShow, .worldInspect, .worldExport, .worldObjectList, .worldObjectShow,
       .worldObjectInterface, .worldObjectActionList, .worldObjectActionRun,
       .worldObjectViewList, .worldObjectViewShow, .worldObjectMove:
@@ -3898,6 +4904,42 @@ extension CommandExecutor {
       )
     }
     return runtime.harness.world.hash
+  }
+
+  /// The World root is the cell-mutation boundary.  A destination such as a
+  /// facility/container remains on the legacy deployment path because it is
+  /// a local-space placement operation, not an Add action on the selected
+  /// World grid.  Resolve aliases through the authoritative object graph so
+  /// a world name or ID prefix cannot accidentally be treated as a child.
+  private static func isWorldRootInstall(
+    _ command: ParsedCommand,
+    runtime: WorldRuntime
+  ) -> Bool {
+    guard command.kind == .inventoryDeploy else { return false }
+    let query = command.fieldValues["to"]?.last ?? "world"
+    return isWorldRootDestination(query, runtime: runtime)
+  }
+
+  private static func isWorldRootDestination(
+    _ query: String,
+    runtime: WorldRuntime
+  ) -> Bool {
+    if query.caseInsensitiveCompare("world") == .orderedSame {
+      return true
+    }
+    guard let resolved = try? runtime.harness.resolveObject(query) else { return false }
+    return resolved === runtime.harness.world
+  }
+
+  /// Only one exact `--object` target is eligible for the cell service.  The
+  /// older deployment/all scopes intentionally stay available for
+  /// compatibility and continue to use their existing broad preview path.
+  private static func isExactWorldCellDelete(_ command: ParsedCommand) -> Bool {
+    guard command.kind == .inventoryCopiesDelete else { return false }
+    let objectIDs = command.fieldValues["object"] ?? []
+    let deploymentIDs = command.fieldValues["deployment"] ?? []
+    let all = command.fieldValues["all"]?.last == "true"
+    return objectIDs.count == 1 && deploymentIDs.isEmpty && !all
   }
 
   private static func synchronizeAgentCatalog(
@@ -3953,6 +4995,98 @@ extension CommandExecutor {
     if nextDocument != original { try agents.restoreDocument(nextDocument) }
   }
 
+  /// Runs every remaining legacy mutation through the application composition
+  /// boundary. The runner already retains the canonical product lock, so the
+  /// lock is passed through explicitly and never reacquired here.
+  private static func runApplicationMutation<T>(
+    _ mutation: ProductApplicationMutation,
+    productLock: ProductStateLock?,
+    layout: ProductLayout,
+    inventory: InventoryStore? = nil,
+    agents: AgentStore? = nil,
+    worlds: WorldCatalogStore? = nil,
+    operation: () throws -> T
+  ) throws -> T {
+    guard let productLock else {
+      throw MikroKhorosError.runtime(
+        "persistence.lock_not_held",
+        "the application mutation requires the product lock"
+      )
+    }
+    let priorInventory = inventory?.document
+    let priorAgents = agents?.document
+    let priorWorlds = worlds?.document
+    return try ProductApplicationTransactionCoordinator(layout: layout).run(
+      mutation,
+      whileHolding: productLock,
+      operation: operation,
+      restoreInMemory: {
+        if let inventory, let priorInventory {
+          try inventory.restoreDocument(priorInventory, persist: false)
+        }
+        if let agents, let priorAgents {
+          try agents.restoreDocument(priorAgents, persist: false)
+        }
+        if let worlds, let priorWorlds {
+          try worlds.restoreDocument(priorWorlds, persist: false)
+        }
+      }
+    )
+  }
+
+  private static func runApplicationMutation<T>(
+    _ mutation: ProductApplicationMutation,
+    productLock: ProductStateLock?,
+    layout: ProductLayout,
+    inventory: InventoryStore? = nil,
+    agents: AgentStore? = nil,
+    worlds: WorldCatalogStore? = nil,
+    operation: () async throws -> T
+  ) async throws -> T {
+    guard let productLock else {
+      throw MikroKhorosError.runtime(
+        "persistence.lock_not_held",
+        "the application mutation requires the product lock"
+      )
+    }
+    let priorInventory = inventory?.document
+    let priorAgents = agents?.document
+    let priorWorlds = worlds?.document
+    return try await ProductApplicationTransactionCoordinator(layout: layout).run(
+      mutation,
+      whileHolding: productLock,
+      operation: operation,
+      restoreInMemory: {
+        if let inventory, let priorInventory {
+          try inventory.restoreDocument(priorInventory, persist: false)
+        }
+        if let agents, let priorAgents {
+          try agents.restoreDocument(priorAgents, persist: false)
+        }
+        if let worlds, let priorWorlds {
+          try worlds.restoreDocument(priorWorlds, persist: false)
+        }
+      }
+    )
+  }
+
+  /// Credential garbage collection can remove any unreferenced opaque
+  /// version while an Inventory mutation is saved. Include every currently
+  /// retained version as an exact transaction target; new secret versions are
+  /// self-cleaned by `InventoryStore.setSecret` if the Inventory write fails.
+  private static func existingCredentialHandles(in layout: ProductLayout) -> Set<String> {
+    guard
+      let urls = try? FileManager.default.contentsOfDirectory(
+        at: layout.credentialsDirectoryURL,
+        includingPropertiesForKeys: nil,
+        options: [.skipsHiddenFiles]
+      )
+    else { return [] }
+    return Set(
+      urls.map(\.lastPathComponent).filter(InventoryIdentity.isValid)
+    )
+  }
+
   private static func saveWorld(_ runtime: WorldRuntime) throws {
     let url = try WorldStore.url(for: runtime.harness.world.hash)
     let references = runtime.activeInventoryArtifactReferences
@@ -3979,18 +5113,30 @@ extension CommandExecutor {
     }
   }
 
+  private struct PendingRequestPersistenceOutcome {
+    let turn: AgentTurn?
+    let failure: Error?
+  }
+
   private static func handleReadyAgents(
     runtime: WorldRuntime,
-    worldURL: URL
+    inventory: InventoryStore?,
+    worldURL _: URL,
+    productLock: ProductStateLock?,
+    layout: ProductLayout
   ) async throws {
     for agent in runtime.harness.activeAgents
     where agent.aiProfile != nil && !agent.pendingBroadcasts.isEmpty {
-      guard
-        let turn = try await handlePendingRequestPersistingInvalidation(
-          runtime: runtime, agent: agent
-        )
-      else { continue }
-      try saveWorld(runtime)
+      let outcome = try await runApplicationMutation(
+        .worldRuntime(worldID: runtime.harness.world.hash),
+        productLock: productLock,
+        layout: layout,
+        inventory: inventory
+      ) {
+        try await persistPendingRequest(runtime: runtime, agent: agent)
+      }
+      if let requestError = outcome.failure { throw requestError }
+      guard let turn = outcome.turn else { continue }
       print("agent_turn: \(CLI.scalar(agent.hash))")
       print(turn.text)
     }
@@ -3999,15 +5145,17 @@ extension CommandExecutor {
   /// A provider transport/protocol failure invalidates the native session in
   /// memory. Persist that invalidation before surfacing the original failure,
   /// while leaving the unread world event available for an explicit retry.
-  private static func handlePendingRequestPersistingInvalidation(
+  private static func persistPendingRequest(
     runtime: WorldRuntime,
     agent: Agent
-  ) async throws -> AgentTurn? {
+  ) async throws -> PendingRequestPersistenceOutcome {
     do {
-      return try await runtime.handlePendingRequest(for: agent)
+      let turn = try await runtime.handlePendingRequest(for: agent)
+      if turn != nil { try saveWorld(runtime) }
+      return PendingRequestPersistenceOutcome(turn: turn, failure: nil)
     } catch let requestError {
       try saveWorld(runtime)
-      throw requestError
+      return PendingRequestPersistenceOutcome(turn: nil, failure: requestError)
     }
   }
 
@@ -4051,7 +5199,7 @@ extension CommandExecutor {
         for item in runtime.harness.world.container!.items {
           print("    - position: \(CLI.scalar(item.coordinate.description))")
           print("      id: \(CLI.scalar(item.object.hash))")
-          print("      type: \(CLI.scalar(item.object.typeName))")
+          print("      type: \(CLI.scalar(CLI.humanObjectType(item.object.typeName)))")
           print("      name: \(CLI.scalar(item.object.name))")
         }
       }
@@ -4075,7 +5223,7 @@ extension CommandExecutor {
       } else {
         snapshot = runtime.administrativeWorldSnapshot()
       }
-      print(try JSONOutput.render(snapshot))
+      print(try JSONOutput.render(CLI.humanObjectProjection(snapshot)))
     case "export":
       try arguments.requireEmpty()
       print(try JSONOutput.render(runtime.document))
@@ -4088,7 +5236,8 @@ extension CommandExecutor {
     _ arguments: inout Arguments,
     inventory: InventoryStore,
     runtime: WorldRuntime,
-    productLock: ProductStateLock
+    productLock: ProductStateLock,
+    layout: ProductLayout
   ) throws {
     guard try arguments.require("world operation") == "object" else {
       throw MikroKhorosError.command("world object command is required")
@@ -4099,7 +5248,7 @@ extension CommandExecutor {
         query == "world"
           ? runtime.harness.world.hash : try runtime.harness.resolveObject(query).hash
       }
-      let type = try arguments.value(for: "--type")
+      let type = try arguments.value(for: "--type").map(CLI.runtimeObjectType)
       let inventoryID = try arguments.value(for: "--inventory").map {
         try inventory.resolve($0).id
       }
@@ -4107,44 +5256,42 @@ extension CommandExecutor {
         try runtime.resolveDeploymentID($0, inventoryID: inventoryID)
       }
       try arguments.requireEmpty()
-      // The ordinary Human view lists one installed root per world Using
-      // surface. Concrete children, lifecycle equipment, and merchant stock
-      // remain available to the explicit low-level filters without being
-      // presented as additional installed objects.
-      let requestsConcreteListing = container != nil || type != nil || deployment != nil
-      let objects =
-        requestsConcreteListing
-        ? runtime.concreteObjects(
-          containerID: container,
-          type: type,
-          packageID: nil,
-          inventoryID: inventoryID,
-          deploymentID: deployment
-        )
-        : runtime.worldUsingObjects(inventoryID: inventoryID)
+      // This is the exact concrete-object index, not the Inventory source
+      // catalog and not the root-only Using navigation.  Agent lifecycle
+      // instances, owned children, nested objects, holdings, and fixed
+      // attachments therefore remain discoverable by their stable ID.
+      let objects = runtime.concreteObjects(
+        containerID: container,
+        type: type,
+        packageID: nil,
+        inventoryID: inventoryID,
+        deploymentID: deployment
+      )
+      let locations = try objectLocationIndex(for: runtime)
       if objects.isEmpty {
         print("objects: []")
       } else {
         print("objects:")
         for object in objects {
           print("  - id: \(CLI.scalar(object.hash))")
-          print("    type: \(CLI.scalar(object.typeName))")
+          print("    type: \(CLI.scalar(CLI.humanObjectType(object.typeName)))")
           print("    name: \(CLI.scalar(object.name))")
-          print("    location: \(CLI.scalar(objectLocation(object, harness: runtime.harness)))")
+          print("    location: \(CLI.scalar(try objectLocation(object, index: locations)))")
           print("    instance_revision: \(object.instanceRevision)")
           print(
             "    inventory: \(object.lineage.map { CLI.scalar($0.inventoryObjectID) } ?? "null")")
-          if !requestsConcreteListing {
-            print("    surface: using")
-          }
         }
       }
     case "show":
       let object = try runtime.exactWorldObject(arguments.require("world object id"))
       try arguments.requireEmpty()
       var values: [String: JSONValue] = [
-        "administrative": try runtime.harness.administrativeSnapshot(for: object.hash),
-        "management": try runtime.worldManagementInterface(for: object.hash),
+        "administrative": CLI.humanObjectProjection(
+          try runtime.harness.administrativeSnapshot(for: object.hash)
+        ),
+        "management": CLI.humanObjectProjection(
+          try runtime.worldManagementInterface(for: object.hash)
+        ),
       ]
       if let stateful = object as? RuntimeAdapterObject {
         values["adapter"] = .object([
@@ -4153,16 +5300,22 @@ extension CommandExecutor {
           "state": .object(stateful.runtimeAdapterState),
         ])
       }
-      print(try JSONOutput.render(JSONValue.object(values)))
+      print(try JSONOutput.render(CLI.humanObjectProjection(JSONValue.object(values))))
     case "interface":
       let id = try runtime.exactWorldObject(arguments.require("world object id")).hash
       try arguments.requireEmpty()
-      print(try JSONOutput.render(runtime.worldManagementInterface(for: id)))
+      print(
+        try JSONOutput.render(
+          CLI.humanObjectProjection(runtime.worldManagementInterface(for: id))
+        )
+      )
     case "action":
       try worldObjectActionCommand(
         &arguments,
+        inventory: inventory,
         runtime: runtime,
-        productLock: productLock
+        productLock: productLock,
+        layout: layout
       )
     case "view":
       try worldObjectViewCommand(&arguments, runtime: runtime)
@@ -4174,13 +5327,21 @@ extension CommandExecutor {
       let coordinate = try arguments.value(for: "--at").map(CLI.coordinate) ?? .origin
       let autoAdapt = arguments.flag("--auto-adapt")
       try arguments.requireEmpty()
-      let actual = try runtime.moveWorldObject(
-        objectID: object.hash,
-        to: destination,
-        at: coordinate,
-        autoAdapt: autoAdapt
-      )
-      try saveWorld(runtime)
+      let actual = try runApplicationMutation(
+        .worldRuntime(worldID: runtime.harness.world.hash),
+        productLock: productLock,
+        layout: layout,
+        inventory: inventory
+      ) {
+        let actual = try runtime.moveWorldObject(
+          objectID: object.hash,
+          to: destination,
+          at: coordinate,
+          autoAdapt: autoAdapt
+        )
+        try saveWorld(runtime)
+        return actual
+      }
       print("object_id: \(CLI.scalar(object.hash))")
       print("destination: \(CLI.scalar(destination))")
       print("coordinate: \(CLI.scalar(actual.description))")
@@ -4193,8 +5354,10 @@ extension CommandExecutor {
 
   private static func worldObjectActionCommand(
     _ arguments: inout Arguments,
+    inventory: InventoryStore,
     runtime: WorldRuntime,
-    productLock: ProductStateLock
+    productLock: ProductStateLock,
+    layout: ProductLayout
   ) throws {
     let operation = try arguments.require("world object action operation")
     let object = try runtime.exactWorldObject(arguments.require("world object id"))
@@ -4238,12 +5401,19 @@ extension CommandExecutor {
       let submitted = try resolveManagementInputs(assignments, action: action)
       let result: JSONValue
       if action.mutating {
-        result = try runtime.runWorldManagementActionAtomically(
-          objectID: object.hash,
-          actionID: actionID,
-          inputs: action.parameters.map { submitted[$0]! },
-          whileHolding: productLock
-        )
+        result = try runApplicationMutation(
+          .worldObjectAction(worldID: runtime.harness.world.hash),
+          productLock: productLock,
+          layout: layout,
+          inventory: inventory
+        ) {
+          try runtime.runWorldManagementActionAtomically(
+            objectID: object.hash,
+            actionID: actionID,
+            inputs: action.parameters.map { submitted[$0]! },
+            whileHolding: productLock
+          )
+        }
       } else {
         result = try runtime.runWorldManagementAction(
           objectID: object.hash,
@@ -4254,7 +5424,7 @@ extension CommandExecutor {
       print("object_id: \(CLI.scalar(object.hash))")
       print("action: \(CLI.scalar(actionID))")
       print("instance_revision: \(object.instanceRevision)")
-      print("result: \(try inlineJSON(result))")
+      print("result: \(try inlineJSON(CLI.humanObjectProjection(result)))")
     default:
       throw MikroKhorosError.command("world object action operation must be list or run")
     }
@@ -4282,10 +5452,26 @@ extension CommandExecutor {
       }
     case "show":
       let viewID = try arguments.require("world object view id")
+      let assignments = try arguments.repeatedValues(for: "--input")
       try arguments.requireEmpty()
+      let enteredValues = try resolveManagementViewInputs(assignments)
+      // Validate the CLI payload at the same bounded SDK boundary used by
+      // Web and native Using hosts before handing it to the runtime adapter.
+      _ = try ObjectHumanUsingViewRequest(
+        worldID: runtime.harness.world.hash,
+        objectID: object.hash,
+        viewID: viewID,
+        enteredValues: enteredValues
+      )
       print(
         try JSONOutput.render(
-          runtime.renderWorldManagementView(objectID: object.hash, viewID: viewID)))
+          CLI.humanObjectProjection(
+            runtime.renderWorldManagementView(
+              objectID: object.hash,
+              viewID: viewID,
+              enteredValues: enteredValues
+            )
+          )))
     default:
       throw MikroKhorosError.command("world object view operation must be list or show")
     }

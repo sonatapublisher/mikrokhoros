@@ -95,6 +95,13 @@
                   <span class="row-subtitle" id="inventoryCount"></span>
                 </span>
               </button>
+              <button class="sidebar-row world-object-index-row" id="worldObjectIndexButton" type="button" aria-label="World objects" aria-haspopup="dialog" aria-expanded="false" hidden>
+                <span class="row-icon neutral-icon"><img src="/icons/phosphor/ph-cube.svg" alt=""></span>
+                <span class="row-copy">
+                  <span class="row-title">World objects</span>
+                  <span class="row-subtitle" id="worldObjectIndexCount"></span>
+                </span>
+              </button>
               <div id="pinnedObjects"></div>
             </div>
           </section>
@@ -152,11 +159,11 @@
                 </span>
                 <span class="notification-preview" id="notificationPreview">No notifications</span>
               </button>
-              <section class="floating-popover notification-popover" id="notificationPopover" role="dialog" aria-label="Notifications" hidden>
+              <section class="floating-popover notification-popover" id="notificationPopover" role="dialog" aria-labelledby="notificationTitle" aria-describedby="notificationDescription" tabindex="-1" hidden>
                 <div class="popover-header">
                   <div>
-                    <h2>Notifications</h2>
-                    <p>Recent human notifications from this exact world</p>
+                    <h2 id="notificationTitle">Notifications</h2>
+                    <p id="notificationDescription">Recent human notifications from this exact world</p>
                   </div>
                   <span class="quiet-badge" id="reportCount">Showing 0</span>
                 </div>
@@ -328,12 +335,78 @@
             <label class="field-label" for="worldNameInput">World name</label>
             <input class="text-field" id="worldNameInput" name="name" type="text" value="world" maxlength="128" autocomplete="off" required aria-describedby="worldNameHint worldCreateError">
             <p class="field-hint" id="worldNameHint">You can rename it later without changing its identity.</p>
+            <label class="field-label" id="worldTemplateChoiceLabel">Template</label>
+            <div class="menu-anchor form-menu-anchor">
+              <button class="text-field select-field" id="worldTemplateChoiceTrigger" type="button" aria-labelledby="worldTemplateChoiceLabel worldTemplateChoiceValue" aria-haspopup="menu" aria-expanded="false" aria-controls="worldTemplateChoiceMenu">
+                <span class="control-label" id="worldTemplateChoiceValue">default-khoros</span>
+                <img class="control-icon chevron" src="/icons/phosphor/caret-down.svg" alt="">
+              </button>
+              <div class="floating-menu form-select-menu" id="worldTemplateChoiceMenu" role="menu" hidden></div>
+            </div>
+            <p class="field-hint" id="worldTemplateChoiceHint">Choose default-khoros for the standard World foundation, or Empty to start blank.</p>
             <p class="form-error" id="worldCreateError" role="alert" hidden></p>
             <div class="compact-dialog-actions">
               <button class="dialog-button" id="worldCreateCancel" type="button">Cancel</button>
               <button class="dialog-button dialog-button-primary create-world-submit" id="worldCreateSubmit" type="submit">
                 <img class="control-icon" src="/icons/phosphor/plus.svg" alt="">
                 <span id="worldCreateSubmitLabel">Create</span>
+              </button>
+            </div>
+          </form>
+        </section>
+      </div>
+
+      <div class="dialog-backdrop" id="templateCreateBackdrop" hidden>
+        <section class="compact-dialog template-create-dialog" id="templateCreateDialog" role="dialog" aria-modal="true" aria-labelledby="templateCreateTitle" aria-describedby="templateCreateDescription" tabindex="-1">
+          <header class="compact-dialog-header">
+            <div>
+              <h1 id="templateCreateTitle">Create new template</h1>
+              <p id="templateCreateDescription">Capture the selected World as an immutable personal template.</p>
+            </div>
+          </header>
+          <form class="compact-form" id="templateCreateForm" novalidate>
+            <label class="field-label" id="templateCreateWorldLabel">Source World</label>
+            <div class="menu-anchor form-menu-anchor">
+              <button class="text-field select-field" id="templateCreateWorldTrigger" type="button" aria-labelledby="templateCreateWorldLabel templateCreateWorldValue" aria-haspopup="menu" aria-expanded="false" aria-controls="templateCreateWorldMenu">
+                <span class="control-label" id="templateCreateWorldValue">Choose a World…</span>
+                <img class="control-icon chevron" src="/icons/phosphor/caret-down.svg" alt="">
+              </button>
+              <div class="floating-menu form-select-menu" id="templateCreateWorldMenu" role="menu" hidden></div>
+            </div>
+            <p class="field-hint" id="templateCreateWorldHint">Only objects in the spatial World are captured; agent custody and private state are excluded.</p>
+
+            <label class="field-label" for="templateCreateID">Template ID</label>
+            <input class="text-field" id="templateCreateID" name="template_id" type="text" maxlength="256" autocomplete="off" placeholder="my-template" required>
+            <p class="field-hint">A stable identifier for this immutable template version.</p>
+
+            <label class="field-label" for="templateCreateVersion">Version</label>
+            <input class="text-field" id="templateCreateVersion" name="version" type="text" value="1.0.0" maxlength="32" autocomplete="off" inputmode="numeric" required>
+
+            <label class="field-label" for="templateCreateName">Display name</label>
+            <input class="text-field" id="templateCreateName" name="display_name" type="text" maxlength="128" autocomplete="off" placeholder="My World template" required>
+
+            <label class="field-label" for="templateCreateSummary">Summary <span class="field-optional">Optional</span></label>
+            <textarea class="text-field template-create-textarea" id="templateCreateSummary" name="summary" maxlength="512" rows="3" autocomplete="off" placeholder="What this template is for"></textarea>
+
+            <section class="template-capture-preview" id="templateCreatePreviewPanel" aria-live="polite" aria-labelledby="templateCreatePreviewTitle" hidden>
+              <div class="template-capture-preview-heading">
+                <h2 id="templateCreatePreviewTitle">Capture preview</h2>
+                <span class="template-capture-preview-state" id="templateCreatePreviewState">Not previewed</span>
+              </div>
+              <div class="template-capture-counts" id="templateCreateCounts"></div>
+              <div class="template-capture-list" id="templateCreateExclusions"></div>
+              <div class="template-capture-list" id="templateCreateIssues"></div>
+            </section>
+            <p class="form-error" id="templateCreateError" role="alert" hidden></p>
+            <div class="compact-dialog-actions template-create-actions">
+              <button class="dialog-button" id="templateCreateCancel" type="button">Cancel</button>
+              <button class="dialog-button" id="templateCreatePreviewButton" type="button">
+                <img class="control-icon" src="/icons/phosphor/eye.svg" alt="">
+                <span>Preview</span>
+              </button>
+              <button class="dialog-button dialog-button-primary" id="templateCreateSubmit" type="submit" disabled>
+                <img class="control-icon" src="/icons/phosphor/plus.svg" alt="">
+                <span id="templateCreateSubmitLabel">Create template</span>
               </button>
             </div>
           </form>

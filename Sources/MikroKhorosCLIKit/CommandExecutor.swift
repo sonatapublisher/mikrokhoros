@@ -71,7 +71,7 @@ public enum CommandExecutor {
       .inventoryReportsFollow, .inventoryRestockCreate, .inventoryRestockList,
       .inventoryRestockShow, .inventoryRestockSet, .inventoryRestockRun,
       .inventoryRestockDelete, .worldList, .worldUse, .worldCreate, .worldRename,
-      .worldDelete, .worldTemplateList, .worldTemplateShow,
+      .worldDelete, .worldTemplateList, .worldTemplateShow, .worldTemplateCreate,
       .worldTemplateStatus, .worldTemplateApply, .worldShow, .worldInspect, .worldExport,
       .worldObjectList, .worldObjectShow, .worldObjectInterface,
       .worldObjectActionList, .worldObjectActionRun, .worldObjectViewList,

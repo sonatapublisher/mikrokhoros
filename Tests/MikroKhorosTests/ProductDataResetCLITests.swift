@@ -54,7 +54,7 @@ final class ProductDataResetCLITests: XCTestCase {
     XCTAssertEqual(try Data(contentsOf: marker), Data("keep me".utf8))
   }
 
-  func testNoninteractiveResetClearsRootAndReportsEmptyFirstRunState() async throws {
+  func testNoninteractiveResetRecreatesCanonicalFirstRunSources() async throws {
     let root = try makeRoot()
     defer { try? FileManager.default.removeItem(at: root) }
     let nested = root.appendingPathComponent("worlds", isDirectory: true)
@@ -78,17 +78,19 @@ final class ProductDataResetCLITests: XCTestCase {
       transcript.standardOutput
     )
     XCTAssertTrue(transcript.standardOutput.contains("first_run_empty"))
+    let inventory = try InventoryStore(
+      url: layout.inventoryURL,
+      packageDirectory: layout.packagesDirectoryURL,
+      runtimeRegistry: .installedCLI()
+    )
+    XCTAssertEqual(inventory.generalObjects().count, FirstPartyPackageID.all.count)
     XCTAssertEqual(
-      try FileManager.default.contentsOfDirectory(
-        at: root,
-        includingPropertiesForKeys: nil,
-        options: []
-      ),
-      []
+      Set(inventory.generalObjects().map(\.packageID)),
+      Set(FirstPartyPackageID.all)
     )
 
-    // A subsequent command in the same process sees the empty first-run state
-    // instead of an exited or stale in-memory product.
+    // A subsequent command in the same process sees an operational first-run
+    // catalog (with no World yet), not an exited or stale in-memory product.
     let status = await CommandExecutor.executeTranscript(
       arguments: ["status"],
       layout: layout,

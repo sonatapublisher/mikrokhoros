@@ -60,15 +60,587 @@ private func validateWorldEnvelopeText(
   }
 }
 
+/// Schema 9 made materialization evidence mandatory for every persisted
+/// concrete object.  `ObjectLineage` keeps a compatibility decoder for
+/// schema 7/8, where these keys did not exist, so the WorldDocument decoder
+/// performs this small raw-shape check before decoding current documents.
+/// This prevents a schema-9 event with a silently omitted reason/operation
+/// from being upgraded by the compatibility defaults and then accepted as a
+/// newly-authorized deployment.
+private func validateCurrentMaterializationEvidence(
+  _ value: JSONValue,
+  context: String
+) throws {
+  func validateLineageShape(_ value: JSONValue, context: String) throws {
+    guard case .object(let lineage) = value else {
+      throw MikroKhorosError.persistence(
+        "\(context) contains a malformed materialization lineage"
+      )
+    }
+    let required = [
+      "definitionID", "definitionNodeKey", "materializationOperationID",
+      "materializationReason",
+    ]
+    guard
+      required.allSatisfy({ key in
+        guard let field = lineage[key] else { return false }
+        if case .null = field { return false }
+        return true
+      })
+    else {
+      throw MikroKhorosError.persistence(
+        "\(context) omits required schema-9 materialization evidence"
+      )
+    }
+  }
+
+  switch value {
+  case .array(let values):
+    for (index, value) in values.enumerated() {
+      try validateCurrentMaterializationEvidence(
+        value,
+        context: "\(context)[\(index)]"
+      )
+    }
+  case .object(let fields):
+    if let lineageValue = fields["lineage"] {
+      try validateLineageShape(lineageValue, context: "\(context).lineage")
+    }
+    if let equipmentValue = fields["equipmentLineage"] {
+      guard case .object(let equipment) = equipmentValue else {
+        throw MikroKhorosError.persistence(
+          "\(context).equipmentLineage is malformed"
+        )
+      }
+      for role in ["backpack", "wallet", "eye", "scratchpad", "messenger", "calculator"] {
+        guard let lineageValue = equipment[role] else {
+          throw MikroKhorosError.persistence(
+            "\(context).equipmentLineage omits the \(role) materialization"
+          )
+        }
+        try validateLineageShape(
+          lineageValue,
+          context: "\(context).equipmentLineage.\(role)"
+        )
+      }
+    }
+    for (key, value) in fields {
+      try validateCurrentMaterializationEvidence(value, context: "\(context).\(key)")
+    }
+  case .string, .number, .bool, .null:
+    break
+  }
+}
+
+/// Owned children are nodes in the same immutable definition/materialization
+/// graph as their root.  They share the source, artifact, revision,
+/// deployment, and operation identities; only the stable definition node key
+/// differs.  Keeping this derivation here makes replay independent of the
+/// mutable Inventory record while still allowing a child to be addressed as a
+/// concrete object in the world index.
+private func lineageForDefinitionNode(_ root: ObjectLineage, nodeKey: String) -> ObjectLineage {
+  ObjectLineage(
+    packageID: root.packageID,
+    packageVersion: root.packageVersion,
+    packageHash: root.packageHash,
+    inventoryObjectID: root.inventoryObjectID,
+    inventoryRevision: root.inventoryRevision,
+    deploymentID: root.deploymentID,
+    restockRuleID: root.restockRuleID,
+    worldTemplate: root.worldTemplate,
+    definitionID: root.definitionID,
+    definitionNodeKey: nodeKey,
+    materializationOperationID: root.materializationOperationID,
+    materializationReason: root.materializationReason,
+    provisioning: root.provisioning
+  )
+}
+
+/// Generated children (for example an Objective Board entry or a Library
+/// document) are materialized by a typed world operation rather than by a
+/// package deployment.  They still carry the exact source/definition tuple of
+/// their owning object, but receive their own node and operation identities so
+/// a source-less constructor cannot become a persisted object by accident.
+private func lineageForGeneratedChild(
+  parent: MikroObject,
+  objectID: String,
+  nodeKey: String,
+  actionID: String
+) throws -> ObjectLineage {
+  guard let parentLineage = parent.lineage,
+    InventoryIdentity.isValid(objectID),
+    !nodeKey.isEmpty,
+    !actionID.isEmpty
+  else {
+    throw MikroKhorosError.persistence(
+      "a generated object requires a verified materialization parent"
+    )
+  }
+  return ObjectLineage(
+    packageID: parentLineage.packageID,
+    packageVersion: parentLineage.packageVersion,
+    packageHash: parentLineage.packageHash,
+    inventoryObjectID: parentLineage.inventoryObjectID,
+    inventoryRevision: parentLineage.inventoryRevision,
+    // Generated children are not deployment roots.  Their object identity is
+    // nevertheless a stable materialization identity for legacy snapshot
+    // compatibility and remains unique per generated object.
+    deploymentID: objectID,
+    definitionID: parentLineage.definitionID,
+    definitionNodeKey: nodeKey,
+    materializationOperationID: objectID,
+    materializationReason: .objectOperation(
+      parentObjectID: parent.hash,
+      actionID: actionID
+    ),
+    provisioning: ObjectProvisioningMetadata(
+      scope: .worldDirect,
+      sourceObjectID: parentLineage.inventoryObjectID,
+      sourceWorldID: parent.parentSpace?.owner.hash,
+      operationID: objectID
+    )
+  )
+}
+
+/// Validate the durable portion of an owned-node deployment before an adapter
+/// is allowed to materialize it.  `localID` is the legacy snapshot spelling
+/// for the immutable definition node key; keeping the check here means old
+/// snapshots remain codec-compatible while new replay still rejects a forged
+/// node/definition/parent combination.
+private func validateOwnedDeploymentSnapshot(_ snapshot: ObjectDeploymentSnapshot) throws {
+  guard InventoryIdentity.isValid(snapshot.objectID),
+    snapshot.lineage.definitionID == snapshot.manifest.id,
+    snapshot.lineage.definitionNodeKey == "root"
+  else {
+    throw MikroKhorosError.persistence(
+      "deployment snapshot root has an invalid definition node identity"
+    )
+  }
+
+  let declarations = Dictionary(grouping: snapshot.manifest.ownedObjects, by: \.id)
+  let stored = Dictionary(grouping: snapshot.ownedObjects, by: \.localID)
+  guard declarations.values.allSatisfy({ $0.count == 1 }),
+    stored.values.allSatisfy({ $0.count == 1 }),
+    Set(declarations.keys) == Set(stored.keys)
+  else {
+    throw MikroKhorosError.persistence(
+      "deployment snapshot owned-object definitions are not a unique exact graph"
+    )
+  }
+
+  for entry in snapshot.ownedObjects {
+    guard let declaration = declarations[entry.localID]?.first,
+      InventoryIdentity.isValid(entry.objectID),
+      entry.objectID != snapshot.objectID,
+      entry.definition == declaration.object,
+      entry.parentObjectID
+        == (declaration.parent == "root"
+          ? snapshot.objectID
+          : stored[declaration.parent]?.first?.objectID)
+    else {
+      throw MikroKhorosError.persistence(
+        "deployment snapshot owned object has an invalid node, definition, or parent"
+      )
+    }
+  }
+}
+
+/// User Workspace is the one first-party definition whose runtime materializes
+/// a live, host-backed projection below the root.  Those entries are not
+/// declared `ownedObjects` in the package manifest: they are the deterministic
+/// topology captured in the root's private state.  Keep that distinction
+/// explicit so the exact owned-node validator does not mistake a valid file or
+/// folder projection for an undeclared package child.
+private func userWorkspaceProjectionRecords(
+  _ topology: JSONValue?
+) throws -> [ProjectedEntryRecord] {
+  guard let values = topology?.arrayValue else { return [] }
+  let records = try values.map(ProjectedEntryRecord.init(json:))
+  guard Set(records.map(\.id)).count == records.count else {
+    throw MikroKhorosError.persistence(
+      "user-workspace deployment topology contains duplicate object identities"
+    )
+  }
+  return records
+}
+
+private func userWorkspaceProjectionType(
+  _ kind: ProjectedEntryRecord.Kind
+) -> String {
+  switch kind {
+  case .folder: return "user-folder.object"
+  case .file: return "user-file.object"
+  case .link: return "filesystem-link.object"
+  }
+}
+
+/// Schema 7/8 lineages predate the explicit materialization-reason field.  A
+/// decoded lineage used to fall back to `.deployment`, which made a migrated
+/// object indistinguishable from a newly-created object and allowed a legacy
+/// record to be mistaken for current authority.  Migration is deterministic:
+/// preserve every identity and snapshot field, and only replace that missing
+/// reason with the explicit compatibility evidence.
+private func legacyMigrationLineage(_ lineage: ObjectLineage) -> ObjectLineage {
+  guard lineage.materializationReason == .deployment else { return lineage }
+  return ObjectLineage(
+    packageID: lineage.packageID,
+    packageVersion: lineage.packageVersion,
+    packageHash: lineage.packageHash,
+    inventoryObjectID: lineage.inventoryObjectID,
+    inventoryRevision: lineage.inventoryRevision,
+    deploymentID: lineage.deploymentID,
+    restockRuleID: lineage.restockRuleID,
+    worldTemplate: lineage.worldTemplate,
+    definitionID: lineage.definitionID,
+    definitionNodeKey: lineage.definitionNodeKey,
+    materializationOperationID: lineage.materializationOperationID,
+    materializationReason: .legacyMigration,
+    provisioning: lineage.provisioning
+  )
+}
+
+private func legacyMigrationDeployment(
+  _ deployment: ObjectDeploymentRecord
+) -> ObjectDeploymentRecord {
+  let snapshot = deployment.snapshot
+  let migratedLineage = legacyMigrationLineage(snapshot.lineage)
+  guard migratedLineage != snapshot.lineage else { return deployment }
+  return ObjectDeploymentRecord(
+    snapshot: ObjectDeploymentSnapshot(
+      manifest: snapshot.manifest,
+      runtimeAdapterID: snapshot.runtimeAdapterID,
+      runtimeAdapterVersion: snapshot.runtimeAdapterVersion,
+      objectID: snapshot.objectID,
+      name: snapshot.name,
+      configuration: snapshot.configuration,
+      credentialHandles: snapshot.credentialHandles,
+      privateState: snapshot.privateState,
+      currentDurability: snapshot.currentDurability,
+      instanceRevision: snapshot.instanceRevision,
+      pickupLock: snapshot.pickupLock,
+      capturedCapabilities: snapshot.capturedCapabilities,
+      lineage: migratedLineage,
+      ownedObjects: snapshot.ownedObjects
+    ),
+    destinationObjectID: deployment.destinationObjectID,
+    requestedCoordinate: deployment.requestedCoordinate,
+    actualCoordinate: deployment.actualCoordinate,
+    adapted: deployment.adapted
+  )
+}
+
+private func legacyMigrationApplication(
+  _ application: WorldTemplateApplicationRecord
+) -> WorldTemplateApplicationRecord {
+  WorldTemplateApplicationRecord(
+    id: application.id,
+    templateID: application.templateID,
+    templateVersion: application.templateVersion,
+    templateContentHash: application.templateContentHash,
+    appliedAt: application.appliedAt,
+    deployments: application.deployments.map(legacyMigrationDeployment),
+    inactiveRootObjectIDs: application.inactiveRootObjectIDs
+  )
+}
+
+private func legacyMigrationRepair(
+  _ repair: WorldTemplateRepairRecord
+) -> WorldTemplateRepairRecord {
+  WorldTemplateRepairRecord(
+    applicationID: repair.applicationID,
+    deployments: repair.deployments.map(legacyMigrationDeployment),
+    repairedAt: repair.repairedAt
+  )
+}
+
+private func legacyMigrationEvent(_ event: WorldEvent) -> WorldEvent {
+  switch event {
+  case .objectDeployed(let deployment):
+    return .objectDeployed(record: legacyMigrationDeployment(deployment))
+  case .worldTemplateApplied(let application):
+    return .worldTemplateApplied(record: legacyMigrationApplication(application))
+  case .worldTemplateComponentsRepaired(let repair):
+    return .worldTemplateComponentsRepaired(record: legacyMigrationRepair(repair))
+  default:
+    return event
+  }
+}
+
+/// Durable materialization lineage for the six objects created by an agent's
+/// lifecycle.  These are ordinary object instances with a lifecycle reason;
+/// they are not a second kind of world object.  Keeping the six roles typed
+/// prevents a persisted record from silently dropping (or inventing) one of
+/// the fixed equipment identities.
+public struct AgentEquipmentLineage: Codable, Equatable, Sendable {
+  public let backpack: ObjectLineage
+  public let wallet: ObjectLineage
+  public let eye: ObjectLineage
+  public let scratchpad: ObjectLineage
+  public let messenger: ObjectLineage
+  public let calculator: ObjectLineage
+
+  public init(
+    backpack: ObjectLineage,
+    wallet: ObjectLineage,
+    eye: ObjectLineage,
+    scratchpad: ObjectLineage,
+    messenger: ObjectLineage,
+    calculator: ObjectLineage
+  ) {
+    self.backpack = backpack
+    self.wallet = wallet
+    self.eye = eye
+    self.scratchpad = scratchpad
+    self.messenger = messenger
+    self.calculator = calculator
+  }
+
+  private enum CodingKeys: String, CodingKey, CaseIterable {
+    case backpack, wallet, eye, scratchpad, messenger, calculator
+  }
+
+  public init(from decoder: Decoder) throws {
+    try rejectUnknownWorldFields(
+      decoder,
+      allowed: Set(CodingKeys.allCases.map(\.rawValue)),
+      context: "agent equipment lineage"
+    )
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    self.init(
+      backpack: try container.decode(ObjectLineage.self, forKey: .backpack),
+      wallet: try container.decode(ObjectLineage.self, forKey: .wallet),
+      eye: try container.decode(ObjectLineage.self, forKey: .eye),
+      scratchpad: try container.decode(ObjectLineage.self, forKey: .scratchpad),
+      messenger: try container.decode(ObjectLineage.self, forKey: .messenger),
+      calculator: try container.decode(ObjectLineage.self, forKey: .calculator)
+    )
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    try container.encode(backpack, forKey: .backpack)
+    try container.encode(wallet, forKey: .wallet)
+    try container.encode(eye, forKey: .eye)
+    try container.encode(scratchpad, forKey: .scratchpad)
+    try container.encode(messenger, forKey: .messenger)
+    try container.encode(calculator, forKey: .calculator)
+  }
+
+  fileprivate func lineage(for role: String) -> ObjectLineage? {
+    switch role {
+    case "backpack": return backpack
+    case "wallet": return wallet
+    case "eye": return eye
+    case "scratchpad": return scratchpad
+    case "messenger": return messenger
+    case "calculator": return calculator
+    default: return nil
+    }
+  }
+}
+
+private let agentEquipmentPackageIDs: [(role: String, packageID: String)] = [
+  ("backpack", FirstPartyPackageID.backpack),
+  ("wallet", FirstPartyPackageID.wallet),
+  ("eye", FirstPartyPackageID.eye),
+  ("scratchpad", FirstPartyPackageID.scratchpad),
+  ("messenger", FirstPartyPackageID.messenger),
+  ("calculator", FirstPartyPackageID.calculator),
+]
+
+private func stableAgentEquipmentIdentity(
+  agentID: String,
+  worldID: String,
+  role: String,
+  kind: String,
+  objectID: String? = nil
+) -> String {
+  let suffix = objectID.map { "\u{0}\($0)" } ?? ""
+  return String(
+    SHA256Digest.hex(
+      Data(
+        "org.mikrokhoros.agent-equipment\u{0}\(kind)\u{0}\(worldID)\u{0}\(agentID)\u{0}\(role)\(suffix)"
+          .utf8
+      )
+    ).prefix(32)
+  )
+}
+
+private func makeAgentEquipmentLineage(
+  agentID: String,
+  genesis: AgentGenesisIDs,
+  worldID: String,
+  inventory: InventoryStore?,
+  legacyMigration: Bool
+) throws -> AgentEquipmentLineage {
+  let objectIDs: [String: String] = [
+    "backpack": genesis.backpack,
+    "wallet": genesis.wallet,
+    "eye": genesis.eye,
+    "scratchpad": genesis.scratchpad,
+    "messenger": genesis.messenger,
+    "calculator": genesis.calculator,
+  ]
+
+  func make(role: String, packageID: String) throws -> ObjectLineage {
+    let manifest = try FirstPartyPackageCatalog.manifest(named: packageID)
+    let sourceID = FirstPartyPackageCatalog.builtInSourceID(for: packageID)
+    let sourceRevision =
+      inventory?.allInventoryObjects(includeDeleted: true).first(where: {
+        !$0.deleted && $0.id == sourceID
+          && $0.packageID == packageID
+          && $0.packageVersion == manifest.version
+      })?.revision ?? 1
+    let operationID = stableAgentEquipmentIdentity(
+      agentID: agentID,
+      worldID: worldID,
+      role: role,
+      kind: "materialization"
+    )
+    let objectID = objectIDs[role]!
+    return ObjectLineage(
+      packageID: packageID,
+      packageVersion: manifest.version,
+      packageHash: try FirstPartyPackageCatalog.contentHash(named: packageID),
+      inventoryObjectID: sourceID,
+      inventoryRevision: max(1, sourceRevision),
+      deploymentID: stableAgentEquipmentIdentity(
+        agentID: agentID,
+        worldID: worldID,
+        role: role,
+        kind: "deployment",
+        objectID: objectID
+      ),
+      definitionID: packageID,
+      definitionNodeKey: "root",
+      materializationOperationID: operationID,
+      materializationReason: legacyMigration
+        ? .legacyMigration
+        : .agentProvisioning(agentID: agentID, role: role),
+      provisioning: ObjectProvisioningMetadata(
+        scope: .agentGenesis,
+        sourceObjectID: sourceID,
+        sourceWorldID: worldID,
+        operationID: operationID
+      )
+    )
+  }
+
+  return AgentEquipmentLineage(
+    backpack: try make(role: "backpack", packageID: FirstPartyPackageID.backpack),
+    wallet: try make(role: "wallet", packageID: FirstPartyPackageID.wallet),
+    eye: try make(role: "eye", packageID: FirstPartyPackageID.eye),
+    scratchpad: try make(role: "scratchpad", packageID: FirstPartyPackageID.scratchpad),
+    messenger: try make(role: "messenger", packageID: FirstPartyPackageID.messenger),
+    calculator: try make(role: "calculator", packageID: FirstPartyPackageID.calculator)
+  )
+}
+
+private func validateAgentEquipmentLineage(
+  _ equipment: AgentEquipmentLineage,
+  agentID: String,
+  genesis: AgentGenesisIDs,
+  worldID: String
+) throws {
+  let objectIDs: [String: String] = [
+    "backpack": genesis.backpack,
+    "wallet": genesis.wallet,
+    "eye": genesis.eye,
+    "scratchpad": genesis.scratchpad,
+    "messenger": genesis.messenger,
+    "calculator": genesis.calculator,
+  ]
+  guard Set(objectIDs.values).count == agentEquipmentPackageIDs.count,
+    objectIDs.values.allSatisfy(InventoryIdentity.isValid)
+  else {
+    throw MikroKhorosError.persistence("agent genesis equipment identities are invalid")
+  }
+  let values: [(role: String, packageID: String, lineage: ObjectLineage)] = [
+    ("backpack", FirstPartyPackageID.backpack, equipment.backpack),
+    ("wallet", FirstPartyPackageID.wallet, equipment.wallet),
+    ("eye", FirstPartyPackageID.eye, equipment.eye),
+    ("scratchpad", FirstPartyPackageID.scratchpad, equipment.scratchpad),
+    ("messenger", FirstPartyPackageID.messenger, equipment.messenger),
+    ("calculator", FirstPartyPackageID.calculator, equipment.calculator),
+  ]
+  var deploymentIDs = Set<String>()
+  var operationIDs = Set<String>()
+  for value in values {
+    let manifest = try FirstPartyPackageCatalog.manifest(named: value.packageID)
+    let sourceID = FirstPartyPackageCatalog.builtInSourceID(for: value.packageID)
+    let canonicalHash = try FirstPartyPackageCatalog.contentHash(named: value.packageID)
+    let lineage = value.lineage
+    guard
+      lineage.packageID == value.packageID,
+      lineage.packageVersion == manifest.version,
+      lineage.packageHash == canonicalHash,
+      lineage.inventoryObjectID == sourceID,
+      lineage.inventoryRevision > 0,
+      InventoryIdentity.isValid(lineage.deploymentID),
+      lineage.deploymentID
+        == stableAgentEquipmentIdentity(
+          agentID: agentID,
+          worldID: worldID,
+          role: value.role,
+          kind: "deployment",
+          objectID: objectIDs[value.role]!
+        ),
+      deploymentIDs.insert(lineage.deploymentID).inserted,
+      InventoryIdentity.isValid(lineage.materializationOperationID),
+      lineage.materializationOperationID
+        == stableAgentEquipmentIdentity(
+          agentID: agentID,
+          worldID: worldID,
+          role: value.role,
+          kind: "materialization"
+        ),
+      operationIDs.insert(lineage.materializationOperationID).inserted,
+      lineage.restockRuleID == nil,
+      lineage.worldTemplate == nil,
+      lineage.definitionID == value.packageID,
+      lineage.definitionNodeKey == "root",
+      let provisioning = lineage.provisioning,
+      provisioning.scope == .agentGenesis,
+      provisioning.sourceObjectID == sourceID,
+      provisioning.sourceWorldID == worldID,
+      provisioning.operationID == lineage.materializationOperationID
+    else {
+      throw MikroKhorosError.persistence(
+        "agent equipment lineage is not an exact trusted source projection "
+          + "(agent \(agentID), role \(value.role))"
+      )
+    }
+    switch lineage.materializationReason {
+    case .agentProvisioning(let materializedAgentID, let materializedRole):
+      guard materializedAgentID == agentID, materializedRole == value.role else {
+        throw MikroKhorosError.persistence(
+          "agent equipment materialization reason does not match its agent "
+            + "(agent \(agentID), role \(value.role))"
+        )
+      }
+    case .legacyMigration:
+      break
+    default:
+      throw MikroKhorosError.persistence(
+        "agent equipment lineage has an invalid materialization reason "
+          + "(agent \(agentID), role \(value.role))"
+      )
+    }
+  }
+}
+
 public struct WorldAgentRecord: Codable, Equatable, Sendable {
   public let id: String
   public let name: String
   public let maximumActionsPerResponse: Int
   public let genesis: AgentGenesisIDs
   public let initialProfile: AIProfile?
+  /// Required in schema 9.  It remains optional at this leaf so the parent
+  /// WorldDocument decoder can distinguish and migrate schema 7/8 records.
+  public let equipmentLineage: AgentEquipmentLineage?
 
   private enum CodingKeys: String, CodingKey, CaseIterable {
-    case id, name, maximumActionsPerResponse, genesis, initialProfile
+    case id, name, maximumActionsPerResponse, genesis, initialProfile, equipmentLineage
   }
 
   public init(
@@ -76,13 +648,15 @@ public struct WorldAgentRecord: Codable, Equatable, Sendable {
     name: String,
     maximumActionsPerResponse: Int,
     genesis: AgentGenesisIDs,
-    initialProfile: AIProfile? = nil
+    initialProfile: AIProfile? = nil,
+    equipmentLineage: AgentEquipmentLineage? = nil
   ) {
     self.id = id
     self.name = name
     self.maximumActionsPerResponse = maximumActionsPerResponse
     self.genesis = genesis
     self.initialProfile = initialProfile
+    self.equipmentLineage = equipmentLineage
   }
 
   public init(from decoder: Decoder) throws {
@@ -106,6 +680,10 @@ public struct WorldAgentRecord: Codable, Equatable, Sendable {
     )
     self.genesis = try AgentGenesisIDs(from: genesisDecoder)
     self.initialProfile = try container.decodeIfPresent(AIProfile.self, forKey: .initialProfile)
+    self.equipmentLineage = try container.decodeIfPresent(
+      AgentEquipmentLineage.self,
+      forKey: .equipmentLineage
+    )
   }
 
   public func encode(to encoder: Encoder) throws {
@@ -115,6 +693,18 @@ public struct WorldAgentRecord: Codable, Equatable, Sendable {
     try container.encode(maximumActionsPerResponse, forKey: .maximumActionsPerResponse)
     try container.encode(genesis, forKey: .genesis)
     try container.encodeIfPresent(initialProfile, forKey: .initialProfile)
+    try container.encodeIfPresent(equipmentLineage, forKey: .equipmentLineage)
+  }
+
+  fileprivate func withEquipmentLineage(_ lineage: AgentEquipmentLineage) -> Self {
+    Self(
+      id: id,
+      name: name,
+      maximumActionsPerResponse: maximumActionsPerResponse,
+      genesis: genesis,
+      initialProfile: initialProfile,
+      equipmentLineage: lineage
+    )
   }
 }
 
@@ -1726,7 +2316,7 @@ private final class WorldEntropy {
 }
 
 public struct WorldDocument: Codable, Equatable, Sendable {
-  public static let currentSchemaVersion = 8
+  public static let currentSchemaVersion = 9
 
   public var schemaVersion: Int
   public var worldID: String
@@ -1760,7 +2350,22 @@ public struct WorldDocument: Codable, Equatable, Sendable {
     self.worldID = worldID
     self.worldName = worldName
     self.templateApplications = templateApplications
-    self.agents = agents
+    self.agents = agents.map { record in
+      guard record.equipmentLineage == nil else { return record }
+      // Programmatically-created documents are current documents even when a
+      // caller supplied a legacy-shaped WorldAgentRecord.  Materialize the
+      // same canonical lineage that the decoder would persist instead of
+      // allowing a schema-9 document to contain visible equipment without a
+      // source/definition/reason.
+      let lineage = try! makeAgentEquipmentLineage(
+        agentID: record.id,
+        genesis: record.genesis,
+        worldID: worldID,
+        inventory: nil,
+        legacyMigration: schemaVersion < WorldDocument.currentSchemaVersion
+      )
+      return record.withEquipmentLineage(lineage)
+    }
     self.events = events
     self.histories = histories
     self.providerContinuations = providerContinuations
@@ -1776,7 +2381,8 @@ public struct WorldDocument: Codable, Equatable, Sendable {
     )
     let container = try decoder.container(keyedBy: CodingKeys.self)
     let storedVersion = try container.decode(Int.self, forKey: .schemaVersion)
-    guard storedVersion == 7 || storedVersion == Self.currentSchemaVersion else {
+    guard storedVersion == 7 || storedVersion == 8 || storedVersion == Self.currentSchemaVersion
+    else {
       throw MikroKhorosError.persistence(
         "unsupported world schema version found \(storedVersion); required \(Self.currentSchemaVersion)"
       )
@@ -1791,19 +2397,89 @@ public struct WorldDocument: Codable, Equatable, Sendable {
     }
     if storedVersion == Self.currentSchemaVersion, !container.contains(.providerContinuations) {
       throw MikroKhorosError.persistence(
-        "world document is missing a required schema-8 field"
+        "world document is missing a required schema-9 field"
+      )
+    }
+    if storedVersion == Self.currentSchemaVersion {
+      // Validate the raw shape before ObjectLineage's legacy-compatible
+      // decoder can supply defaults for omitted schema-9 keys.  The three
+      // document collections are the only persisted locations that carry
+      // concrete materialization lineages.
+      try validateCurrentMaterializationEvidence(
+        container.decode(JSONValue.self, forKey: .templateApplications),
+        context: "world.templateApplications"
+      )
+      try validateCurrentMaterializationEvidence(
+        container.decode(JSONValue.self, forKey: .agents),
+        context: "world.agents"
+      )
+      try validateCurrentMaterializationEvidence(
+        container.decode(JSONValue.self, forKey: .events),
+        context: "world.events"
       )
     }
     let worldID = try container.decode(String.self, forKey: .worldID)
     schemaVersion = Self.currentSchemaVersion
     self.worldID = worldID
     worldName = try container.decode(String.self, forKey: .worldName)
-    templateApplications = try container.decode(
+    let decodedTemplateApplications = try container.decode(
       [WorldTemplateApplicationRecord].self,
       forKey: .templateApplications
     )
-    agents = try container.decode([WorldAgentRecord].self, forKey: .agents)
-    events = try container.decode([WorldEvent].self, forKey: .events)
+    templateApplications =
+      storedVersion < Self.currentSchemaVersion
+      ? decodedTemplateApplications.map(legacyMigrationApplication)
+      : decodedTemplateApplications
+    let decodedAgents = try container.decode([WorldAgentRecord].self, forKey: .agents)
+    if storedVersion == Self.currentSchemaVersion {
+      guard decodedAgents.allSatisfy({ $0.equipmentLineage != nil }) else {
+        throw MikroKhorosError.persistence(
+          "schema-9 world document is missing visible agent equipment lineage"
+        )
+      }
+      agents = decodedAgents
+    } else {
+      // Schema 7/8 never persisted equipment lineage.  Migrate the six
+      // lifecycle instances by their existing genesis IDs; this preserves
+      // object identity and lets replay rebuild private state from the old
+      // event journal.  The resulting in-memory document is schema 9 and is
+      // durably written by WorldStore.loadMigratingIfNeeded.
+      agents = try decodedAgents.map { record in
+        guard record.equipmentLineage == nil else { return record }
+        let lineage = try makeAgentEquipmentLineage(
+          agentID: record.id,
+          genesis: record.genesis,
+          worldID: worldID,
+          inventory: nil,
+          legacyMigration: true
+        )
+        return record.withEquipmentLineage(lineage)
+      }
+    }
+    for record in agents {
+      guard let equipment = record.equipmentLineage else {
+        throw MikroKhorosError.persistence(
+          "schema-9 world document is missing visible agent equipment lineage"
+        )
+      }
+      try validateAgentEquipmentLineage(
+        equipment,
+        agentID: record.id,
+        genesis: record.genesis,
+        worldID: worldID
+      )
+    }
+    let decodedEvents = try container.decode([WorldEvent].self, forKey: .events)
+    // ObjectDeploymentSnapshot gained explicit materialization evidence in
+    // schema 9.  The old decoder necessarily supplies the compatibility
+    // default `.deployment`; turn only those legacy records into the
+    // deterministic `.legacyMigration` reason before the document becomes a
+    // current schema-9 value.  This keeps old concrete IDs/state intact while
+    // making the migration visible to replay and future validation.
+    events =
+      storedVersion < Self.currentSchemaVersion
+      ? decodedEvents.map(legacyMigrationEvent)
+      : decodedEvents
     histories = try container.decode(
       [String: [AIConversationMessage]].self,
       forKey: .histories
@@ -1823,6 +2499,11 @@ public struct WorldDocument: Codable, Equatable, Sendable {
     guard schemaVersion == Self.currentSchemaVersion else {
       throw MikroKhorosError.persistence(
         "unsupported world schema version found \(schemaVersion); required \(Self.currentSchemaVersion)"
+      )
+    }
+    guard agents.allSatisfy({ $0.equipmentLineage != nil }) else {
+      throw MikroKhorosError.persistence(
+        "schema-9 world document cannot omit visible agent equipment lineage"
       )
     }
     var container = encoder.container(keyedBy: CodingKeys.self)
@@ -1897,7 +2578,7 @@ public final class WorldRuntime {
   private static let maximumRestockBatchCount = 10_000
   public private(set) var document: WorldDocument
   public let configuration: RuntimeConfiguration
-  public let harness: Harness
+  public private(set) var harness: Harness
   public private(set) var creditService: CreditService
   public let inventory: InventoryStore?
   public private(set) var listeners: Set<String> = []
@@ -2005,6 +2686,19 @@ public final class WorldRuntime {
     } catch {
       throw MikroKhorosError.persistence("world contains invalid model history")
     }
+    for record in document.agents {
+      guard let equipment = record.equipmentLineage else {
+        throw MikroKhorosError.persistence(
+          "schema-9 world document is missing visible agent equipment lineage"
+        )
+      }
+      try validateAgentEquipmentLineage(
+        equipment,
+        agentID: record.id,
+        genesis: record.genesis,
+        worldID: document.worldID
+      )
+    }
 
     let persistedCredit = document.credit
     let entropy = WorldEntropy()
@@ -2020,7 +2714,8 @@ public final class WorldRuntime {
       world: world,
       limits: configuration.runtime,
       runtimeIdentityProvider: { entropy.nextID() },
-      runtimeDateProvider: { entropy.nextDate() }
+      runtimeDateProvider: { entropy.nextDate() },
+      requiresMaterializationEvidence: true
     )
     let creditSnapshotForRuntime: CreditServiceSnapshot?
     if let persistedCredit {
@@ -2086,7 +2781,19 @@ public final class WorldRuntime {
     // and make the persisted graph and ledger disagree.
     try harness.setCreditService(nil)
     for record in document.agents {
-      let backpack = try createBackpack(ids: record.genesis)
+      let equipment = try validatedEquipmentLineage(for: record)
+      let backpack = try createBackpack(
+        hash: record.genesis.backpack,
+        scratchpadHash: record.genesis.scratchpad,
+        messengerHash: record.genesis.messenger,
+        calculatorHash: record.genesis.calculator,
+        walletHash: record.genesis.wallet,
+        backpackLineage: equipment.backpack,
+        scratchpadLineage: equipment.scratchpad,
+        messengerLineage: equipment.messenger,
+        calculatorLineage: equipment.calculator,
+        walletLineage: equipment.wallet
+      )
       let agent = try harness.createAgent(
         name: record.name,
         maximumActionsPerResponse: record.maximumActionsPerResponse,
@@ -2238,6 +2945,128 @@ public final class WorldRuntime {
     releaseInventoryReferences()
   }
 
+  /// Rebuilds the in-memory aggregate from the last committed document after
+  /// a failed cross-file management transaction.  Restoring only the JSON
+  /// files (or only Inventory) leaves the live Harness graph ahead of disk;
+  /// the next save can then resurrect a deleted object or Using record.  The
+  /// rebuilt runtime replays the exact prior journal, while the existing
+  /// CreditService is restored in place so its signing capability is not
+  /// downgraded to verify-only mode.
+  // Internal so the legacy template compatibility service can use the same
+  // in-memory recovery boundary as the newer application transaction paths.
+  // The method deliberately remains non-public: callers must not replace a
+  // live runtime outside an application-owned recovery operation.
+  func restoreRuntimeState(
+    from priorDocument: WorldDocument,
+    creditSnapshot: CreditServiceSnapshot
+  ) throws {
+    var document = priorDocument
+    document.credit = creditSnapshot
+    let rebuilt = try WorldRuntime(
+      document: document,
+      configuration: configuration,
+      inventory: inventory,
+      treasuryAuthority: nil,
+      productRoot: productRoot,
+      retainInventoryReferences: false
+    )
+
+    let existingCreditService = creditService
+    try existingCreditService.restore(creditSnapshot)
+
+    self.document = document
+    self.harness = rebuilt.harness
+    self.creditService = existingCreditService
+    try self.harness.setCreditService(existingCreditService, registerMissingWallets: false)
+    self.listeners = rebuilt.listeners
+    self.reports = rebuilt.reports
+    self.restockNotifications = rebuilt.restockNotifications
+    self.pendingRestockNotifications = rebuilt.pendingRestockNotifications
+    self.restockRules = rebuilt.restockRules
+    self.activity = rebuilt.activity
+    self.sessions = rebuilt.sessions
+    self.replayedOperationEnvelopes = rebuilt.replayedOperationEnvelopes
+    self.preappliedReplayOperationEnvelopes = rebuilt.preappliedReplayOperationEnvelopes
+    self.pendingReplayCustodyTransitions = rebuilt.pendingReplayCustodyTransitions
+    self.replayedObjectiveAcknowledgements = rebuilt.replayedObjectiveAcknowledgements
+    self.replayedMessengerAcknowledgements = rebuilt.replayedMessengerAcknowledgements
+    self.replayedRestockNotificationIDs = rebuilt.replayedRestockNotificationIDs
+    self.deferredRestockRuleBindingChecks = rebuilt.deferredRestockRuleBindingChecks
+    self.appliedInventoryUsingCleanupIDs = rebuilt.appliedInventoryUsingCleanupIDs
+    self.replayEventIndex = rebuilt.replayEventIndex
+    installRuntimeHandlers()
+    if retainInventoryReferencesEnabled, !inventoryReferencesReleased {
+      retainActiveInventoryReferences()
+    }
+  }
+
+  /// Rebinds callbacks after replacing the Harness during in-memory recovery.
+  /// The initializers of a temporary rebuilt runtime install callbacks that
+  /// capture that temporary instance; retaining those closures would silently
+  /// drop future events once the temporary object is released.
+  private func installRuntimeHandlers() {
+    harness.setHumanReportHandler { [weak self] object, draft in
+      try self?.deliverReport(from: object, draft: draft)
+    }
+    harness.setObjectStateChangeHandler { [weak self] object in
+      guard let self, let stateful = object as? RuntimeAdapterObject else { return }
+      self.document.events.append(
+        .objectStateChanged(
+          objectID: object.hash,
+          adapterID: stateful.runtimeAdapterID,
+          adapterVersion: stateful.runtimeAdapterVersion,
+          state: stateful.runtimeAdapterState,
+          instanceRevision: object.instanceRevision,
+          durability: object.durability
+        )
+      )
+    }
+    harness.setExternalEffectHandler { [weak self] id, object, operation, result, timestamp in
+      self?.document.events.append(
+        .externalEffectReceipt(
+          id: id,
+          objectID: object.hash,
+          operation: operation,
+          result: result,
+          timestamp: timestamp
+        )
+      )
+    }
+    harness.setHumanMessageHandler { [weak self] agent, message in
+      guard let self, !self.harness.isAgentActionOperationActive else { return }
+      self.document.events.append(
+        .humanMessage(
+          agentID: agent.hash,
+          id: message.id,
+          body: message.body,
+          sender: message.sender,
+          senderAgentID: message.senderAgentID,
+          threadID: message.threadID,
+          priority: message.priority,
+          timestamp: message.timestamp
+        )
+      )
+    }
+    harness.setNestedInvocationHandler {
+      [weak self] identity, source, target, function, result in
+      self?.document.events.append(
+        .nestedInvocationReceipt(
+          rootInvocationID: identity.rootInvocationID,
+          currentInvocationID: identity.currentInvocationID,
+          callingObjectID: source.hash,
+          targetObjectID: target.hash,
+          originalAgentID: identity.originalAgentID,
+          function: function,
+          result: result,
+          depth: identity.callDepth
+        )
+      )
+    }
+    harness.setInventoryRestockHandler { [weak self] item, merchant in
+      try self?.prepareAutomaticRestock(for: item, merchant: merchant)
+    }
+  }
+
   @discardableResult
   public func createAgent(
     name: String,
@@ -2246,7 +3075,26 @@ public final class WorldRuntime {
     let resolvedMaximum =
       maximumActionsPerResponse ?? configuration.agents.maximumActionsPerResponse
     let genesis = AgentGenesisIDs()
-    let backpack = try createBackpack(ids: genesis)
+    let agentID = InventoryIdentity.make()
+    let equipment = try makeAgentEquipmentLineage(
+      agentID: agentID,
+      genesis: genesis,
+      worldID: document.worldID,
+      inventory: inventory,
+      legacyMigration: false
+    )
+    let backpack = try createBackpack(
+      hash: genesis.backpack,
+      scratchpadHash: genesis.scratchpad,
+      messengerHash: genesis.messenger,
+      calculatorHash: genesis.calculator,
+      walletHash: genesis.wallet,
+      backpackLineage: equipment.backpack,
+      scratchpadLineage: equipment.scratchpad,
+      messengerLineage: equipment.messenger,
+      calculatorLineage: equipment.calculator,
+      walletLineage: equipment.wallet
+    )
     let previousChain = creditService.chain
     try harness.setCreditService(nil)
     let agent: Agent
@@ -2254,6 +3102,7 @@ public final class WorldRuntime {
       agent = try harness.createAgent(
         name: name,
         maximumActionsPerResponse: resolvedMaximum,
+        hash: agentID,
         backpack: backpack
       )
       try registerNewAgentWallet(agent)
@@ -2264,10 +3113,11 @@ public final class WorldRuntime {
     }
     document.agents.append(
       WorldAgentRecord(
-        id: agent.hash,
+        id: agentID,
         name: name,
         maximumActionsPerResponse: resolvedMaximum,
-        genesis: genesis
+        genesis: genesis,
+        equipmentLineage: equipment
       )
     )
     sessions[agent.hash] = AgentSession(
@@ -2300,7 +3150,25 @@ public final class WorldRuntime {
       }
       return existing
     }
-    let backpack = try createBackpack(ids: source.genesis)
+    let equipment = try makeAgentEquipmentLineage(
+      agentID: source.id,
+      genesis: source.genesis,
+      worldID: document.worldID,
+      inventory: inventory,
+      legacyMigration: false
+    )
+    let backpack = try createBackpack(
+      hash: source.genesis.backpack,
+      scratchpadHash: source.genesis.scratchpad,
+      messengerHash: source.genesis.messenger,
+      calculatorHash: source.genesis.calculator,
+      walletHash: source.genesis.wallet,
+      backpackLineage: equipment.backpack,
+      scratchpadLineage: equipment.scratchpad,
+      messengerLineage: equipment.messenger,
+      calculatorLineage: equipment.calculator,
+      walletLineage: equipment.wallet
+    )
     let previousChain = creditService.chain
     try harness.setCreditService(nil)
     let agent: Agent
@@ -2326,7 +3194,8 @@ public final class WorldRuntime {
         name: source.name,
         maximumActionsPerResponse: source.maximumActionsPerResponse,
         genesis: source.genesis,
-        initialProfile: source.profile
+        initialProfile: source.profile,
+        equipmentLineage: equipment
       )
     )
     sessions[agent.hash] = AgentSession(
@@ -2398,7 +3267,13 @@ public final class WorldRuntime {
     autoAdapt: Bool = false
   ) throws -> AgentPlacement {
     let record = try record(for: agent)
-    let eye = agent.hasEnteredWorld ? nil : try EyeObject(hash: record.genesis.eye)
+    let eye =
+      agent.hasEnteredWorld
+      ? nil
+      : try EyeObject(
+        lineage: try validatedEquipmentLineage(for: record).eye,
+        hash: record.genesis.eye
+      )
     let placement = try harness.addAgent(agent, at: coordinate, autoAdapt: autoAdapt, eye: eye)
     document.events.append(
       .addAgent(agentID: agent.hash, coordinate: coordinate, autoAdapt: autoAdapt)
@@ -2640,13 +3515,20 @@ public final class WorldRuntime {
     guard let space = board.container else {
       throw MikroKhorosError.persistence("the Objective Board has no container capability")
     }
+    let objectiveID = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+    let objectiveLineage = try lineageForGeneratedChild(
+      parent: board,
+      objectID: objectiveID,
+      nodeKey: "generated.objective",
+      actionID: "post"
+    )
     let objective = try ObjectiveObject(
       title: title,
       body: body,
       createdAt: createdAt,
       origin: board.origin == .package ? .package : .native,
-      lineage: board.lineage,
-      hash: UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+      lineage: objectiveLineage,
+      hash: objectiveID
     )
     try objective.lock(
       authority: .system,
@@ -2773,14 +3655,21 @@ public final class WorldRuntime {
     guard let space = library.container else {
       throw MikroKhorosError.persistence("the Library has no container capability")
     }
+    let documentID = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+    let documentLineage = try lineageForGeneratedChild(
+      parent: library,
+      objectID: documentID,
+      nodeKey: "generated.document",
+      actionID: "add-document"
+    )
     let documentObject = try LibraryDocumentObject(
       title: title,
       sourceURL: sourceURL,
       content: content,
       fetchedAt: fetchedAt,
       origin: library.origin == .package ? .package : .native,
-      lineage: library.lineage,
-      hash: UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+      lineage: documentLineage,
+      hash: documentID
     )
     try documentObject.lock(
       authority: .system,
@@ -2829,6 +3718,24 @@ public final class WorldRuntime {
     } else {
       sourceResolution = (inventoryID, nil)
     }
+    // Keep the reason on the durable lineage instead of asking replay or a
+    // presentation client to infer it from the source name.  A source fork
+    // is the explicit human Duplicate path; an unbound General source (or a
+    // newly-created world fork) is the ordinary human installation path.
+    let materializationReason: MaterializationReason?
+    if restockRuleID != nil {
+      materializationReason = nil
+    } else if sourceResolution.createdForkID != nil {
+      materializationReason = .humanInstall
+    } else if let inventory {
+      let resolved = try inventory.resolve(sourceResolution.id)
+      materializationReason =
+        resolved.forkProvenance == nil
+        ? .humanInstall
+        : .explicitDuplicate
+    } else {
+      materializationReason = .humanInstall
+    }
     do {
       let prepared = try prepareDeployment(
         sourceResolution.id,
@@ -2836,7 +3743,8 @@ public final class WorldRuntime {
         requestedCoordinate: requestedCoordinate,
         autoAdapt: autoAdapt,
         restockRuleID: restockRuleID,
-        pickupLock: pickupLock
+        pickupLock: pickupLock,
+        materializationReason: materializationReason
       )
       try harness.place(
         prepared.object,
@@ -3080,29 +3988,469 @@ public final class WorldRuntime {
     )
   }
 
-  public func validateInventoryArtifacts() throws {
-    let packagedObjects = harness.objects.filter { $0.lineage != nil }
-    guard packagedObjects.isEmpty || inventory != nil else {
-      throw MikroKhorosError.persistence("world object-source artifacts require an Inventory store")
+  /// Verifies the lifecycle-created equipment graph against the durable agent
+  /// record.  Equipment is rebuilt from its exact genesis IDs, so replay must
+  /// never create a second object or silently substitute an unlineaged one.
+  /// Eye is absent until first world entry.  The lifecycle starts with Eye in
+  /// holding slot one and the other tools in the Backpack space, but those
+  /// ordinary object instances may subsequently be held, dropped, or stowed
+  /// by the agent.  Only the Backpack attachment is structurally fixed; a
+  /// persisted user action must not be rejected merely because a tool is no
+  /// longer at its genesis coordinate.
+  private func validateAgentEquipmentObjects() throws -> Set<String> {
+    var equipmentIDs = Set<String>()
+    for record in document.agents {
+      guard let agent = harness.findAgent(record.id),
+        let equipment = record.equipmentLineage
+      else {
+        throw MikroKhorosError.persistence(
+          "the world agent record has no materialized equipment lineage"
+        )
+      }
+      let entries: [(role: String, id: String, lineage: ObjectLineage)] = [
+        ("backpack", record.genesis.backpack, equipment.backpack),
+        ("wallet", record.genesis.wallet, equipment.wallet),
+        ("eye", record.genesis.eye, equipment.eye),
+        ("scratchpad", record.genesis.scratchpad, equipment.scratchpad),
+        ("messenger", record.genesis.messenger, equipment.messenger),
+        ("calculator", record.genesis.calculator, equipment.calculator),
+      ]
+      for entry in entries {
+        guard equipmentIDs.insert(entry.id).inserted else {
+          throw MikroKhorosError.persistence(
+            "agent equipment identities are shared by more than one role"
+          )
+        }
+        guard let object = harness.findObject(entry.id) else {
+          guard entry.role == "eye", !agent.hasEnteredWorld else {
+            throw MikroKhorosError.persistence(
+              "a visible agent equipment object is missing from the world graph"
+            )
+          }
+          continue
+        }
+        guard object.lineage == entry.lineage else {
+          throw MikroKhorosError.persistence(
+            "a visible agent equipment object has inconsistent materialization lineage"
+          )
+        }
+        switch entry.role {
+        case "backpack":
+          guard object === agent.backpack else {
+            throw MikroKhorosError.persistence(
+              "the agent Backpack identity does not match its genesis record"
+            )
+          }
+        case "eye":
+          break
+        default:
+          // The remaining equipment is nested at genesis, but it is a normal
+          // object surface thereafter.  Replay may legitimately find it in a
+          // holding slot, on the current world surface, or stowed at another
+          // Backpack coordinate after a recorded drop/pickup action.
+          break
+        }
+      }
     }
-    if let inventory {
-      for object in packagedObjects {
-        guard let lineage = object.lineage else { continue }
-        let package = try inventory.validatedPackage(contentHash: lineage.packageHash)
-        guard package.manifest.id == lineage.packageID,
-          package.manifest.version == lineage.packageVersion,
+    return equipmentIDs
+  }
+
+  public func validateInventoryArtifacts() throws {
+    let equipmentIDs = try validateAgentEquipmentObjects()
+
+    // Build the immutable materialization index from the journal before
+    // looking at the live graph.  A concrete object can later move, be held,
+    // or be nested, but its source/deployment evidence never changes.  This
+    // also gives replay a single place to reject an object that was inserted
+    // directly into a World without a materialization event.
+    var expectedLineages: [String: ObjectLineage] = [:]
+    var generatedParentIDs: [String: String] = [:]
+    var generatedLineages: [String: ObjectLineage] = [:]
+    var workspaceProjectionTypes: [String: String] = [:]
+    var workspaceProjectionParents: [String: String] = [:]
+
+    func registerWorkspaceProjection(
+      _ records: [ProjectedEntryRecord],
+      rootObjectID: String,
+      lineage: ObjectLineage
+    ) throws {
+      for record in records {
+        let parentID: String
+        if let parentPath = record.parentRelativePath {
+          guard
+            let parent = records.first(where: {
+              $0.bindingID == record.bindingID && $0.relativePath == parentPath
+            })
+          else {
+            throw MikroKhorosError.persistence(
+              "the world journal gives a user-workspace projection an unknown parent"
+            )
+          }
+          parentID = parent.id
+        } else {
+          parentID = rootObjectID
+        }
+        if let existing = expectedLineages[record.id], existing != lineage {
+          throw MikroKhorosError.persistence(
+            "the world journal gives a projected object conflicting materialization lineage"
+          )
+        }
+        expectedLineages[record.id] = lineage
+        let type = userWorkspaceProjectionType(record.kind)
+        if let existing = workspaceProjectionTypes[record.id], existing != type {
+          throw MikroKhorosError.persistence(
+            "the world journal gives a projected object conflicting type identity"
+          )
+        }
+        workspaceProjectionTypes[record.id] = type
+        if let existing = workspaceProjectionParents[record.id], existing != parentID {
+          throw MikroKhorosError.persistence(
+            "the world journal gives a projected object conflicting parent identity"
+          )
+        }
+        workspaceProjectionParents[record.id] = parentID
+      }
+    }
+
+    func registerDeployment(_ deployment: ObjectDeploymentRecord) throws {
+      let snapshot = deployment.snapshot
+      let entries =
+        [(snapshot.objectID, snapshot.lineage)]
+        + snapshot.ownedObjects.map {
+          ($0.objectID, lineageForDefinitionNode(snapshot.lineage, nodeKey: $0.localID))
+        }
+      for (objectID, lineage) in entries {
+        if let existing = expectedLineages[objectID], existing != lineage {
+          throw MikroKhorosError.persistence(
+            "the world journal gives a concrete object conflicting materialization lineage"
+          )
+        }
+        expectedLineages[objectID] = lineage
+      }
+      guard snapshot.manifest.id == FirstPartyPackageID.userWorkspace else { return }
+      let records = try userWorkspaceProjectionRecords(snapshot.privateState["topology"])
+      try registerWorkspaceProjection(
+        records,
+        rootObjectID: snapshot.objectID,
+        lineage: snapshot.lineage
+      )
+    }
+
+    for event in document.events {
+      switch event {
+      case .objectDeployed(let deployment):
+        try registerDeployment(deployment)
+      case .worldTemplateApplied(let application):
+        for deployment in application.deployments { try registerDeployment(deployment) }
+      case .worldTemplateComponentsRepaired(let repair):
+        for deployment in repair.deployments { try registerDeployment(deployment) }
+      case .objectivePostedAt(let boardID, let id, _, _, _, _):
+        if let existing = generatedParentIDs[id], existing != boardID {
+          throw MikroKhorosError.persistence(
+            "the world journal gives a generated object conflicting parent identity"
+          )
+        }
+        generatedParentIDs[id] = boardID
+        guard let board = harness.findObject(boardID) else {
+          throw MikroKhorosError.persistence(
+            "the world journal gives a generated objective an unknown parent"
+          )
+        }
+        let lineage = try lineageForGeneratedChild(
+          parent: board,
+          objectID: id,
+          nodeKey: "generated.objective",
+          actionID: "post"
+        )
+        if let existing = generatedLineages[id], existing != lineage {
+          throw MikroKhorosError.persistence(
+            "the world journal gives a generated objective conflicting materialization evidence"
+          )
+        }
+        generatedLineages[id] = lineage
+      case .libraryDocumentAddedTo(let sourceID, let id, _, _, _, _, _):
+        let boardID = sourceID
+        if let existing = generatedParentIDs[id], existing != boardID {
+          throw MikroKhorosError.persistence(
+            "the world journal gives a generated object conflicting parent identity"
+          )
+        }
+        generatedParentIDs[id] = boardID
+        guard let library = harness.findObject(boardID) else {
+          throw MikroKhorosError.persistence(
+            "the world journal gives a generated document an unknown parent"
+          )
+        }
+        let lineage = try lineageForGeneratedChild(
+          parent: library,
+          objectID: id,
+          nodeKey: "generated.document",
+          actionID: "add-document"
+        )
+        if let existing = generatedLineages[id], existing != lineage {
+          throw MikroKhorosError.persistence(
+            "the world journal gives a generated document conflicting materialization evidence"
+          )
+        }
+        generatedLineages[id] = lineage
+      case .objectStateChanged(let objectID, _, _, let state, _, _):
+        guard let lineage = expectedLineages[objectID],
+          lineage.packageID == FirstPartyPackageID.userWorkspace
+        else { break }
+        let records = try userWorkspaceProjectionRecords(state["topology"])
+        try registerWorkspaceProjection(
+          records,
+          rootObjectID: objectID,
+          lineage: lineage
+        )
+      default:
+        break
+      }
+    }
+    // Template applications are also persisted as a compact snapshot.  It is
+    // possible for a host to retain the application while pruning its event
+    // journal, so retain both forms as materialization evidence.
+    for application in document.templateApplications {
+      for deployment in application.deployments { try registerDeployment(deployment) }
+    }
+
+    func validContentHash(_ value: String) -> Bool {
+      value.utf8.count == 64
+        && value.utf8.allSatisfy {
+          ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102)
+        }
+    }
+
+    // A source can be deleted or have its General parent deleted after a
+    // concrete deployment.  The deployment snapshot is still the immutable
+    // source of truth for that already-materialized object; requiring the
+    // current (post-deletion) effective revision here would make a valid
+    // historical world impossible to reload.  Keep the exception narrow: it
+    // is granted only when the exact object/lineage was recorded by a durable
+    // deployment/template event, and only while the source lineage has an
+    // explicit deleted ancestor.
+    let inventoryRecordsByID: [String: InventoryObjectRecord] =
+      inventory.map {
+        Dictionary(
+          uniqueKeysWithValues: $0.allInventoryObjects(includeDeleted: true).map {
+            ($0.id, $0)
+          }
+        )
+      } ?? [:]
+
+    func hasDeletedSourceAncestor(_ source: InventoryObjectRecord) -> Bool {
+      if source.deleted { return true }
+      var current = source
+      var visited: Set<String> = []
+      while let parentID = current.forkProvenance?.parentInventoryObjectID {
+        guard visited.insert(parentID).inserted,
+          let parent = inventoryRecordsByID[parentID]
+        else { return false }
+        if parent.deleted { return true }
+        current = parent
+      }
+      return false
+    }
+
+    for object in harness.objects where object !== harness.world {
+      guard let lineage = object.lineage else {
+        throw MikroKhorosError.persistence(
+          "a visible World object has no verified source/materialization lineage (\(object.hash))"
+        )
+      }
+      guard InventoryIdentity.isValid(object.hash),
+        InventoryIdentity.isValid(lineage.inventoryObjectID),
+        InventoryIdentity.isValid(lineage.deploymentID),
+        InventoryIdentity.isValid(lineage.materializationOperationID),
+        lineage.inventoryRevision > 0,
+        validContentHash(lineage.packageHash),
+        !lineage.packageID.isEmpty,
+        !lineage.packageVersion.isEmpty,
+        !lineage.definitionID.isEmpty,
+        !lineage.definitionNodeKey.isEmpty
+      else {
+        throw MikroKhorosError.persistence(
+          "a visible World object has malformed materialization lineage (\(object.hash))"
+        )
+      }
+
+      // Agent lifecycle equipment is verified against its exact deterministic
+      // identities above.  Its built-in source may be unavailable while a
+      // legacy world is being opened, so it is the only non-root exception to
+      // the Inventory artifact lookup.
+      let isEquipment = equipmentIDs.contains(object.hash)
+      guard !FirstPartyPackageID.isFixedAgentAttachment(lineage.packageID) || isEquipment else {
+        // A Backpack lineage in a normal deployment is never a valid World
+        // instance.  The only authorized materialization is the exact
+        // deterministic agent attachment checked above; fail closed during
+        // replay as well as at the ordinary install/fork boundary.
+        throw MikroKhorosError.persistence(
+          "the Backpack can only be materialized as an agent attachment (\(object.hash))"
+        )
+      }
+      let package: InstalledObjectPackage?
+      let source: InventoryObjectRecord?
+      if let inventory, !isEquipment {
+        let resolvedSource = try inventory.resolve(lineage.inventoryObjectID, includeDeleted: true)
+        let hasAuthoritativeMaterialization = expectedLineages[object.hash] == lineage
+        let revisionMatchesCurrentSource =
+          lineage.inventoryRevision <= inventory.effectiveRevision(of: resolvedSource)
+        let revisionMatchesHistoricalSnapshot =
+          hasAuthoritativeMaterialization && hasDeletedSourceAncestor(resolvedSource)
+        guard resolvedSource.packageID == lineage.packageID,
+          resolvedSource.packageVersion == lineage.packageVersion,
+          resolvedSource.packageHash == lineage.packageHash,
+          revisionMatchesCurrentSource || revisionMatchesHistoricalSnapshot
+        else {
+          throw MikroKhorosError.persistence(
+            "a visible World object does not match its Inventory source (\(object.hash))"
+          )
+        }
+        source = resolvedSource
+        package = try inventory.validatedPackage(contentHash: lineage.packageHash)
+        guard package!.manifest.id == lineage.packageID,
+          package!.manifest.version == lineage.packageVersion,
           object.deploymentCredentialHandles.values.allSatisfy(
             inventory.credentialStore.contains(handle:)
           )
         else {
           throw MikroKhorosError.persistence(
-            "a deployed object has unavailable source or credential artifacts"
+            "a deployed object has unavailable source or credential artifacts (\(object.hash))"
           )
         }
+      } else if !isEquipment {
+        // A migrated built-in may be validated without an Inventory store,
+        // but only against the exact canonical artifact.  Custom packages
+        // cannot be trusted without their retained source record.
+        guard lineage.materializationReason == .legacyMigration,
+          let manifest = try? FirstPartyPackageCatalog.manifest(named: lineage.packageID),
+          manifest.version == lineage.packageVersion,
+          (try? FirstPartyPackageCatalog.contentHash(named: lineage.packageID))
+            == lineage.packageHash
+        else {
+          throw MikroKhorosError.persistence(
+            "a visible World object-source artifact requires its retained Inventory store (\(object.hash))"
+          )
+        }
+        source = nil
+        package = nil
+      } else {
+        source = nil
+        package = nil
       }
-      for rule in restockRules.values {
-        try validatePersistedRestockRule(rule)
+
+      switch lineage.materializationReason {
+      case .restock(let ruleID):
+        guard lineage.restockRuleID == ruleID else {
+          throw MikroKhorosError.persistence(
+            "a restocked object has a conflicting materialization reason (\(object.hash))"
+          )
+        }
+      case .template(let templateID, let nodeID):
+        guard let template = lineage.worldTemplate,
+          template.templateID == templateID,
+          template.componentKey == nodeID
+        else {
+          throw MikroKhorosError.persistence(
+            "a template object has a conflicting materialization reason (\(object.hash))"
+          )
+        }
+      case .objectOperation(let parentObjectID, let actionID):
+        guard InventoryIdentity.isValid(parentObjectID), !actionID.isEmpty else {
+          throw MikroKhorosError.persistence(
+            "an object-operation materialization reason is invalid (\(object.hash))"
+          )
+        }
+      case .agentProvisioning:
+        guard isEquipment else {
+          throw MikroKhorosError.persistence(
+            "only agent equipment may use the agent-provisioning reason (\(object.hash))"
+          )
+        }
+      case .humanInstall, .explicitDuplicate, .deployment:
+        guard lineage.restockRuleID == nil, lineage.worldTemplate == nil else {
+          throw MikroKhorosError.persistence(
+            "a direct materialization reason conflicts with a specialized source (\(object.hash))"
+          )
+        }
+      case .legacyMigration:
+        break
       }
+
+      if let expected = expectedLineages[object.hash] {
+        guard expected == lineage else {
+          throw MikroKhorosError.persistence(
+            "a concrete object lineage does not match its materialization record (\(object.hash))"
+          )
+        }
+        // A root/owned node event is the authoritative definition graph.  Do
+        // the cheap type check here as well as in instantiate so a mutated
+        // in-memory object cannot be saved without its original node.
+        if let package {
+          if let projectionType = workspaceProjectionTypes[object.hash] {
+            guard object.typeName == projectionType else {
+              throw MikroKhorosError.persistence(
+                "a materialized user-workspace projection has a type different from its topology (\(object.hash))"
+              )
+            }
+            guard object.parentSpace?.owner.hash == workspaceProjectionParents[object.hash] else {
+              throw MikroKhorosError.persistence(
+                "a materialized user-workspace projection has an invalid parent (\(object.hash))"
+              )
+            }
+          } else if lineage.definitionNodeKey == "root" {
+            guard object.typeName == package.manifest.object.type else {
+              throw MikroKhorosError.persistence(
+                "a materialized root has a type different from its definition (\(object.hash))"
+              )
+            }
+          } else if let declaration = package.manifest.ownedObjects.first(where: {
+            $0.id == lineage.definitionNodeKey
+          }) {
+            guard object.typeName == declaration.object.type else {
+              throw MikroKhorosError.persistence(
+                "a materialized owned object has a type different from its definition (\(object.hash))"
+              )
+            }
+          } else {
+            throw MikroKhorosError.persistence(
+              "a materialized object references an unknown definition node (\(object.hash))"
+            )
+          }
+        }
+      } else if let generatedParentID = generatedParentIDs[object.hash],
+        let generatedLineage = generatedLineages[object.hash]
+      {
+        guard let parent = object.parentSpace?.owner,
+          parent.hash == generatedParentID,
+          lineage == generatedLineage,
+          parent.lineage?.inventoryObjectID == lineage.inventoryObjectID,
+          parent.lineage?.packageID == lineage.packageID,
+          parent.lineage?.packageVersion == lineage.packageVersion,
+          parent.lineage?.packageHash == lineage.packageHash,
+          parent.lineage?.definitionID == lineage.definitionID,
+          case .objectOperation(let parentObjectID, _) = lineage.materializationReason,
+          parentObjectID == generatedParentID
+        else {
+          throw MikroKhorosError.persistence(
+            "a generated World object has invalid materialization evidence or parent attachment (\(object.hash))"
+          )
+        }
+      } else if !isEquipment {
+        throw MikroKhorosError.persistence(
+          "a visible World object has no materialization event (\(object.hash))"
+        )
+      }
+
+      // `source` is intentionally retained in this scope: resolving it above
+      // is part of the verification contract even though no later branch
+      // needs the value.  Keeping the explicit binding makes it harder for a
+      // future refactor to accidentally validate only the package hash.
+      _ = source
+    }
+
+    for rule in restockRules.values {
+      try validatePersistedRestockRule(rule)
     }
   }
 
@@ -3141,6 +4489,7 @@ public final class WorldRuntime {
       definition: WorldTemplateDefinition
     ) throws {
       for deployment in deployments {
+        try validateOwnedDeploymentSnapshot(deployment.snapshot)
         guard deployment.destinationObjectID == harness.world.hash,
           deployment.adapted
             == (deployment.requestedCoordinate != deployment.actualCoordinate),
@@ -3290,14 +4639,44 @@ public final class WorldRuntime {
           )
         }
         if let inventory {
-          guard
-            let source = inventory.allInventoryObjects(includeDeleted: true).first(where: {
-              $0.id == component.inventoryObjectID
-            }),
-            source.templateSource?.templateID == definition.id,
-            source.templateSource?.templateVersion == definition.version,
-            source.templateSource?.componentKey == component.componentKey
-          else {
+          let source = inventory.allInventoryObjects(includeDeleted: true).first(where: {
+            $0.id == component.inventoryObjectID
+          })
+          let isLegacyTemplateSource =
+            source?.templateSource?.templateID == definition.id
+            && source?.templateSource?.templateVersion == definition.version
+            && source?.templateSource?.componentKey == component.componentKey
+          let isCurrentGeneralFork: Bool = {
+            guard definition == WorldTemplateDefinition.defaultKhoros,
+              let source,
+              source.templateSource == nil,
+              let provenance = source.forkProvenance,
+              source.worldBinding?.worldID == harness.world.hash,
+              let generalSource = inventory.allInventoryObjects(includeDeleted: true).first(
+                where: { $0.id == provenance.parentInventoryObjectID }
+              ),
+              !generalSource.deleted,
+              generalSource.templateSource == nil,
+              generalSource.forkProvenance == nil,
+              generalSource.worldBinding == nil,
+              source.packageID == componentDefinition.packageID,
+              source.packageVersion == componentDefinition.packageVersion,
+              generalSource.packageID == componentDefinition.packageID,
+              generalSource.packageVersion == componentDefinition.packageVersion,
+              source.packageHash == generalSource.packageHash,
+              let packageName = componentDefinition.packageSource
+                .split(separator: ":", maxSplits: 1)
+                .last,
+              let expectedPackageHash = try? FirstPartyPackageCatalog.contentHash(
+                named: String(packageName)
+              ),
+              source.packageHash == expectedPackageHash
+            else {
+              return false
+            }
+            return true
+          }()
+          guard let source, isLegacyTemplateSource || isCurrentGeneralFork else {
             throw MikroKhorosError.runtime(
               "world_template.source_missing",
               "a world-template component has no retained canonical source",
@@ -3323,9 +4702,17 @@ public final class WorldRuntime {
           object.lineage?.packageID == componentDefinition.packageID,
           object.lockInfo?.reason == componentDefinition.pickupLockReason,
           component.ownedObjectIDs.allSatisfy({ childID in
-            guard let child = harness.findObject(childID) else { return false }
+            guard let child = harness.findObject(childID),
+              let childSnapshot = deployment.snapshot.ownedObjects.first(where: {
+                $0.objectID == childID
+              })
+            else { return false }
             return child.parentSpace === object.container
-              && child.lineage == object.lineage
+              && child.lineage
+                == lineageForDefinitionNode(
+                  deployment.snapshot.lineage,
+                  nodeKey: childSnapshot.localID
+                )
               && child.lockInfo != nil
           })
         else {
@@ -3469,6 +4856,15 @@ public final class WorldRuntime {
 
   public func worldManagementInterface(for objectID: String) throws -> JSONValue {
     let object = try exactWorldObject(objectID)
+    // Agent genesis Messenger keeps its native agent function surface, but
+    // its human World Using surface is the same typed contract as an
+    // installed Messenger source. Resolve that contract before the native
+    // provider so CLI and Web receive the three-region presentation instead
+    // of the legacy agent-oriented management shape.
+    if let messenger = try humanMessengerManagementInterface(for: object) {
+      let contract = try worldUsingInterfaceJSON(messenger)
+      return .object(["base": worldObjectBaseInterface(object), "object": contract])
+    }
     if let native = try nativeManagementInterface(for: object) {
       let contract = try worldUsingInterfaceJSON(native)
       return .object(["base": worldObjectBaseInterface(object), "object": contract])
@@ -3515,11 +4911,18 @@ public final class WorldRuntime {
       [JSONValue].self,
       from: JSONEncoder().encode(interface.notifications)
     )
-    return .object([
+    var result: [String: JSONValue] = [
       "actions": .array(encodedActions),
       "views": .array(encodedViews),
       "notifications": .array(encodedNotifications),
-    ])
+    ]
+    if let presentation = interface.presentation {
+      result["presentation"] = try JSONDecoder().decode(
+        JSONValue.self,
+        from: JSONEncoder().encode(presentation)
+      )
+    }
+    return .object(result)
   }
 
   @discardableResult
@@ -3600,6 +5003,9 @@ public final class WorldRuntime {
       targets.insert(actualInventoryURL, at: 0)
     }
 
+    var priorDocument = document
+    let priorCreditSnapshot = creditService.snapshot()
+    priorDocument.credit = priorCreditSnapshot
     let transaction = try ProductStateTransaction.begin(
       targets: targets,
       affectedWorldIDs: [worldID],
@@ -3622,6 +5028,11 @@ public final class WorldRuntime {
         )
         try inventory.save(garbageCollectCredentials: false)
       }
+      // Registration and replay validation are part of the persistence
+      // boundary, not merely a projection concern.  Do this before the world
+      // file is written so a source-less or otherwise forged object cannot be
+      // committed by a Human Using action.
+      try validateInventoryArtifacts()
       try WorldStore.save(
         document,
         to: worldURL,
@@ -3643,6 +5054,14 @@ public final class WorldRuntime {
       } catch {
         rollbackFailures.append("durable_documents")
       }
+      do {
+        try restoreRuntimeState(
+          from: priorDocument,
+          creditSnapshot: priorCreditSnapshot
+        )
+      } catch {
+        rollbackFailures.append("runtime_memory")
+      }
       guard rollbackFailures.isEmpty else {
         let originalCode = (error as? MikroKhorosError)?.issue.code ?? "unexpected_error"
         throw MikroKhorosError.runtime(
@@ -3662,16 +5081,42 @@ public final class WorldRuntime {
     }
   }
 
+  private struct ResolvedWorldManagementAction {
+    let object: MikroObject
+    let action: ManagementAction
+    let package: InstalledObjectPackage?
+    let isHumanMessenger: Bool
+  }
+
+  private func humanMessengerManagementInterface(
+    for object: MikroObject
+  ) throws -> ObjectManagementInterface? {
+    // `nativeManagedObject` is the authority here: it proves the concrete
+    // object is the exact genesis Messenger bound to one agent. A package
+    // id/type/name check alone would let an arbitrary installed object
+    // impersonate the lifecycle Messenger's human surface.
+    guard case .messenger = nativeManagedObject(for: object) else { return nil }
+    return try FirstPartyPackageCatalog.manifest(
+      named: FirstPartyPackageID.messenger
+    ).management
+  }
+
   private func resolveWorldManagementAction(
     objectID: String,
     actionID: String
-  ) throws -> (object: MikroObject, action: ManagementAction, package: InstalledObjectPackage?) {
+  ) throws -> ResolvedWorldManagementAction {
     let object = try exactWorldObject(objectID)
     let management: ObjectManagementInterface
     let package: InstalledObjectPackage?
-    if let native = try nativeManagementInterface(for: object) {
+    let isHumanMessenger: Bool
+    if let messenger = try humanMessengerManagementInterface(for: object) {
+      management = messenger
+      package = nil
+      isHumanMessenger = true
+    } else if let native = try nativeManagementInterface(for: object) {
       management = native
       package = nil
+      isHumanMessenger = false
     } else {
       guard let lineage = object.lineage, let inventory else {
         throw MikroKhorosError.runtime(
@@ -3685,6 +5130,7 @@ public final class WorldRuntime {
         retainedPackage: retained
       )
       package = retained
+      isHumanMessenger = false
     }
     guard let action = management.actions.first(where: { $0.id == actionID }) else {
       throw MikroKhorosError.runtime(
@@ -3698,7 +5144,12 @@ public final class WorldRuntime {
         "this management action is available only on its Inventory source"
       )
     }
-    return (object, action, package)
+    return ResolvedWorldManagementAction(
+      object: object,
+      action: action,
+      package: package,
+      isHumanMessenger: isHumanMessenger
+    )
   }
 
   private func runWorldManagementAction(
@@ -3712,6 +5163,45 @@ public final class WorldRuntime {
     let action = resolved.action
     guard !action.mutating || mutationAuthorization != nil else {
       throw worldManagementTransactionRequiredError()
+    }
+    if resolved.isHumanMessenger {
+      guard inputs.count == action.parameters.count else {
+        throw MikroKhorosError.runtime(
+          "object.management_input_invalid",
+          "the world-object action received the wrong inputs"
+        )
+      }
+      for (index, parameter) in action.parameters.enumerated() {
+        try validateWorldManagementInput(
+          inputs[index],
+          type: action.inputTypes[parameter] ?? .text,
+          choices: action.inputChoices[parameter] ?? [],
+          maximumCharacters: configuration.runtime.maximumModelFieldCharacters,
+          parameter: parameter
+        )
+      }
+      let broker = ObjectCapabilityBroker(granted: object.capturedCapabilities)
+      for capability in action.requiredCapabilities { try broker.require(capability) }
+      let startingRevision = object.instanceRevision
+      let managementContext = try WorldObjectManagementContext(
+        object: object,
+        harness: harness,
+        humanHost: try humanUsingHostService(
+          for: object,
+          mutationAuthorization: mutationAuthorization
+        )
+      )
+      let output = try FirstPartyObjectRuntimeAdapter().runWorldAction(
+        action,
+        inputs: inputs,
+        context: managementContext,
+        limits: configuration.runtime
+      )
+      if action.mutating, object.instanceRevision == startingRevision {
+        object.advanceInstanceRevision()
+        try harness.notifyObjectStateChanged(object)
+      }
+      return output
     }
     if resolved.package == nil {
       guard
@@ -3778,8 +5268,39 @@ public final class WorldRuntime {
     return output
   }
 
-  public func renderWorldManagementView(objectID: String, viewID: String) throws -> JSONValue {
+  public func renderWorldManagementView(
+    objectID: String,
+    viewID: String,
+    query: String = "",
+    enteredValues: [String: JSONValue] = [:]
+  ) throws -> JSONValue {
     let object = try exactWorldObject(objectID)
+    if let messenger = try humanMessengerManagementInterface(for: object) {
+      guard let view = messenger.views.first(where: { $0.id == viewID }) else {
+        throw MikroKhorosError.runtime(
+          "object.management_view_unknown",
+          "the object source does not declare this world-object view"
+        )
+      }
+      guard view.scope.acceptsWorld else {
+        throw MikroKhorosError.runtime(
+          "object.management_scope_denied",
+          "this view is available only on its Inventory source"
+        )
+      }
+      let managementContext = try WorldObjectManagementContext(
+        object: object,
+        harness: harness,
+        humanHost: try humanUsingHostService(for: object)
+      )
+      return try FirstPartyObjectRuntimeAdapter().renderWorldView(
+        view,
+        context: managementContext,
+        limits: configuration.runtime,
+        query: query,
+        enteredValues: enteredValues
+      )
+    }
     if let result = try renderNativeManagementView(viewID, on: object) {
       return result
     }
@@ -3869,6 +5390,13 @@ public final class WorldRuntime {
     autoAdapt: Bool = false
   ) throws -> Coordinate {
     let object = try exactWorldObject(objectID)
+    guard !harness.agents.contains(where: { $0.backpack === object }) else {
+      throw MikroKhorosError.runtime(
+        "object.fixed_agent_attachment",
+        "the Backpack is a fixed agent attachment and cannot be moved or dropped",
+        suggestions: ["use `backpack open` or `backpack close` to change the agent's active space"]
+      )
+    }
     guard !(object is AnchoredWorldObject) else {
       throw MikroKhorosError.runtime(
         "object.anchored",
@@ -5181,10 +6709,12 @@ public final class WorldRuntime {
       merchant.origin == .package,
       let merchantLineage = merchant.lineage,
       merchantLineage.packageID == FirstPartyPackageID.marketplace,
+      merchantLineage.definitionID == FirstPartyPackageID.marketplace,
+      merchantLineage.definitionNodeKey == "merchant",
       let shop = harness.findObject(merchant.shopHash),
       shop.typeName == "shop.object",
       shop.origin == .package,
-      shop.lineage == merchantLineage,
+      shop.lineage == lineageForDefinitionNode(merchantLineage, nodeKey: "root"),
       shop.lineage?.packageID == FirstPartyPackageID.marketplace,
       shop.lineage?.worldTemplate?.templateID == "default-khoros",
       shop.lineage?.worldTemplate?.componentKey == DefaultKhorosComponent.marketplace.rawValue,
@@ -5252,6 +6782,13 @@ public final class WorldRuntime {
       )
     }
     let source = try inventory.resolve(query)
+    guard !FirstPartyPackageID.isFixedAgentAttachment(source.packageID) else {
+      throw MikroKhorosError.runtime(
+        "object.fixed_agent_attachment",
+        "the Backpack source can only be materialized by agent provisioning",
+        suggestions: ["add or provision an agent instead of stocking Backpack"]
+      )
+    }
     if let binding = source.worldBinding {
       guard source.isFork else {
         throw MikroKhorosError.runtime(
@@ -5345,6 +6882,13 @@ public final class WorldRuntime {
     }
     let source = try inventory.resolve(query)
     let worldID = harness.world.hash
+    guard !FirstPartyPackageID.isFixedAgentAttachment(source.packageID) else {
+      throw MikroKhorosError.runtime(
+        "object.fixed_agent_attachment",
+        "the Backpack source can only be materialized by agent provisioning",
+        suggestions: ["add or provision an agent instead of installing Backpack in a World"]
+      )
+    }
     if let binding = source.worldBinding {
       guard binding.worldID == worldID else {
         throw MikroKhorosError.runtime(
@@ -5820,6 +7364,23 @@ public final class WorldRuntime {
     return record
   }
 
+  private func validatedEquipmentLineage(
+    for record: WorldAgentRecord
+  ) throws -> AgentEquipmentLineage {
+    guard let equipment = record.equipmentLineage else {
+      throw MikroKhorosError.persistence(
+        "schema-9 world document is missing visible agent equipment lineage"
+      )
+    }
+    try validateAgentEquipmentLineage(
+      equipment,
+      agentID: record.id,
+      genesis: record.genesis,
+      worldID: document.worldID
+    )
+    return equipment
+  }
+
   private func validateWorldText(
     _ value: String,
     label: String,
@@ -5984,7 +7545,8 @@ public final class WorldRuntime {
     pickupLock: ObjectLock?,
     worldTemplate: WorldTemplateComponentLineage? = nil,
     templatePickupLockReason: String? = nil,
-    reservedCoordinates: Set<Coordinate> = []
+    reservedCoordinates: Set<Coordinate> = [],
+    materializationReason: MaterializationReason? = nil
   ) throws -> (record: ObjectDeploymentRecord, object: MikroObject, space: Space) {
     guard let inventory else {
       throw MikroKhorosError.runtime(
@@ -5993,6 +7555,13 @@ public final class WorldRuntime {
       )
     }
     let source = try inventory.resolve(inventoryID)
+    guard !FirstPartyPackageID.isFixedAgentAttachment(source.packageID) else {
+      throw MikroKhorosError.runtime(
+        "object.fixed_agent_attachment",
+        "the Backpack source can only be materialized by agent provisioning",
+        suggestions: ["add or provision an agent instead of deploying Backpack"]
+      )
+    }
     if let binding = source.worldBinding {
       guard binding.worldID == harness.world.hash else {
         throw MikroKhorosError.runtime(
@@ -6113,7 +7682,8 @@ public final class WorldRuntime {
       inventoryRevision: sourceForDeployment.revision,
       deploymentID: InventoryIdentity.make(),
       restockRuleID: restockRuleID,
-      worldTemplate: worldTemplate
+      worldTemplate: worldTemplate,
+      materializationReason: materializationReason
     )
     let adapterIdentity = try inventory.runtimeRegistry.adapterIdentity(for: package.manifest)
     let deploymentState: [String: JSONValue]
@@ -6304,8 +7874,11 @@ public final class WorldRuntime {
   }
 
   private func instantiate(_ snapshot: ObjectDeploymentSnapshot) throws -> MikroObject {
+    try validateOwnedDeploymentSnapshot(snapshot)
     guard snapshot.lineage.packageID == snapshot.manifest.id,
       snapshot.lineage.packageVersion == snapshot.manifest.version,
+      snapshot.lineage.definitionID == snapshot.manifest.id,
+      snapshot.lineage.definitionNodeKey == "root",
       snapshot.objectID.count <= 128,
       snapshot.currentDurability == nil
         || snapshot.manifest.object.durability.map({ snapshot.currentDurability! <= $0 }) == true,
@@ -6363,6 +7936,7 @@ public final class WorldRuntime {
     if let declarative = object as? DeclarativeObject {
       try instantiateOwnedObjects(snapshot.ownedObjects, root: declarative, snapshot: snapshot)
     }
+    try validateMaterializedOwnedObjects(snapshot, root: object)
     return object
   }
 
@@ -6433,7 +8007,7 @@ public final class WorldRuntime {
           privateState: stored.privateState,
           currentDurability: stored.currentDurability,
           capturedCapabilities: snapshot.capturedCapabilities,
-          lineage: snapshot.lineage,
+          lineage: lineageForDefinitionNode(snapshot.lineage, nodeKey: stored.localID),
           hash: stored.objectID
         )
         object.restoreLock(stored.pickupLock)
@@ -6444,6 +8018,121 @@ public final class WorldRuntime {
       }
       guard progressed else {
         throw MikroKhorosError.persistence("deployment snapshot owned-object graph is disconnected")
+      }
+    }
+  }
+
+  /// Validate the complete root/owned-node graph after the selected runtime
+  /// adapter has materialized it.  Native first-party adapters and the
+  /// declarative adapter therefore share one replay boundary: a changed node
+  /// key, definition, parent, coordinate, object ID, or child lineage cannot
+  /// be smuggled through a trusted package merely because the root still
+  /// looks valid.
+  private func validateMaterializedOwnedObjects(
+    _ snapshot: ObjectDeploymentSnapshot,
+    root: MikroObject
+  ) throws {
+    guard root.hash == snapshot.objectID,
+      root.typeName == snapshot.manifest.object.type,
+      root.lineage == snapshot.lineage,
+      snapshot.lineage.definitionID == snapshot.manifest.id,
+      snapshot.lineage.definitionNodeKey == "root"
+    else {
+      throw MikroKhorosError.persistence(
+        "deployment snapshot root does not match its definition lineage"
+      )
+    }
+
+    let declarations = Dictionary(grouping: snapshot.manifest.ownedObjects, by: \.id)
+    let stored = Dictionary(grouping: snapshot.ownedObjects, by: \.localID)
+    guard declarations.values.allSatisfy({ $0.count == 1 }),
+      stored.values.allSatisfy({ $0.count == 1 }),
+      Set(declarations.keys) == Set(stored.keys)
+    else {
+      throw MikroKhorosError.persistence(
+        "deployment snapshot owned-object definitions are not a unique exact graph"
+      )
+    }
+
+    let projectionRecords: [ProjectedEntryRecord]
+    if snapshot.manifest.id == FirstPartyPackageID.userWorkspace {
+      projectionRecords = try userWorkspaceProjectionRecords(
+        snapshot.privateState["topology"]
+      )
+    } else {
+      projectionRecords = []
+    }
+    let projectionIDs = Set(projectionRecords.map(\.id))
+    let declaredIDs = Set([snapshot.objectID] + snapshot.ownedObjects.map(\.objectID))
+    guard projectionIDs.isDisjoint(with: declaredIDs) else {
+      throw MikroKhorosError.persistence(
+        "user-workspace projection overlaps its deployment object graph"
+      )
+    }
+
+    let members = [root] + root.walkContents()
+    let memberIDs = members.map(\.hash)
+    guard Set(memberIDs).count == members.count,
+      Set(memberIDs) == declaredIDs.union(projectionIDs)
+    else {
+      throw MikroKhorosError.persistence(
+        "materialized owned objects do not match the deployment snapshot"
+      )
+    }
+
+    for record in projectionRecords {
+      guard let object = members.first(where: { $0.hash == record.id }),
+        object.lineage == snapshot.lineage,
+        object.typeName == userWorkspaceProjectionType(record.kind),
+        object.coordinate == record.coordinate,
+        object.parentSpace?.object(at: record.coordinate) === object
+      else {
+        throw MikroKhorosError.persistence(
+          "materialized user-workspace projection does not match its topology"
+        )
+      }
+      let expectedParentID: String
+      if let parentPath = record.parentRelativePath {
+        guard
+          let parent = projectionRecords.first(where: {
+            $0.bindingID == record.bindingID && $0.relativePath == parentPath
+          })
+        else {
+          throw MikroKhorosError.persistence(
+            "materialized user-workspace projection has an unknown parent"
+          )
+        }
+        expectedParentID = parent.id
+      } else {
+        expectedParentID = snapshot.objectID
+      }
+      guard object.parentSpace?.owner.hash == expectedParentID else {
+        throw MikroKhorosError.persistence(
+          "materialized user-workspace projection has an invalid parent"
+        )
+      }
+    }
+
+    for entry in snapshot.ownedObjects {
+      guard let declaration = declarations[entry.localID]?.first,
+        let object = members.first(where: { $0.hash == entry.objectID }),
+        InventoryIdentity.isValid(entry.objectID),
+        entry.objectID != snapshot.objectID,
+        entry.definition == declaration.object,
+        entry.parentObjectID
+          == (declaration.parent == "root"
+            ? snapshot.objectID
+            : stored[declaration.parent]?.first?.objectID),
+        object.typeName == entry.definition.type,
+        object.coordinate == entry.coordinate,
+        object.parentSpace?.owner.hash == entry.parentObjectID,
+        object.parentSpace?.object(at: entry.coordinate) === object,
+        object.lineage == lineageForDefinitionNode(snapshot.lineage, nodeKey: entry.localID),
+        object.lockInfo == entry.pickupLock
+      else {
+        throw MikroKhorosError.persistence(
+          "materialized owned object has invalid definition, parent, or node lineage"
+        )
       }
     }
   }
@@ -6535,12 +8224,18 @@ public final class WorldRuntime {
     guard let space = board.container else {
       throw MikroKhorosError.persistence("the Objective Board has no container capability")
     }
+    let objectiveLineage = try lineageForGeneratedChild(
+      parent: board,
+      objectID: id,
+      nodeKey: "generated.objective",
+      actionID: "post"
+    )
     let objective = try ObjectiveObject(
       title: title,
       body: body,
       createdAt: createdAt,
       origin: board.origin == .package ? .package : .native,
-      lineage: board.lineage,
+      lineage: objectiveLineage,
       hash: id
     )
     try objective.lock(
@@ -6588,13 +8283,19 @@ public final class WorldRuntime {
     guard let space = library.container else {
       throw MikroKhorosError.persistence("the Library has no container capability")
     }
+    let documentLineage = try lineageForGeneratedChild(
+      parent: library,
+      objectID: id,
+      nodeKey: "generated.document",
+      actionID: "add-document"
+    )
     let documentObject = try LibraryDocumentObject(
       title: title,
       sourceURL: sourceURL,
       content: content,
       fetchedAt: fetchedAt,
       origin: library.origin == .package ? .package : .native,
-      lineage: library.lineage,
+      lineage: documentLineage,
       hash: id
     )
     try documentObject.lock(
@@ -6875,8 +8576,14 @@ public final class WorldRuntime {
     switch event {
     case .addAgent(let id, let coordinate, let autoAdapt):
       let agent = try harness.resolveAgent(id)
-      let ids = try record(for: agent).genesis
-      let eye = agent.hasEnteredWorld ? nil : try EyeObject(hash: ids.eye)
+      let record = try record(for: agent)
+      let eye =
+        agent.hasEnteredWorld
+        ? nil
+        : try EyeObject(
+          lineage: try validatedEquipmentLineage(for: record).eye,
+          hash: record.genesis.eye
+        )
       _ = try harness.addAgent(agent, at: coordinate, autoAdapt: autoAdapt, eye: eye)
     case .removeAgent(let id):
       try harness.removeAgentFromWorld(try harness.resolveAgent(id))
@@ -9464,7 +11171,7 @@ public enum WorldStore {
     }
   }
 
-  /// Loads a world and durably upgrades schema 7 to schema 8. Callers must
+  /// Loads a world and durably upgrades schema 7/8 to schema 9. Callers must
   /// hold the product lock; the recoverable transaction keeps a failed save
   /// from leaving a partially migrated world behind.
   public static func loadMigratingIfNeeded(
@@ -9474,7 +11181,7 @@ public enum WorldStore {
   ) throws -> WorldDocument {
     let storedVersion = try storedSchemaVersion(from: url, maximumBytes: maximumBytes)
     let document = try load(from: url, maximumBytes: maximumBytes)
-    guard storedVersion == 7 else { return document }
+    guard storedVersion == 7 || storedVersion == 8 else { return document }
 
     let transaction = try ProductStateTransaction.begin(
       targets: [url],
@@ -9485,9 +11192,24 @@ public enum WorldStore {
       try save(document, to: url, maximumBytes: maximumBytes)
       try transaction.commit()
       return document
-    } catch {
-      try? transaction.rollback()
-      throw error
+    } catch let operationError {
+      do {
+        try transaction.rollback()
+      } catch let recoveryError {
+        throw MikroKhorosError.runtime(
+          "world_template.transaction_recovery_required",
+          "the world schema migration could not restore the original document",
+          details: [
+            "path": url.path,
+            "operation_error": String(describing: operationError),
+            "recovery_error": String(describing: recoveryError),
+          ],
+          suggestions: [
+            "stop writing product state and run `khoros doctor` after restoring access to the affected paths"
+          ]
+        )
+      }
+      throw operationError
     }
   }
 

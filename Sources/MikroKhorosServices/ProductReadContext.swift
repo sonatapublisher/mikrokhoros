@@ -14,6 +14,7 @@
 
 import Foundation
 import MikroKhoros
+import MikroKhorosTemplates
 
 /// The shared read boundary used by local Web services.
 ///
@@ -40,6 +41,7 @@ public final class ProductReadContext {
   private var loadedCatalog: WorldCatalogStore?
   private var loadedAgentStore: AgentStore?
   private var loadedInventory: InventoryStore?
+  private var loadedTemplateStore: UserWorldTemplateStore?
   private var loadedWorldDocuments: [String: WorldDocument] = [:]
 
   /// Opens a read context using the Web two-second deadline by default.
@@ -75,6 +77,16 @@ public final class ProductReadContext {
       // Reset and transaction recovery are part of the read transaction. A
       // failed recovery means the required product state cannot be trusted
       // for this request.
+      throw Self.classify(error, resource: layout.canonicalRoot)
+    }
+
+    // Decoders may expose a lossless current in-memory projection of an old
+    // document, but a read context is not allowed to persist that projection.
+    // Require the explicit application migration boundary to have completed
+    // before any store is loaded for a read request.
+    do {
+      try ProductMigrationService(layout: layout).requireCurrent(whileHolding: lock)
+    } catch {
       throw Self.classify(error, resource: layout.canonicalRoot)
     }
   }
@@ -141,6 +153,25 @@ public final class ProductReadContext {
     }
   }
 
+  /// Loads the user-authored template catalog from the same canonical product
+  /// root as the other read models.  An absent file is a valid empty catalog;
+  /// a present but malformed file is surfaced as a degraded/invalid product
+  /// state instead of silently falling back to the process home directory.
+  public func templateStore() throws -> UserWorldTemplateStore {
+    if let loadedTemplateStore { return loadedTemplateStore }
+    do {
+      let value = try UserWorldTemplateStore(
+        url: layout.templateStoreURL,
+        maximumBytes: UserWorldTemplateStore.defaultMaximumBytes,
+        loadIfPresent: true
+      )
+      loadedTemplateStore = value
+      return value
+    } catch {
+      throw Self.classify(error, resource: layout.templateStoreURL)
+    }
+  }
+
   /// Loads one exact World document and retains it for subsequent reads in the
   /// same context. The missing-file case is kept distinct from malformed
   /// persisted state so callers can map it to a bounded missing-resource
@@ -163,10 +194,12 @@ public final class ProductReadContext {
       throw WebProjectionFailure.missingRequiredResource
     }
     do {
-      let value = try WorldStore.loadMigratingIfNeeded(
+      // This is deliberately the read-only loader. Schema 7/8 migration is
+      // owned by ProductMigrationService and must never write as a side
+      // effect of opening a projection/read context.
+      let value = try WorldStore.load(
         from: worldURL,
         maximumBytes: configuration.runtime.maximumWorldBytes,
-        root: layout.canonicalRoot
       )
       loadedWorldDocuments[worldID] = value
       return value

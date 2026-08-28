@@ -184,11 +184,13 @@ final class WorldOperationEnvelopeTests: XCTestCase {
     XCTAssertThrowsError(try JSONEncoder().encode(envelope))
   }
 
-  func testWorldSchemaEightRequiresVersionedFieldsAndRejectsRetiredKeys() throws {
+  func testWorldSchemaNineRequiresVersionedFieldsAndRejectsRetiredKeys() throws {
     var value = try XCTUnwrap(
       try JSONSerialization.jsonObject(with: encodedDocument()) as? [String: Any]
     )
-    for version in [6, 9] {
+    // Schemas 7 and 8 are accepted as migration inputs; reject versions
+    // outside the supported migration window instead.
+    for version in [6, WorldDocument.currentSchemaVersion + 1] {
       value["schemaVersion"] = version
       XCTAssertThrowsError(
         try decodedDocument(JSONSerialization.data(withJSONObject: value))

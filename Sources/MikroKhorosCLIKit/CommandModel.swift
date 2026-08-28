@@ -93,6 +93,7 @@ public enum CommandKind: String, CaseIterable, Codable, Sendable {
   case worldDelete
   case worldTemplateList
   case worldTemplateShow
+  case worldTemplateCreate
   case worldTemplateStatus
   case worldTemplateApply
   case worldShow
@@ -1145,10 +1146,17 @@ public enum CommandCatalog {
         path: ["inventory", "deploy"],
         summary: "Install an Inventory object into the selected World.",
         longDescription:
-          "Install one Human Using object in the selected World. Selecting a General object automatically creates or reuses its World-specific duplicate; selecting a World object installs that exact source. One source can be installed only once in a World. Create an explicit duplicate when you need a separately configured variant.",
+          "Install one Human Using object in the selected World or one of its container objects. Selecting a General object automatically creates or reuses its World-specific duplicate; selecting a World object installs that exact source. One source can be installed only once in a World. Create an explicit duplicate when you need a separately configured variant.",
         fields: [
           id("inventory-id", .required, completion: .inventoryID),
           .option("--at", default: .literal("0,0")),
+          .option(
+            "--to",
+            default: .literal("world"),
+            completion: .worldObjectID,
+            kind: .objectSelector,
+            control: .objectPicker
+          ),
           .flag("--auto-adapt"),
         ],
         requiresSelectedWorld: true
@@ -1184,6 +1192,12 @@ public enum CommandCatalog {
           .flag("--recursive"),
           .flag("--dry-run"),
           .flag("--yes"),
+          // Exact cell deletion uses the same two-step challenge as the Web
+          // surface when the selected object owns a subtree or live custody.
+          // These flags are intentionally script-facing; the interactive
+          // console performs the two prompts and countdown itself.
+          .flag("--confirm-first"),
+          .flag("--confirm-second"),
         ],
         mayRequestForegroundInput: true
       )
@@ -1331,6 +1345,22 @@ public enum CommandCatalog {
         summary: "Show one built-in world template.",
         fields: [id("template-id", .required, completion: .worldTemplateID)]
       )
+    case .worldTemplateCreate:
+      return .init(
+        kind: kind,
+        path: ["world", "template", "create"],
+        summary: "Create an immutable template from the selected World.",
+        longDescription:
+          "Preview the complete selected World, including the objects that will be included and the objects excluded with their reasons, then save one immutable user template version.",
+        fields: [
+          id("template-id", .required),
+          .option("--name", id: "name", .required),
+          .option("--summary", id: "summary"),
+          .flag("--yes"),
+        ],
+        mayRequestForegroundInput: true,
+        requiresSelectedWorld: true
+      )
     case .worldTemplateStatus:
       return .init(
         kind: kind,
@@ -1377,9 +1407,9 @@ public enum CommandCatalog {
       return .init(
         kind: kind,
         path: ["world", "object", "list"],
-        summary: "List installed object Using surfaces in the selected world.",
+        summary: "List exact concrete objects in the selected world.",
         longDescription:
-          "List one entry for each installed object root in the selected world. Concrete children, lifecycle state, and other exact instances appear only when an explicit object filter is supplied.",
+          "List every concrete instance in the selected World, including placed, nested, held, and attached objects. Inventory lists reusable sources instead; one source may materialize many exact instances.",
         fields: [
           .option("--container", completion: .worldObjectID),
           .option("--type"),
@@ -1434,6 +1464,7 @@ public enum CommandCatalog {
         fields: [
           id("world-object-id", .required, completion: .worldObjectID),
           id("view"),
+          .option("--input", .repeated, history: privateText),
         ]
       )
     case .worldObjectMove:
@@ -1842,11 +1873,25 @@ public enum CommandParser {
       let values = submission.values[field.id] ?? []
       switch field.syntax {
       case .positional:
-        arguments += values.filter { !$0.isEmpty }
+        // An explicit empty value is still a value. This matters for a
+        // persisted current value such as an empty string/list: the guided
+        // form must be able to keep it instead of silently turning it into
+        // an omitted field. Untouched optional fields are absent from
+        // `submission.values` and remain omitted as before.
+        arguments += values.filter {
+          !$0.isEmpty || submission.explicitFieldIDs.contains(field.id)
+        }
       case .option(let option):
-        for value in values where !value.isEmpty { arguments += [option, value] }
+        for value in values
+        where
+          !value.isEmpty || submission.explicitFieldIDs.contains(field.id)
+        {
+          arguments += [option, value]
+        }
       case .flag(let option):
-        guard let raw = values.last, !raw.isEmpty else { continue }
+        guard let raw = values.last,
+          !raw.isEmpty || submission.explicitFieldIDs.contains(field.id)
+        else { continue }
         switch raw.lowercased() {
         case "true", "yes", "1": arguments.append(option)
         case "false", "no", "0": break

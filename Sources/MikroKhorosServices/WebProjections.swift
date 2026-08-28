@@ -14,6 +14,7 @@
 
 import Foundation
 import MikroKhoros
+import MikroKhorosTemplates
 
 /// A bounded, additive explanation of whether a projection is complete.
 ///
@@ -259,7 +260,12 @@ public final class WebProjectionService: @unchecked Sendable {
       throw WebProjectionFailure.invalidRequiredState
     }
     let inventory = try context.inventoryStore()
-    let allSources = inventory.allInventoryObjects()
+    // Template-owned compatibility sources are retained for exact legacy
+    // lineage and repair, but package/template internals are not part of the
+    // human Inventory IA.  Project only reusable General sources and explicit
+    // World sources so an upgraded default-khoros product does not show both
+    // the current built-in source and its retained template source.
+    let allSources = inventory.humanInventoryObjects()
     let sources = Array(allSources.prefix(maximumSources))
     var issues: [WebProjectionIssue] = []
     let worldRows = inventoryWorldRows(
@@ -335,6 +341,30 @@ public final class WebProjectionService: @unchecked Sendable {
           )
         }
         ?? NativeManagementContract(fields: [], actions: [], views: [], notifications: [])
+      let composition =
+        package.map { manifest -> [NativeInventoryCompositionNode] in
+          let root = NativeInventoryCompositionNode(
+            nodeKey: "root",
+            title: manifest.object.name,
+            summary: manifest.object.summary,
+            parentNodeKey: nil,
+            kind: "source"
+          )
+          let children = manifest.ownedObjects.prefix(max(0, maximumComponents - 1)).map {
+            NativeInventoryCompositionNode(
+              nodeKey: $0.id,
+              title: $0.object.name,
+              summary: $0.object.summary,
+              // Keep the graph edge explicit. A child owned directly by the
+              // source root still has `root` as its parent; collapsing that
+              // edge into nil makes it look like a second root in the human
+              // composition view.
+              parentNodeKey: $0.parent,
+              kind: "owned"
+            )
+          }
+          return [root] + children
+        } ?? []
       return NativeInventorySourceRow(
         id: source.id,
         name: source.name,
@@ -362,6 +392,7 @@ public final class WebProjectionService: @unchecked Sendable {
           missingCapabilityIDs: readiness.missingCapabilities.map(\.rawValue).sorted()
         ),
         management: management,
+        composition: composition,
         worldBindingID: source.worldBinding?.worldID,
         forkProvenance: source.forkProvenance.map {
           NativeInventoryForkProvenance(
@@ -584,13 +615,95 @@ public final class WebProjectionService: @unchecked Sendable {
         summary: boundedMetadata(definition.summary),
         contentHash: definition.contentHash,
         trusted: true,
+        origin: "built-in",
+        isBuiltIn: true,
         components: components,
         placements: placementResult.placements
       )
     }
+    var allRows = rows
+    do {
+      let userStore = try context.templateStore()
+      let userChoices = userStore.choices()
+      for choice in userChoices.prefix(max(0, maximumTemplates - allRows.count)) {
+        guard
+          let definition = try? userStore.resolve(
+            id: choice.id,
+            version: choice.version,
+            contentHash: choice.contentHash
+          )
+        else {
+          issues.append(
+            WebProjectionIssue(
+              code: "user_template_unavailable",
+              scope: "template",
+              subjectID: choice.id.rawValue
+            )
+          )
+          continue
+        }
+        let nodes = definition.nodes
+        let rootsBySource = Dictionary(
+          grouping: nodes.filter { $0.parentID == nil }, by: \.sourceID)
+        let components = definition.sources.prefix(maximumComponents).map { source in
+          let root = rootsBySource[source.id]?.sorted {
+            if $0.coordinate != $1.coordinate { return $0.coordinate < $1.coordinate }
+            return $0.id.rawValue < $1.id.rawValue
+          }.first
+          let nodeIDs = nodes.filter { $0.sourceID == source.id && $0.parentID != nil }
+            .map { $0.id.rawValue }
+            .sorted()
+          return NativeTemplateComponentRow(
+            key: source.id.rawValue,
+            packageID: source.definition.id.rawValue,
+            packageVersion: source.definition.version.description,
+            inventoryName: boundedMetadata(source.displayName ?? source.definition.id.rawValue),
+            requestedCoordinate: WorldCoordinateSnapshot(
+              x: root?.coordinate.x ?? 0,
+              y: root?.coordinate.y ?? 0
+            ),
+            ownedObjectKeys: Array(nodeIDs.prefix(maximumComponents))
+          )
+        }
+        let placements = nodes.prefix(maximumComponents).map { node in
+          NativeTemplatePlacementRow(
+            componentKey: node.sourceID.rawValue,
+            kind: node.parentID == nil ? "source" : "owned",
+            id: node.id.rawValue,
+            displayName: boundedMetadata(node.title),
+            parentID: node.parentID?.rawValue,
+            requestedCoordinate: WorldCoordinateSnapshot(
+              x: node.coordinate.x,
+              y: node.coordinate.y
+            )
+          )
+        }
+        allRows.append(
+          NativeTemplateRow(
+            id: definition.id.rawValue,
+            version: definition.version.description,
+            displayName: boundedMetadata(definition.displayName),
+            summary: boundedMetadata(definition.summary),
+            contentHash: definition.contentHash.rawValue,
+            trusted: false,
+            origin: "user",
+            isBuiltIn: false,
+            components: Array(components),
+            placements: Array(placements)
+          )
+        )
+      }
+    } catch {
+      // Built-ins remain usable when the optional user store has not been
+      // initialized. A present but malformed user catalog is visible as a
+      // bounded degraded issue instead of being mistaken for an empty store.
+      issues.append(
+        WebProjectionIssue(code: "user_template_store_unavailable", scope: "templates")
+      )
+    }
     return NativeTemplatesSnapshot(
-      templates: rows,
-      count: WorldTemplateCatalog.installedCLI().definitions.count,
+      templates: allRows,
+      count: allRows.count,
       availability: WebProjectionAvailability(issues: issues)
     )
   }
@@ -741,7 +854,7 @@ public final class WebProjectionService: @unchecked Sendable {
       counts: NativeProductCounts(
         worlds: catalog?.allWorlds().count ?? 0,
         agents: agentStore?.allAgents().count ?? 0,
-        inventorySources: inventory?.allInventoryObjects().count ?? 0,
+        inventorySources: inventory?.humanInventoryObjects().count ?? 0,
         packages: inventory?.document.packages.count ?? 0,
         templates: templateCount
       ),
@@ -982,7 +1095,8 @@ public final class WebProjectionService: @unchecked Sendable {
           },
           payload: boundedKinds($0.payload)
         )
-      }
+      },
+      presentation: management.presentation.map(NativeManagementPresentation.init)
     )
   }
 
@@ -1605,6 +1719,37 @@ public struct NativeInventoryFolderRow: Codable, Equatable, Sendable {
   public let sourceCount: Int
 }
 
+/// A safe, bounded view of the definition graph behind one Inventory source.
+/// The composition deliberately exposes only stable node identity and human
+/// labels; package/artifact implementation metadata stays out of the human
+/// contract. Owned children remain inside this source composition and are not
+/// projected as independent General cards.
+public struct NativeInventoryCompositionNode: Codable, Equatable, Sendable {
+  public let nodeKey: String
+  public let title: String
+  public let summary: String
+  public let parentNodeKey: String?
+  public let kind: String
+
+  private enum CodingKeys: String, CodingKey {
+    case nodeKey, title, summary, parentNodeKey, kind
+  }
+
+  public init(
+    nodeKey: String,
+    title: String,
+    summary: String = "",
+    parentNodeKey: String? = nil,
+    kind: String = "owned"
+  ) {
+    self.nodeKey = String(nodeKey.prefix(128))
+    self.title = String(title.prefix(256))
+    self.summary = String(summary.prefix(1_024))
+    self.parentNodeKey = parentNodeKey.map { String($0.prefix(128)) }
+    self.kind = kind == "source" ? "source" : "owned"
+  }
+}
+
 public struct NativeInventorySourceRow: Codable, Equatable, Sendable {
   public let id: String
   public let name: String
@@ -1619,6 +1764,9 @@ public struct NativeInventorySourceRow: Codable, Equatable, Sendable {
   public let grantedCapabilityIDs: [String]
   public let readiness: NativeInventoryReadiness
   public let management: NativeManagementContract
+  /// Root plus definition-owned child nodes. Children are composition of this
+  /// source, never separate Inventory records.
+  public let composition: [NativeInventoryCompositionNode]
   /// Explicit Inventory navigation scope (`general` or `world`).
   public let scope: String
   /// Explicit source origin (`general`, `world_direct`, or
@@ -1642,7 +1790,7 @@ public struct NativeInventorySourceRow: Codable, Equatable, Sendable {
   private enum CodingKeys: String, CodingKey {
     case id, name, folderID, revision
     case configurationFieldIDs, credentialFieldIDs, requestedCapabilityIDs
-    case grantedCapabilityIDs, readiness, management, scope, origin, worldID
+    case grantedCapabilityIDs, readiness, management, composition, scope, origin, worldID
     case parentSourceID, inheritsFromGeneral, worldBindingID, forkProvenance
     case templateSource, visual, updatedAt
   }
@@ -1653,7 +1801,7 @@ public struct NativeInventorySourceRow: Codable, Equatable, Sendable {
   private enum LegacyCodingKeys: String, CodingKey {
     case id, name, folderID, packageID, packageVersion, packageHash, revision
     case configurationFieldIDs, credentialFieldIDs, requestedCapabilityIDs
-    case grantedCapabilityIDs, readiness, management, scope, origin, worldID
+    case grantedCapabilityIDs, readiness, management, composition, scope, origin, worldID
     case parentSourceID, inheritsFromGeneral, worldBindingID, forkProvenance
     case templateSource, visual, updatedAt
   }
@@ -1672,6 +1820,7 @@ public struct NativeInventorySourceRow: Codable, Equatable, Sendable {
     grantedCapabilityIDs: [String],
     readiness: NativeInventoryReadiness,
     management: NativeManagementContract,
+    composition: [NativeInventoryCompositionNode] = [],
     worldBindingID: String? = nil,
     forkProvenance: NativeInventoryForkProvenance? = nil,
     templateSource: NativeTemplateSourceReference? = nil,
@@ -1696,6 +1845,7 @@ public struct NativeInventorySourceRow: Codable, Equatable, Sendable {
     self.grantedCapabilityIDs = grantedCapabilityIDs
     self.readiness = readiness
     self.management = management
+    self.composition = Array(composition.prefix(256))
     self.scope = scope
     self.origin = origin
     self.worldID = worldID ?? worldBindingID
@@ -1743,6 +1893,10 @@ public struct NativeInventorySourceRow: Codable, Equatable, Sendable {
       grantedCapabilityIDs: try values.decode([String].self, forKey: .grantedCapabilityIDs),
       readiness: try values.decode(NativeInventoryReadiness.self, forKey: .readiness),
       management: try values.decode(NativeManagementContract.self, forKey: .management),
+      composition: try values.decodeIfPresent(
+        [NativeInventoryCompositionNode].self,
+        forKey: .composition
+      ) ?? [],
       worldBindingID: worldBindingID,
       forkProvenance: forkProvenance,
       templateSource: try values.decodeIfPresent(
@@ -1778,6 +1932,7 @@ public struct NativeInventorySourceRow: Codable, Equatable, Sendable {
     try values.encode(grantedCapabilityIDs, forKey: .grantedCapabilityIDs)
     try values.encode(readiness, forKey: .readiness)
     try values.encode(management, forKey: .management)
+    try values.encode(composition, forKey: .composition)
     try values.encode(scope, forKey: .scope)
     try values.encode(origin, forKey: .origin)
     try values.encodeIfPresent(worldID, forKey: .worldID)
@@ -1851,12 +2006,17 @@ public struct NativeManagementContract: Codable, Equatable, Sendable {
   /// Canonical human-facing notifications. The old `reports` spelling is
   /// accepted only while decoding older Web snapshots.
   public let notifications: [NativeManagementReport]
+  /// The generic Object SDK's host-neutral layout hint. This is additive so
+  /// older clients can keep rendering actions and views while newer clients
+  /// can compose context, navigation, collection, detail, and composer
+  /// regions without object-specific dispatch.
+  public let presentation: NativeManagementPresentation?
 
   @available(*, deprecated, renamed: "notifications")
   public var reports: [NativeManagementReport] { notifications }
 
   private enum CodingKeys: String, CodingKey {
-    case fields, actions, views, notifications, reports
+    case fields, actions, views, notifications, reports, presentation
   }
 
   public init(
@@ -1864,12 +2024,14 @@ public struct NativeManagementContract: Codable, Equatable, Sendable {
     actions: [NativeManagementAction],
     views: [NativeManagementView],
     notifications: [NativeManagementReport] = [],
-    reports: [NativeManagementReport] = []
+    reports: [NativeManagementReport] = [],
+    presentation: NativeManagementPresentation? = nil
   ) {
     self.fields = fields
     self.actions = actions
     self.views = views
     self.notifications = notifications.isEmpty ? reports : notifications
+    self.presentation = presentation
   }
 
   public init(from decoder: Decoder) throws {
@@ -1882,6 +2044,10 @@ public struct NativeManagementContract: Codable, Equatable, Sendable {
         [NativeManagementReport].self,
         forKey: .notifications
       ) ?? (try values.decodeIfPresent([NativeManagementReport].self, forKey: .reports) ?? [])
+    presentation = try values.decodeIfPresent(
+      NativeManagementPresentation.self,
+      forKey: .presentation
+    )
   }
 
   public func encode(to encoder: Encoder) throws {
@@ -1890,6 +2056,146 @@ public struct NativeManagementContract: Codable, Equatable, Sendable {
     try values.encode(actions, forKey: .actions)
     try values.encode(views, forKey: .views)
     try values.encode(notifications, forKey: .notifications)
+    try values.encodeIfPresent(presentation, forKey: .presentation)
+  }
+}
+
+/// A bounded Web representation of one generic Object SDK presentation
+/// region. The encoded names intentionally match the SDK contract
+/// (`view_id`/`action_id`) so CLI and Web consume the same declaration.
+public struct NativeManagementRegion: Codable, Equatable, Sendable {
+  public let id: String
+  public let role: ManagementRegionRole
+  public let viewID: String?
+  public let actionID: String?
+
+  private enum CodingKeys: String, CodingKey, CaseIterable {
+    case id, role
+    case viewID = "view_id"
+    case actionID = "action_id"
+  }
+
+  /// Builds the safe transport row from an already validated Object SDK
+  /// region. Package manifest validation has already run before projection.
+  init(_ region: ManagementRegion) {
+    id = region.id
+    role = region.role
+    viewID = region.viewID
+    actionID = region.actionID
+  }
+
+  /// Public construction is useful for host-side adapters and tests, but it
+  /// still applies the same SDK identifier and binding rules as a manifest.
+  public init(
+    id: String,
+    role: ManagementRegionRole,
+    viewID: String? = nil,
+    actionID: String? = nil
+  ) throws {
+    let region = ManagementRegion(
+      id: id,
+      role: role,
+      viewID: viewID,
+      actionID: actionID
+    )
+    _ = try ManagementPresentation(regions: [region])
+    self.init(region)
+  }
+
+  public init(from decoder: Decoder) throws {
+    let region = try ManagementRegion(from: decoder)
+    try self.init(
+      id: region.id,
+      role: region.role,
+      viewID: region.viewID,
+      actionID: region.actionID
+    )
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var values = encoder.container(keyedBy: CodingKeys.self)
+    try values.encode(id, forKey: .id)
+    try values.encode(role, forKey: .role)
+    try values.encodeIfPresent(viewID, forKey: .viewID)
+    try values.encodeIfPresent(actionID, forKey: .actionID)
+  }
+}
+
+/// A bounded Web transport of ``ManagementPresentation``. It retains the
+/// generic SDK's role uniqueness and maximum-region invariants when decoding
+/// untrusted snapshots instead of trusting a browser-provided shape.
+public struct NativeManagementPresentation: Codable, Equatable, Sendable {
+  public let regions: [NativeManagementRegion]
+
+  private enum CodingKeys: String, CodingKey, CaseIterable {
+    case regions
+  }
+
+  public static let maximumRegions = 8
+
+  public init(_ presentation: ManagementPresentation) {
+    regions = presentation.regions.map(NativeManagementRegion.init)
+  }
+
+  public init(regions: [NativeManagementRegion] = []) throws {
+    guard regions.count <= Self.maximumRegions else {
+      throw MikroKhorosError.runtime(
+        "web.management_presentation_invalid",
+        "management presentation has too many regions"
+      )
+    }
+    let sdkRegions = regions.map {
+      ManagementRegion(
+        id: $0.id,
+        role: $0.role,
+        viewID: $0.viewID,
+        actionID: $0.actionID
+      )
+    }
+    _ = try ManagementPresentation(regions: sdkRegions)
+    self.regions = regions
+  }
+
+  public init(from decoder: Decoder) throws {
+    try rejectUnknownNativeManagementKeys(
+      from: decoder,
+      allowed: Set(CodingKeys.allCases.map(\.rawValue)),
+      context: "management presentation"
+    )
+    let values = try decoder.container(keyedBy: CodingKeys.self)
+    try self.init(
+      regions: values.decode([NativeManagementRegion].self, forKey: .regions)
+    )
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var values = encoder.container(keyedBy: CodingKeys.self)
+    try values.encode(regions, forKey: .regions)
+  }
+}
+
+private struct NativeManagementCodingKey: CodingKey {
+  let stringValue: String
+  let intValue: Int? = nil
+
+  init?(stringValue: String) { self.stringValue = stringValue }
+  init?(intValue: Int) { return nil }
+}
+
+private func rejectUnknownNativeManagementKeys(
+  from decoder: Decoder,
+  allowed: Set<String>,
+  context: String
+) throws {
+  let values = try decoder.container(keyedBy: NativeManagementCodingKey.self)
+  let unknown = values.allKeys.map(\.stringValue).filter { !allowed.contains($0) }.sorted()
+  guard unknown.isEmpty else {
+    throw DecodingError.dataCorrupted(
+      .init(
+        codingPath: decoder.codingPath,
+        debugDescription: "\(context) has unknown field(s): \(unknown.joined(separator: ", "))"
+      )
+    )
   }
 }
 
@@ -2162,8 +2468,70 @@ public struct NativeTemplateRow: Codable, Equatable, Sendable {
   public let summary: String
   public let contentHash: String
   public let trusted: Bool
+  /// Human-facing origin metadata.  These fields are optional on decode so
+  /// cached responses written before the Built-in/My templates split remain
+  /// valid; new projections always provide both values.
+  public let origin: String?
+  public let isBuiltIn: Bool?
   public let components: [NativeTemplateComponentRow]
   public let placements: [NativeTemplatePlacementRow]
+
+  private enum CodingKeys: String, CodingKey {
+    case id, version, displayName, summary, contentHash, trusted, origin, isBuiltIn
+    case components, placements
+  }
+
+  public init(
+    id: String,
+    version: String,
+    displayName: String,
+    summary: String,
+    contentHash: String,
+    trusted: Bool,
+    origin: String? = nil,
+    isBuiltIn: Bool? = nil,
+    components: [NativeTemplateComponentRow],
+    placements: [NativeTemplatePlacementRow]
+  ) {
+    self.id = id
+    self.version = version
+    self.displayName = displayName
+    self.summary = summary
+    self.contentHash = contentHash
+    self.trusted = trusted
+    self.origin = origin
+    self.isBuiltIn = isBuiltIn
+    self.components = components
+    self.placements = placements
+  }
+
+  public init(from decoder: Decoder) throws {
+    let values = try decoder.container(keyedBy: CodingKeys.self)
+    id = try values.decode(String.self, forKey: .id)
+    version = try values.decode(String.self, forKey: .version)
+    displayName = try values.decode(String.self, forKey: .displayName)
+    summary = try values.decode(String.self, forKey: .summary)
+    contentHash = try values.decode(String.self, forKey: .contentHash)
+    trusted = try values.decodeIfPresent(Bool.self, forKey: .trusted) ?? false
+    origin = try values.decodeIfPresent(String.self, forKey: .origin)
+    isBuiltIn = try values.decodeIfPresent(Bool.self, forKey: .isBuiltIn)
+    components = try values.decode([NativeTemplateComponentRow].self, forKey: .components)
+    placements = try values.decode([NativeTemplatePlacementRow].self, forKey: .placements)
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var values = encoder.container(keyedBy: CodingKeys.self)
+    try values.encode(id, forKey: .id)
+    try values.encode(version, forKey: .version)
+    try values.encode(displayName, forKey: .displayName)
+    try values.encode(summary, forKey: .summary)
+    try values.encode(contentHash, forKey: .contentHash)
+    try values.encode(trusted, forKey: .trusted)
+    try values.encodeIfPresent(origin, forKey: .origin)
+    try values.encodeIfPresent(isBuiltIn, forKey: .isBuiltIn)
+    try values.encode(components, forKey: .components)
+    try values.encode(placements, forKey: .placements)
+  }
 }
 
 public struct NativeTemplateComponentRow: Codable, Equatable, Sendable {

@@ -463,7 +463,14 @@ public struct InventoryObjectRecord: Codable, Equatable, Sendable {
 }
 
 public struct InventoryDocument: Codable, Equatable, Sendable {
-  public static let currentSchemaVersion = 4
+  /// Inventory schema version written by the unified source model.
+  ///
+  /// Version 4 is the last legacy document shape. The migration to version 5
+  /// is deliberately lossless: it upgrades the document envelope and does
+  /// not invent sources, instances, configuration, credentials, provenance,
+  /// bindings, or deletion state.
+  public static let currentSchemaVersion = 5
+  public static let lastLegacySchemaVersion = 4
 
   public var schemaVersion: Int
   public var packages: [InstalledObjectPackage]
@@ -1122,6 +1129,11 @@ public final class InventoryStore: @unchecked Sendable {
   public let limits: RuntimeLimits
   public let runtimeRegistry: ObjectRuntimeRegistry
   public private(set) var document: InventoryDocument
+  /// A legacy document was decoded into the current in-memory representation
+  /// and still needs an explicit, locked persistence migration. Loading an
+  /// Inventory remains read-only; bootstrap or another application use case
+  /// decides when this flag may be committed.
+  public private(set) var needsPersistenceMigration = false
   private var transientReferences: [String: WorldArtifactReferences] = [:]
 
   public init(
@@ -1144,13 +1156,192 @@ public final class InventoryStore: @unchecked Sendable {
       )
     self.limits = limits
     self.runtimeRegistry = runtimeRegistry
-    self.document = try Self.loadDocument(from: url, maximumBytes: limits.maximumInventoryBytes)
+    let loaded = try Self.loadDocument(from: url, maximumBytes: limits.maximumInventoryBytes)
+    self.document = loaded.document
+    self.needsPersistenceMigration =
+      loaded.sourceSchemaVersion < InventoryDocument.currentSchemaVersion
     try validateDocument()
   }
 
   public static var defaultURL: URL {
     MikroKhorosPaths.root
       .appendingPathComponent("inventory.json", isDirectory: false)
+  }
+
+  /// Adds every canonical first-party root source to General exactly once.
+  ///
+  /// This method intentionally creates one Inventory card per independently
+  /// materializable definition.  Package-owned children (for example a
+  /// Marketplace `merchant`, Library `catalog`, Warehouse `directory`, or
+  /// Objective Board `index`) remain nodes in their package definition and do
+  /// not become synthetic General cards.  Agent equipment is represented by
+  /// the same source records; the host applies the lifecycle attachment policy
+  /// Using policy when an instance is materialized; Backpack is the only
+  /// source whose attachment is fixed by the lifecycle.
+  ///
+  /// The source identity is a deterministic hash of the built-in package ID,
+  /// while existing user/source IDs are preserved.  A tombstoned General
+  /// source is revived (preserving its ID and saved configuration) so a
+  /// successful bootstrap always leaves every public built-in available;
+  /// tombstoned World duplicates remain tombstoned and never satisfy this
+  /// invariant.  A source already present under a non-deterministic legacy ID
+  /// is reused rather than duplicated.  Package bytes are retained and
+  /// checked by content hash before the single Inventory save.
+  @discardableResult
+  public func ensureBuiltInSources(date: Date = Date()) throws -> [InventoryObjectRecord] {
+    guard !FirstPartyPackageID.all.isEmpty else { return [] }
+
+    var manifests: [(manifest: ObjectPackageManifest, data: Data, hash: String)] = []
+    manifests.reserveCapacity(FirstPartyPackageID.all.count)
+    for packageID in FirstPartyPackageID.all {
+      let manifest = try FirstPartyPackageCatalog.manifest(named: packageID)
+      try runtimeRegistry.validate(manifest)
+      let data = try FirstPartyPackageCatalog.data(named: packageID)
+      manifests.append((manifest, data, SHA256Digest.hex(data)))
+    }
+
+    let prior = document
+    // A bootstrap is the explicit product-level boundary that may commit a
+    // pending legacy schema migration, even when all built-in sources already
+    // exist and no source/package rows need changing.
+    var changed = needsPersistenceMigration
+    var createdPackageURLs: [URL] = []
+    do {
+      for entry in manifests {
+        let package: InstalledObjectPackage
+        if let index = document.packages.firstIndex(where: {
+          $0.manifest.id == entry.manifest.id
+            && $0.manifest.version == entry.manifest.version
+        }) {
+          guard document.packages[index].contentHash == entry.hash,
+            document.packages[index].manifest == entry.manifest
+          else {
+            throw MikroKhorosError.runtime(
+              "object_package.version_collision",
+              "a built-in object source version is already retained with different content",
+              details: [
+                "package": entry.manifest.id,
+                "version": entry.manifest.version,
+                "expected_hash": entry.hash,
+                "stored_hash": document.packages[index].contentHash,
+              ],
+              suggestions: ["preserve the existing source under its original version"]
+            )
+          }
+          package = document.packages[index]
+        } else {
+          package = InstalledObjectPackage(
+            manifest: entry.manifest,
+            contentHash: entry.hash,
+            installedAt: date
+          )
+          document.packages.append(package)
+          changed = true
+        }
+
+        let packageURL = packageDirectory.appendingPathComponent(
+          "\(entry.hash).json", isDirectory: false)
+        if FileManager.default.fileExists(atPath: packageURL.path) {
+          let retained = try Data(contentsOf: packageURL, options: [.mappedIfSafe])
+          guard SHA256Digest.hex(retained) == entry.hash else {
+            throw MikroKhorosError.runtime(
+              "object_package.content_corrupt",
+              "a retained built-in object source has unexpected content",
+              details: ["package": entry.manifest.id, "content_hash": entry.hash]
+            )
+          }
+        } else {
+          try FileManager.default.createDirectory(
+            at: packageDirectory,
+            withIntermediateDirectories: true
+          )
+          try entry.data.write(to: packageURL, options: [.atomic])
+          createdPackageURLs.append(packageURL)
+          changed = true
+        }
+
+        // Bootstrap is responsible for the reusable General catalog, not
+        // merely for finding any record with the same artifact.  A World
+        // duplicate (or a tombstoned World duplicate retained for lineage
+        // cleanup) must never hide the General source.  The General catalog
+        // is a required bootstrap invariant, so revive an exact tombstoned
+        // General source before creating a new deterministic record.  This
+        // preserves its identity and saved configuration while leaving all
+        // world-bound projections untouched.
+        let isGeneral: (InventoryObjectRecord) -> Bool = { object in
+          object.worldBinding == nil
+            && object.forkProvenance == nil
+            && object.templateSource == nil
+        }
+        let hasGeneralSource = document.objects.contains { object in
+          !object.deleted
+            && isGeneral(object)
+            && object.packageID == entry.manifest.id
+            && object.packageVersion == entry.manifest.version
+            && object.packageHash == entry.hash
+        }
+        if hasGeneralSource { continue }
+
+        if let tombstonedGeneralIndex = document.objects.firstIndex(where: { object in
+          object.deleted
+            && isGeneral(object)
+            && object.packageID == entry.manifest.id
+            && object.packageVersion == entry.manifest.version
+            && object.packageHash == entry.hash
+        }) {
+          document.objects[tombstonedGeneralIndex].deleted = false
+          document.objects[tombstonedGeneralIndex].revision =
+            document.objects[tombstonedGeneralIndex].revision < Int.max
+            ? document.objects[tombstonedGeneralIndex].revision + 1
+            : Int.max
+          document.objects[tombstonedGeneralIndex].updatedAt = date
+          changed = true
+          continue
+        }
+
+        // A source can have been moved from General into a World while
+        // retaining the deterministic built-in ID.  Do not overwrite that
+        // world-bound record just to restore the General catalog.  Derive a
+        // stable collision-resistant replacement instead; the normal
+        // first-run path still uses the canonical ID above.
+        var sourceID = FirstPartyPackageCatalog.builtInSourceID(for: entry.manifest.id)
+        var collisionIndex = 0
+        while document.objects.contains(where: { $0.id == sourceID }) {
+          collisionIndex += 1
+          guard collisionIndex <= 1_024 else {
+            throw MikroKhorosError.runtime(
+              "inventory.builtin_source_collision",
+              "the built-in source identity cannot be restored without replacing an existing object",
+              details: ["package": entry.manifest.id]
+            )
+          }
+          sourceID = String(
+            SHA256Digest.hex(
+              Data(
+                "org.mikrokhoros.inventory.builtin-source-recovery\u{0}\(entry.manifest.id)\u{0}\(collisionIndex)"
+                  .utf8
+              )
+            ).prefix(32)
+          )
+        }
+        let source = try makeInventoryObject(
+          package: package,
+          name: entry.manifest.displayName,
+          id: sourceID,
+          date: date
+        )
+        document.objects.append(source)
+        changed = true
+      }
+
+      if changed { try save(garbageCollectCredentials: false) }
+    } catch {
+      document = prior
+      for packageURL in createdPackageURLs { try? FileManager.default.removeItem(at: packageURL) }
+      throw error
+    }
+
+    return allInventoryObjects().filter { FirstPartyPackageID.all.contains($0.packageID) }
   }
 
   public var installedPackages: [InstalledObjectPackage] {
@@ -1162,6 +1353,14 @@ public final class InventoryStore: @unchecked Sendable {
 
   public func allInventoryObjects(includeDeleted: Bool = false) -> [InventoryObjectRecord] {
     document.objects.filter { includeDeleted || !$0.deleted }.sorted { $0.id < $1.id }
+  }
+
+  /// Human-managed Inventory sources. Retained template sources remain
+  /// available to migration, replay, and repair code through
+  /// ``allInventoryObjects(includeDeleted:)`` but do not appear in human
+  /// source lists or counts.
+  public func humanInventoryObjects(includeDeleted: Bool = false) -> [InventoryObjectRecord] {
+    allInventoryObjects(includeDeleted: includeDeleted).filter { $0.templateSource == nil }
   }
 
   /// Returns objects in the explicit General or world scope.  This is the
@@ -1178,7 +1377,16 @@ public final class InventoryStore: @unchecked Sendable {
   }
 
   public func generalObjects(includeDeleted: Bool = false) -> [InventoryObjectRecord] {
-    (try? objects(in: .general, includeDeleted: includeDeleted)) ?? []
+    // Template-owned compatibility sources remain durable lineage and repair
+    // inputs, but they are not human Inventory sources.  Fresh/current
+    // built-ins have one reusable General source per public definition; an
+    // upgraded default-khoros world may additionally retain five historical
+    // template sources.  Keeping those records out of this canonical query
+    // prevents duplicate cards and selectors without rewriting legacy World
+    // lineage or deleting migration evidence.
+    ((try? objects(in: .general, includeDeleted: includeDeleted)) ?? []).filter {
+      $0.templateSource == nil
+    }
   }
 
   public func worldObjects(
@@ -1539,6 +1747,18 @@ public final class InventoryStore: @unchecked Sendable {
         "inventory.fork_source_not_general",
         "only objects in General can be forked into a world",
         suggestions: ["select the original General object instead of a world fork"]
+      )
+    }
+    guard !FirstPartyPackageID.isFixedAgentAttachment(parent.packageID) else {
+      // Backpack is materialized only by agent provisioning.  It is an
+      // ordinary Inventory source for discovery/configuration, but it is not
+      // a relocatable World source and must never be forked into a World
+      // cell.  Keep this invariant at the low-level fork boundary so callers
+      // that bypass the human host cannot create a droppable Backpack.
+      throw MikroKhorosError.runtime(
+        "object.fixed_agent_attachment",
+        "the Backpack source can only be materialized by agent provisioning",
+        suggestions: ["add or provision an agent instead of installing Backpack in a World"]
       )
     }
     let package = try package(contentHash: parent.packageHash)
@@ -2094,6 +2314,17 @@ public final class InventoryStore: @unchecked Sendable {
   public func create(packageID: String, version: String? = nil, name: String? = nil) throws
     -> InventoryObjectRecord
   {
+    guard !FirstPartyPackageID.isFixedAgentAttachment(packageID) else {
+      // The built-in Backpack source is seeded into General, but it is not a
+      // user-creatable World source.  Keep this restriction at the generic
+      // source-creation boundary as well as at fork/deployment boundaries so
+      // a low-level caller cannot manufacture a second relocatable Backpack.
+      throw MikroKhorosError.runtime(
+        "object.fixed_agent_attachment",
+        "the Backpack source is provided for agent provisioning and cannot be created manually",
+        suggestions: ["use the built-in Backpack source when provisioning an agent"]
+      )
+    }
     let package = try package(id: packageID, version: version)
     guard package.manifest.installation.additionalInventoryObjects == .allow else {
       throw MikroKhorosError.runtime(
@@ -2123,6 +2354,13 @@ public final class InventoryStore: @unchecked Sendable {
     expectedPackageHash: String? = nil,
     includeHiddenPackage: Bool = false
   ) throws -> InventoryObjectRecord {
+    guard !FirstPartyPackageID.isFixedAgentAttachment(packageID) else {
+      throw MikroKhorosError.runtime(
+        "object.fixed_agent_attachment",
+        "the Backpack source cannot be captured as a World template source",
+        suggestions: ["capture the World composition without agent equipment"]
+      )
+    }
     if let existing = try templateSource(
       templateID: provenance.templateID,
       templateVersion: provenance.templateVersion,
@@ -2207,12 +2445,16 @@ public final class InventoryStore: @unchecked Sendable {
   /// files so an already-open store cannot plan a move from stale memory.
   public func reloadFromDisk() throws {
     let prior = document
+    let priorMigration = needsPersistenceMigration
     let loaded = try Self.loadDocument(from: url, maximumBytes: limits.maximumInventoryBytes)
-    document = loaded
+    document = loaded.document
+    needsPersistenceMigration =
+      loaded.sourceSchemaVersion < InventoryDocument.currentSchemaVersion
     do {
       try validateDocument()
     } catch {
       document = prior
+      needsPersistenceMigration = priorMigration
       throw error
     }
   }
@@ -2895,8 +3137,49 @@ public final class InventoryStore: @unchecked Sendable {
 
   public func save(garbageCollectCredentials: Bool = true) throws {
     try saveDocument()
+    needsPersistenceMigration = false
     guard garbageCollectCredentials else { return }
     garbageCollectUnreferencedCredentials()
+  }
+
+  /// Persists a decoded legacy Inventory document as the current schema.
+  ///
+  /// This method is intentionally explicit rather than being called from
+  /// `init` or read projections. The caller must already hold the
+  /// `ProductStateLock` for the Inventory's containing product root. A
+  /// recoverable one-file transaction protects the write and reloads the
+  /// legacy document if the migration fails.
+  @discardableResult
+  public func persistPendingSchemaMigration(whileHolding lock: ProductStateLock) throws -> Bool {
+    guard needsPersistenceMigration else { return false }
+    let root = url.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
+    try lock.validate(protecting: root)
+
+    let transaction = try ProductStateTransaction.begin(targets: [url], root: root)
+    do {
+      try save(garbageCollectCredentials: false)
+      try transaction.commit()
+      return true
+    } catch let operationError {
+      do {
+        try transaction.rollback()
+        try reloadFromDisk()
+      } catch {
+        throw MikroKhorosError.runtime(
+          "inventory.schema_migration_recovery_required",
+          "the legacy Inventory schema migration could not restore the original document",
+          details: [
+            "path": url.path,
+            "operation_error": String(describing: operationError),
+            "recovery_error": String(describing: error),
+          ],
+          suggestions: [
+            "run `khoros doctor` after restoring access to the product files"
+          ]
+        )
+      }
+      throw operationError
+    }
   }
 
   public func garbageCollectUnreferencedCredentials() {
@@ -2928,7 +3211,9 @@ public final class InventoryStore: @unchecked Sendable {
 
   private func makeInventoryObject(
     package: InstalledObjectPackage,
-    name: String
+    name: String,
+    id: String? = nil,
+    date: Date = Date()
   ) throws -> InventoryObjectRecord {
     try Self.validateInventoryName(name)
     var defaults: [String: JSONValue] = [:]
@@ -2943,13 +3228,16 @@ public final class InventoryStore: @unchecked Sendable {
       managementState = package.manifest.object.state
     }
     return InventoryObjectRecord(
+      id: id ?? InventoryIdentity.make(),
       name: name,
       packageID: package.manifest.id,
       packageVersion: package.manifest.version,
       packageHash: package.contentHash,
       configuration: defaults,
       requestedCapabilities: package.manifest.requestedCapabilities,
-      managementState: managementState
+      managementState: managementState,
+      createdAt: date,
+      updatedAt: date
     )
   }
 
@@ -3462,8 +3750,17 @@ public final class InventoryStore: @unchecked Sendable {
     }
   }
 
-  private static func loadDocument(from url: URL, maximumBytes: Int) throws -> InventoryDocument {
-    guard FileManager.default.fileExists(atPath: url.path) else { return InventoryDocument() }
+  private struct InventorySchemaMarker: Decodable {
+    let schemaVersion: Int
+  }
+
+  private static func loadDocument(
+    from url: URL,
+    maximumBytes: Int
+  ) throws -> (document: InventoryDocument, sourceSchemaVersion: Int) {
+    guard FileManager.default.fileExists(atPath: url.path) else {
+      return (InventoryDocument(), InventoryDocument.currentSchemaVersion)
+    }
     do {
       let values = try url.resourceValues(forKeys: [.fileSizeKey])
       if let size = values.fileSize, size > maximumBytes {
@@ -3475,10 +3772,13 @@ public final class InventoryStore: @unchecked Sendable {
       }
       let decoder = JSONDecoder()
       decoder.dateDecodingStrategy = .iso8601
-      return try decoder.decode(
+      let data = try Data(contentsOf: url, options: [.mappedIfSafe])
+      let marker = try JSONDecoder().decode(InventorySchemaMarker.self, from: data)
+      let document = try decoder.decode(
         InventoryDocument.self,
-        from: Data(contentsOf: url, options: [.mappedIfSafe])
+        from: data
       )
+      return (document, marker.schemaVersion)
     } catch let error as MikroKhorosError {
       throw error
     } catch {

@@ -92,13 +92,13 @@ inventory view list <inventory-id>
 List human management views.
 inventory view show <inventory-id> <view> [--object <object>]
 Show a human management view.
-inventory deploy <inventory-id> [--at <at>] [--auto-adapt]
+inventory deploy <inventory-id> [--at <at>] [--to <to>] [--auto-adapt]
 Install an Inventory object into the selected World.
 inventory copies list <inventory-id> [--deployment <deployment>] [--listened]
 List concrete descendants.
 inventory copies show <world-object-id>
 Show one concrete world object.
-inventory copies delete <inventory-id> [--object <object>]... [--deployment <deployment>]... [--all] [--recursive] [--dry-run] [--yes]
+inventory copies delete <inventory-id> [--object <object>]... [--deployment <deployment>]... [--all] [--recursive] [--dry-run] [--yes] [--confirm-first] [--confirm-second]
 Delete selected concrete copies.
 inventory listen enable <world-object-id>
 Enable a human object listener.
@@ -126,6 +126,8 @@ world template list
 List built-in world templates.
 world template show <template-id>
 Show one built-in world template.
+world template create <template-id> --name <name> [--summary <summary>] [--yes]
+Create an immutable template from the selected World.
 world template status [<template-id>]
 Show exact template component health in the selected world.
 world template apply <template-id> [--auto-adapt] [--dry-run] [--yes]
@@ -137,7 +139,7 @@ Inspect complete human-only world state.
 world export
 Export the world journal.
 world object list [--container <container>] [--type <type>] [--inventory <inventory>] [--deployment <deployment>]
-List installed object Using surfaces in the selected world.
+List exact concrete objects in the selected world.
 world object show <world-object-id>
 Show one exact world object.
 world object interface <world-object-id>
@@ -148,7 +150,7 @@ world object action run <world-object-id> <action> [--input <input>]...
 Run a human action on one exact world object.
 world object view list <world-object-id>
 List views for one exact world object.
-world object view show <world-object-id> <view>
+world object view show <world-object-id> <view> [--input <input>]...
 Show a view for one exact world object.
 world object move <world-object-id> --to <to> [--at <at>] [--auto-adapt]
 Move one ordinary concrete world object.

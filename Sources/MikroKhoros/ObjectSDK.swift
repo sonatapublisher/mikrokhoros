@@ -243,6 +243,61 @@ public enum ManagementFieldKind: String, Codable, CaseIterable, Sendable {
   case secret
 }
 
+/// Lossless transport helpers for values that cross the host boundary.
+///
+/// `JSONValue.number` is intentionally backed by `Double` for compatibility
+/// with the original package wire format.  A Double cannot represent every
+/// Swift integer (or every Decimal) exactly, so clients must use the string
+/// representation when a numeric value would be rounded.  Readers accept
+/// both representations, which keeps old manifests and hosts compatible while
+/// making large caps, counts, and prices safe to round-trip.
+public enum ManagementValueCodec {
+  public static func encodeInteger(_ value: Int) -> JSONValue {
+    let number = Double(value)
+    return Int(exactly: number) == value ? .number(number) : .string(String(value))
+  }
+
+  public static func decodeInteger(_ value: JSONValue) -> Int? {
+    switch value {
+    case .number(let number):
+      guard number.isFinite else { return nil }
+      return Int(exactly: number)
+    case .string(let text):
+      guard !text.isEmpty, text.count <= 64 else { return nil }
+      return Int(text)
+    default:
+      return nil
+    }
+  }
+
+  public static func encodeDecimal(_ value: Decimal) -> JSONValue {
+    let number = NSDecimalNumber(decimal: value).doubleValue
+    guard number.isFinite else {
+      return .string(NSDecimalNumber(decimal: value).stringValue)
+    }
+    // Decimal(string:) is used instead of Decimal(number) because the latter
+    // can first round through a binary floating-point representation.
+    let roundTrip = Decimal(string: String(number), locale: Locale(identifier: "en_US_POSIX"))
+    guard let roundTrip, roundTrip == value else {
+      return .string(NSDecimalNumber(decimal: value).stringValue)
+    }
+    return .number(number)
+  }
+
+  public static func decodeDecimal(_ value: JSONValue) -> Decimal? {
+    switch value {
+    case .number(let number):
+      guard number.isFinite else { return nil }
+      return Decimal(string: String(number), locale: Locale(identifier: "en_US_POSIX"))
+    case .string(let text):
+      guard !text.isEmpty, text.count <= 256 else { return nil }
+      return Decimal(string: text, locale: Locale(identifier: "en_US_POSIX"))
+    default:
+      return nil
+    }
+  }
+}
+
 /// The human-facing control that renders a management field.
 ///
 /// A field's control is part of the object contract. Hosts must use this
@@ -1023,20 +1078,51 @@ public struct ObjectForkAndInstallResult: Codable, Equatable, Sendable {
 public struct ObjectHumanUsingOperationRequest: Codable, Equatable, Sendable {
   public let operationID: String
   public let worldID: String
+  /// The exact installed world object that authorized this operation.  It is
+  /// optional only for wire compatibility with the first Using host contract;
+  /// new adapters should always provide it.
+  public let objectID: String?
   public let payload: JSONValue
 
   private enum CodingKeys: String, CodingKey, CaseIterable {
     case operationID = "operation_id"
     case worldID = "world_id"
+    case objectID = "object_id"
     case payload
   }
 
-  public init(operationID: String, worldID: String, payload: JSONValue = .null) throws {
+  public init(
+    operationID: String,
+    worldID: String,
+    payload: JSONValue = .null,
+    objectID: String? = nil
+  ) throws {
     try validatePackageIdentifier(operationID, label: "Using operation id")
     try validatePackageIdentifier(worldID, label: "Using operation world id")
+    if let objectID {
+      try validatePackageIdentifier(objectID, label: "Using operation object id")
+    }
     self.operationID = operationID
     self.worldID = worldID
+    self.objectID = objectID
     self.payload = payload
+  }
+
+  /// Preferred argument order for new exact-object callers.  The original
+  /// `payload`-then-`objectID` initializer remains source compatible with
+  /// existing hosts and is intentionally retained as the designated form.
+  public init(
+    operationID: String,
+    worldID: String,
+    objectID: String?,
+    payload: JSONValue = .null
+  ) throws {
+    try self.init(
+      operationID: operationID,
+      worldID: worldID,
+      payload: payload,
+      objectID: objectID
+    )
   }
 
   public init(from decoder: Decoder) throws {
@@ -1049,7 +1135,148 @@ public struct ObjectHumanUsingOperationRequest: Codable, Equatable, Sendable {
     try self.init(
       operationID: container.decode(String.self, forKey: .operationID),
       worldID: container.decode(String.self, forKey: .worldID),
-      payload: container.decodeIfPresent(JSONValue.self, forKey: .payload) ?? .null
+      payload: container.decodeIfPresent(JSONValue.self, forKey: .payload) ?? .null,
+      objectID: container.decodeIfPresent(String.self, forKey: .objectID)
+    )
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    try container.encode(operationID, forKey: .operationID)
+    try container.encode(worldID, forKey: .worldID)
+    // Omit the optional identity when it was not present in a legacy request.
+    // This keeps old request bytes stable while making new requests exact.
+    try container.encodeIfPresent(objectID, forKey: .objectID)
+    try container.encode(payload, forKey: .payload)
+  }
+}
+
+/// An exact, typed action request shared by CLI and Web Human Using hosts.
+/// The selected object identity is part of the request rather than inferred
+/// from a display name, coordinate, or current selection in a client.
+public struct ObjectHumanUsingActionRequest: Codable, Equatable, Sendable {
+  public let worldID: String
+  public let objectID: String
+  public let actionID: String
+  public let values: [String: JSONValue]
+
+  private enum CodingKeys: String, CodingKey, CaseIterable {
+    case worldID = "world_id"
+    case objectID = "object_id"
+    case actionID = "action_id"
+    case values
+  }
+
+  public init(
+    worldID: String,
+    objectID: String,
+    actionID: String,
+    values: [String: JSONValue] = [:]
+  ) throws {
+    try validateManagementOptionIdentifier(worldID, label: "Using action world id")
+    try validateManagementOptionIdentifier(objectID, label: "Using action object id")
+    try validateManagementOptionIdentifier(actionID, label: "Using action id")
+    guard values.count <= 128 else {
+      throw MikroKhorosError.runtime(
+        "object.human_using_action_invalid",
+        "a Using action cannot carry more than 128 values"
+      )
+    }
+    for (key, value) in values {
+      try validateManagementOptionIdentifier(key, label: "Using action input field")
+      try validateBoundedManagementOptionValue(value)
+    }
+    try validateEncodedManagementOptionPayload(values)
+    self.worldID = worldID
+    self.objectID = objectID
+    self.actionID = actionID
+    self.values = values
+  }
+
+  public init(from decoder: Decoder) throws {
+    try rejectUnknownPackageKeys(
+      from: decoder,
+      allowed: Set(CodingKeys.allCases.map(\.rawValue)),
+      context: "human Using action"
+    )
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    try self.init(
+      worldID: container.decode(String.self, forKey: .worldID),
+      objectID: container.decode(String.self, forKey: .objectID),
+      actionID: container.decode(String.self, forKey: .actionID),
+      values: container.decodeIfPresent([String: JSONValue].self, forKey: .values) ?? [:]
+    )
+  }
+}
+
+/// An exact, typed view request shared by CLI and Web Human Using hosts.  The
+/// query and entered values are deliberately bounded so a view cannot turn
+/// the host into an unbounded search or state-export endpoint.
+public struct ObjectHumanUsingViewRequest: Codable, Equatable, Sendable {
+  public let worldID: String
+  public let objectID: String
+  public let viewID: String
+  public let query: String
+  public let enteredValues: [String: JSONValue]
+
+  private enum CodingKeys: String, CodingKey, CaseIterable {
+    case worldID = "world_id"
+    case objectID = "object_id"
+    case viewID = "view_id"
+    case query
+    case enteredValues = "entered_values"
+  }
+
+  public init(
+    worldID: String,
+    objectID: String,
+    viewID: String,
+    query: String = "",
+    enteredValues: [String: JSONValue] = [:]
+  ) throws {
+    try validateManagementOptionIdentifier(worldID, label: "Using view world id")
+    try validateManagementOptionIdentifier(objectID, label: "Using view object id")
+    try validateManagementOptionIdentifier(viewID, label: "Using view id")
+    guard query.count <= 256, !query.contains(where: \.isNewline) else {
+      throw MikroKhorosError.runtime(
+        "object.human_using_view_invalid",
+        "a Using view query must be a bounded single-line value"
+      )
+    }
+    guard enteredValues.count <= 128 else {
+      throw MikroKhorosError.runtime(
+        "object.human_using_view_invalid",
+        "a Using view cannot carry more than 128 entered values"
+      )
+    }
+    for (key, value) in enteredValues {
+      try validateManagementOptionIdentifier(key, label: "Using view input field")
+      try validateBoundedManagementOptionValue(value)
+    }
+    try validateEncodedManagementOptionPayload(enteredValues)
+    self.worldID = worldID
+    self.objectID = objectID
+    self.viewID = viewID
+    self.query = query
+    self.enteredValues = enteredValues
+  }
+
+  public init(from decoder: Decoder) throws {
+    try rejectUnknownPackageKeys(
+      from: decoder,
+      allowed: Set(CodingKeys.allCases.map(\.rawValue)),
+      context: "human Using view"
+    )
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    try self.init(
+      worldID: container.decode(String.self, forKey: .worldID),
+      objectID: container.decode(String.self, forKey: .objectID),
+      viewID: container.decode(String.self, forKey: .viewID),
+      query: container.decodeIfPresent(String.self, forKey: .query) ?? "",
+      enteredValues: container.decodeIfPresent(
+        [String: JSONValue].self,
+        forKey: .enteredValues
+      ) ?? [:]
     )
   }
 }
@@ -1315,6 +1542,18 @@ public struct ObjectHumanHostService: Sendable {
         ObjectHumanUsingOperationRequest
       ) throws -> JSONValue
     )?
+  private let usingActionOperation:
+    (
+      @Sendable (
+        ObjectHumanUsingActionRequest
+      ) throws -> JSONValue
+    )?
+  private let usingViewOperation:
+    (
+      @Sendable (
+        ObjectHumanUsingViewRequest
+      ) throws -> JSONValue
+    )?
   private let optionResolver:
     (
       @Sendable (
@@ -1333,6 +1572,16 @@ public struct ObjectHumanHostService: Sendable {
         ObjectHumanUsingOperationRequest
       ) throws -> JSONValue
     )? = nil,
+    performUsingAction: (
+      @Sendable (
+        ObjectHumanUsingActionRequest
+      ) throws -> JSONValue
+    )? = nil,
+    renderUsingView: (
+      @Sendable (
+        ObjectHumanUsingViewRequest
+      ) throws -> JSONValue
+    )? = nil,
     resolveManagementOptions: (
       @Sendable (
         ObjectManagementOptionRequest
@@ -1342,6 +1591,8 @@ public struct ObjectHumanHostService: Sendable {
     self.listOperation = listGeneralObjects
     self.forkAndInstallOperation = forkAndInstall
     self.usingOperation = performUsingOperation
+    self.usingActionOperation = performUsingAction
+    self.usingViewOperation = renderUsingView
     self.optionResolver = resolveManagementOptions
   }
 
@@ -1383,6 +1634,47 @@ public struct ObjectHumanHostService: Sendable {
     return try usingOperation(request)
   }
 
+  /// Performs one exact object action.  The typed action route is preferred;
+  /// the legacy operation route remains a compatibility fallback so existing
+  /// hosts do not need to implement two dispatch surfaces at once.
+  public func performUsingAction(
+    _ request: ObjectHumanUsingActionRequest
+  ) throws -> JSONValue {
+    if let usingActionOperation {
+      return try usingActionOperation(request)
+    }
+    return try performUsingOperation(
+      ObjectHumanUsingOperationRequest(
+        operationID: request.actionID,
+        worldID: request.worldID,
+        payload: .object(request.values),
+        objectID: request.objectID
+      )
+    )
+  }
+
+  /// Renders one exact object view.  View requests carry their own query and
+  /// sibling values so a client cannot accidentally render a different
+  /// selected object because a host reused a stale UI selection.
+  public func renderUsingView(
+    _ request: ObjectHumanUsingViewRequest
+  ) throws -> JSONValue {
+    if let usingViewOperation {
+      return try usingViewOperation(request)
+    }
+    return try performUsingOperation(
+      ObjectHumanUsingOperationRequest(
+        operationID: request.viewID,
+        worldID: request.worldID,
+        payload: .object([
+          "query": .string(request.query),
+          "entered_values": .object(request.enteredValues),
+        ]),
+        objectID: request.objectID
+      )
+    )
+  }
+
   /// Resolves bounded dynamic options for one typed management field. Hosts
   /// without a resolver keep the field editable as a free-form value; callers
   /// can use `try?` and fall back to static choices without weakening runtime
@@ -1411,12 +1703,30 @@ public struct ObjectHumanHostService: Sendable {
   public func performUsingOperation(
     operationID: String,
     worldID: String,
+    payload: JSONValue = .null,
+    objectID: String? = nil
+  ) throws -> JSONValue {
+    try performUsingOperation(
+      ObjectHumanUsingOperationRequest(
+        operationID: operationID,
+        worldID: worldID,
+        payload: payload,
+        objectID: objectID
+      )
+    )
+  }
+
+  public func performUsingOperation(
+    operationID: String,
+    worldID: String,
+    objectID: String?,
     payload: JSONValue = .null
   ) throws -> JSONValue {
     try performUsingOperation(
       ObjectHumanUsingOperationRequest(
         operationID: operationID,
         worldID: worldID,
+        objectID: objectID,
         payload: payload
       )
     )
@@ -1448,6 +1758,10 @@ public struct ManagementAction: Codable, Equatable, Sendable {
   public let scope: ObjectManagementScope
   public let action: DeclarativeAction
   public let result: [String: ManagementFieldKind]
+  /// Optional stable host operation identity.  When present, a host must
+  /// route the exact action through this id rather than inferring behavior
+  /// from a label or client-specific command name.
+  public let usingOperationID: String?
 
   private enum CodingKeys: String, CodingKey, CaseIterable {
     case id, summary, parameters
@@ -1457,6 +1771,7 @@ public struct ManagementAction: Codable, Equatable, Sendable {
     case inputDefaults = "input_defaults"
     case inputChoices = "input_choices"
     case requiredCapabilities = "required_capabilities"
+    case usingOperationID = "using_operation_id"
   }
 
   public init(
@@ -1471,7 +1786,8 @@ public struct ManagementAction: Codable, Equatable, Sendable {
     requiredCapabilities: Set<ObjectCapability> = [],
     scope: ObjectManagementScope = .inventory,
     action: DeclarativeAction,
-    result: [String: ManagementFieldKind] = [:]
+    result: [String: ManagementFieldKind] = [:],
+    usingOperationID: String? = nil
   ) throws {
     try validatePackageIdentifier(id, label: "management action id")
     if !summary.isEmpty { try validatePackageLine(summary, label: "management action summary") }
@@ -1499,6 +1815,9 @@ public struct ManagementAction: Codable, Equatable, Sendable {
       throw MikroKhorosError.objectPackage(
         "management action inputs and results cannot contain secret values"
       )
+    }
+    if let usingOperationID {
+      try validatePackageIdentifier(usingOperationID, label: "management Using operation id")
     }
     let explicitFieldsByID = Dictionary(uniqueKeysWithValues: inputFields.map { ($0.id, $0) })
     var resolvedFields: [ManagementField] = []
@@ -1554,6 +1873,7 @@ public struct ManagementAction: Codable, Equatable, Sendable {
     self.scope = scope
     self.action = action
     self.result = result
+    self.usingOperationID = usingOperationID
   }
 
   public init(from decoder: Decoder) throws {
@@ -1590,7 +1910,11 @@ public struct ManagementAction: Codable, Equatable, Sendable {
       result: container.decodeIfPresent(
         [String: ManagementFieldKind].self,
         forKey: .result
-      ) ?? [:]
+      ) ?? [:],
+      usingOperationID: container.decodeIfPresent(
+        String.self,
+        forKey: .usingOperationID
+      )
     )
   }
 
@@ -1613,18 +1937,197 @@ public struct ManagementAction: Codable, Equatable, Sendable {
 
 }
 
+/// Semantic regions let one object describe a rich human surface once.  A
+/// client may render these as columns, a split view, or a guided console; the
+/// object never needs to know whether it is being rendered by CLI or Web.
+public enum ManagementRegionRole: String, Codable, CaseIterable, Sendable {
+  case context
+  case navigation
+  case collection
+  case detail
+  case composer
+}
+
+public struct ManagementRegion: Codable, Equatable, Sendable {
+  public let id: String
+  public let role: ManagementRegionRole
+  public let viewID: String?
+  public let actionID: String?
+
+  private enum CodingKeys: String, CodingKey, CaseIterable {
+    case id, role
+    case viewID = "view_id"
+    case actionID = "action_id"
+  }
+
+  public init(
+    id: String,
+    role: ManagementRegionRole,
+    viewID: String? = nil,
+    actionID: String? = nil
+  ) {
+    self.id = id
+    self.role = role
+    self.viewID = viewID
+    self.actionID = actionID
+  }
+
+  public init(from decoder: Decoder) throws {
+    try rejectUnknownPackageKeys(
+      from: decoder,
+      allowed: Set(CodingKeys.allCases.map(\.rawValue)),
+      context: "management presentation region"
+    )
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    let id = try container.decode(String.self, forKey: .id)
+    try validatePackageIdentifier(id, label: "management presentation region id")
+    let viewID = try container.decodeIfPresent(String.self, forKey: .viewID)
+    if let viewID {
+      try validatePackageIdentifier(viewID, label: "management presentation view id")
+    }
+    let actionID = try container.decodeIfPresent(String.self, forKey: .actionID)
+    if let actionID {
+      try validatePackageIdentifier(actionID, label: "management presentation action id")
+    }
+    self.init(
+      id: id,
+      role: try container.decode(ManagementRegionRole.self, forKey: .role),
+      viewID: viewID,
+      actionID: actionID
+    )
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    try container.encode(id, forKey: .id)
+    try container.encode(role, forKey: .role)
+    try container.encodeIfPresent(viewID, forKey: .viewID)
+    try container.encodeIfPresent(actionID, forKey: .actionID)
+  }
+}
+
+public struct ManagementPresentation: Codable, Equatable, Sendable {
+  public let regions: [ManagementRegion]
+
+  private enum CodingKeys: String, CodingKey, CaseIterable {
+    case regions
+  }
+
+  public init(regions: [ManagementRegion] = []) throws {
+    guard regions.count <= 8 else {
+      throw MikroKhorosError.objectPackage(
+        "management presentation cannot declare more than eight regions"
+      )
+    }
+    guard Set(regions.map(\.id)).count == regions.count else {
+      throw MikroKhorosError.objectPackage("management presentation region ids must be unique")
+    }
+    guard Set(regions.map(\.role)).count == regions.count else {
+      throw MikroKhorosError.objectPackage(
+        "management presentation may declare each region role only once"
+      )
+    }
+    for region in regions {
+      try validatePackageIdentifier(region.id, label: "management presentation region id")
+      guard region.viewID != nil || region.actionID != nil else {
+        throw MikroKhorosError.objectPackage(
+          "each management presentation region must bind a view or action"
+        )
+      }
+      if let viewID = region.viewID {
+        try validatePackageIdentifier(viewID, label: "management presentation view id")
+      }
+      if let actionID = region.actionID {
+        try validatePackageIdentifier(actionID, label: "management presentation action id")
+      }
+    }
+    self.regions = regions
+  }
+
+  public init(from decoder: Decoder) throws {
+    try rejectUnknownPackageKeys(
+      from: decoder,
+      allowed: Set(CodingKeys.allCases.map(\.rawValue)),
+      context: "management presentation"
+    )
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    try self.init(regions: container.decode([ManagementRegion].self, forKey: .regions))
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    try container.encode(regions, forKey: .regions)
+  }
+}
+
+/// A structured result schema for views such as an agent list, thread list,
+/// or conversation transcript.  It is optional so old flat result contracts
+/// and their encoded bytes remain untouched.
+public indirect enum ManagementValueSchema: Codable, Equatable, Sendable {
+  case scalar(ManagementFieldKind)
+  case object([String: ManagementValueSchema])
+  case array(ManagementValueSchema)
+
+  private enum CodingKeys: String, CodingKey {
+    case type, kind, fields, element
+  }
+
+  public init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    switch try container.decode(String.self, forKey: .type) {
+    case "scalar":
+      self = .scalar(try container.decode(ManagementFieldKind.self, forKey: .kind))
+    case "object":
+      let fields = try container.decode([String: ManagementValueSchema].self, forKey: .fields)
+      guard fields.keys.allSatisfy({ !$0.isEmpty && $0.count <= 128 }) else {
+        throw MikroKhorosError.objectPackage("management result schema field ids are invalid")
+      }
+      self = .object(fields)
+    case "array":
+      self = .array(try container.decode(ManagementValueSchema.self, forKey: .element))
+    default:
+      throw MikroKhorosError.objectPackage("unknown management result schema type")
+    }
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    switch self {
+    case .scalar(let kind):
+      try container.encode("scalar", forKey: .type)
+      try container.encode(kind, forKey: .kind)
+    case .object(let fields):
+      try container.encode("object", forKey: .type)
+      try container.encode(fields, forKey: .fields)
+    case .array(let element):
+      try container.encode("array", forKey: .type)
+      try container.encode(element, forKey: .element)
+    }
+  }
+
+  public var containsSecret: Bool {
+    switch self {
+    case .scalar(let kind): return kind == .secret
+    case .object(let fields): return fields.values.contains(where: \.containsSecret)
+    case .array(let element): return element.containsSecret
+    }
+  }
+}
+
 public struct ManagementView: Codable, Equatable, Sendable {
   public let id: String
   public let summary: String
   public let source: String
   public let scope: ObjectManagementScope
   public let result: [String: ManagementFieldKind]
+  public let resultSchema: ManagementValueSchema?
 
   public var worldObjectScope: Bool { scope.acceptsWorld }
 
   private enum CodingKeys: String, CodingKey, CaseIterable {
     case id, summary, source, scope, result
     case worldObjectScope = "world_object_scope"
+    case resultSchema = "result_schema"
   }
 
   public init(
@@ -1633,7 +2136,8 @@ public struct ManagementView: Codable, Equatable, Sendable {
     source: String = "summary",
     worldObjectScope: Bool = false,
     scope: ObjectManagementScope? = nil,
-    result: [String: ManagementFieldKind] = [:]
+    result: [String: ManagementFieldKind] = [:],
+    resultSchema: ManagementValueSchema? = nil
   ) throws {
     try validatePackageIdentifier(id, label: "management view id")
     if !summary.isEmpty { try validatePackageLine(summary, label: "management view summary") }
@@ -1644,11 +2148,17 @@ public struct ManagementView: Codable, Equatable, Sendable {
     guard !result.values.contains(.secret) else {
       throw MikroKhorosError.objectPackage("management view results cannot contain secret values")
     }
+    guard resultSchema?.containsSecret != true else {
+      throw MikroKhorosError.objectPackage(
+        "management view result schemas cannot contain secret values"
+      )
+    }
     self.id = id
     self.summary = summary
     self.source = source
     self.scope = scope ?? (worldObjectScope ? .both : .inventory)
     self.result = result
+    self.resultSchema = resultSchema
   }
 
   public init(from decoder: Decoder) throws {
@@ -1670,7 +2180,11 @@ public struct ManagementView: Codable, Equatable, Sendable {
       result: container.decodeIfPresent(
         [String: ManagementFieldKind].self,
         forKey: .result
-      ) ?? [:]
+      ) ?? [:],
+      resultSchema: container.decodeIfPresent(
+        ManagementValueSchema.self,
+        forKey: .resultSchema
+      )
     )
   }
 
@@ -1681,6 +2195,7 @@ public struct ManagementView: Codable, Equatable, Sendable {
     try container.encode(source, forKey: .source)
     try container.encode(scope, forKey: .scope)
     try container.encode(result, forKey: .result)
+    try container.encodeIfPresent(resultSchema, forKey: .resultSchema)
   }
 }
 
@@ -1763,6 +2278,7 @@ public struct ObjectManagementInterface: Codable, Equatable, Sendable {
   public let actions: [ManagementAction]
   public let views: [ManagementView]
   public let notifications: [ObjectNotificationDefinition]
+  public let presentation: ManagementPresentation?
 
   /// Keeps an exact legacy Marketplace manifest byte-compatible when it is
   /// decoded and written back. Newly-created/current interfaces use the
@@ -1773,7 +2289,7 @@ public struct ObjectManagementInterface: Codable, Equatable, Sendable {
   public var reports: [ObjectNotificationDefinition] { notifications }
 
   private enum CodingKeys: String, CodingKey, CaseIterable {
-    case fields, actions, views, notifications, reports
+    case fields, actions, views, notifications, reports, presentation
   }
 
   public init(
@@ -1782,7 +2298,8 @@ public struct ObjectManagementInterface: Codable, Equatable, Sendable {
     views: [ManagementView] = [],
     notifications: [ObjectNotificationDefinition] = [],
     reports: [ObjectNotificationDefinition] = [],
-    legacyReportsEncoding: Bool = false
+    legacyReportsEncoding: Bool = false,
+    presentation: ManagementPresentation? = nil
   ) throws {
     guard Set(fields.map(\.id)).count == fields.count else {
       throw MikroKhorosError.objectPackage("management field ids must be unique")
@@ -1797,10 +2314,27 @@ public struct ObjectManagementInterface: Codable, Equatable, Sendable {
     guard Set(resolvedNotifications.map(\.type)).count == resolvedNotifications.count else {
       throw MikroKhorosError.objectPackage("notification types must be unique")
     }
+    if let presentation {
+      let actionIDs = Set(actions.map(\.id))
+      let viewIDs = Set(views.map(\.id))
+      for region in presentation.regions {
+        if let viewID = region.viewID, !viewIDs.contains(viewID) {
+          throw MikroKhorosError.objectPackage(
+            "management presentation references an unknown view"
+          )
+        }
+        if let actionID = region.actionID, !actionIDs.contains(actionID) {
+          throw MikroKhorosError.objectPackage(
+            "management presentation references an unknown action"
+          )
+        }
+      }
+    }
     self.fields = fields
     self.actions = actions
     self.views = views
     self.notifications = resolvedNotifications
+    self.presentation = presentation
     self.legacyReportsEncoding = legacyReportsEncoding
   }
 
@@ -1834,7 +2368,11 @@ public struct ObjectManagementInterface: Codable, Equatable, Sendable {
           [ObjectNotificationDefinition].self,
           forKey: .reports
         ) ?? []),
-      legacyReportsEncoding: hasLegacyReports
+      legacyReportsEncoding: hasLegacyReports,
+      presentation: container.decodeIfPresent(
+        ManagementPresentation.self,
+        forKey: .presentation
+      )
     )
   }
 
@@ -1850,6 +2388,9 @@ public struct ObjectManagementInterface: Codable, Equatable, Sendable {
       notifications,
       forKey: legacyReportsEncoding ? .reports : .notifications
     )
+    // Omit the optional presentation for old interfaces.  In particular, the
+    // exact retained Marketplace 1.0 manifest must not acquire a new key.
+    try container.encodeIfPresent(presentation, forKey: .presentation)
   }
 }
 
@@ -2160,6 +2701,171 @@ public struct WorldTemplateComponentLineage: Codable, Equatable, Sendable {
   }
 }
 
+/// Why a concrete object was materialized.  The associated values keep the
+/// authority-bearing identity with the reason instead of asking a client to
+/// infer it from a display label or a package id.
+public enum MaterializationReason: Equatable, Sendable {
+  case deployment
+  case humanInstall
+  case explicitDuplicate
+  case agentProvisioning(agentID: String, role: String)
+  case template(templateID: String, nodeID: String)
+  case restock(ruleID: String)
+  case objectOperation(parentObjectID: String, actionID: String)
+  case legacyMigration
+}
+
+extension MaterializationReason: Codable {
+  private enum CodingKeys: String, CodingKey {
+    case kind
+    case agentID = "agent_id"
+    case role
+    case templateID = "template_id"
+    case nodeID = "node_id"
+    case ruleID = "rule_id"
+    case parentObjectID = "parent_object_id"
+    case actionID = "action_id"
+  }
+
+  private enum Kind: String, Codable {
+    case deployment
+    case humanInstall = "human_install"
+    case explicitDuplicate = "explicit_duplicate"
+    case agentProvisioning = "agent_provisioning"
+    case template
+    case restock
+    case objectOperation = "object_operation"
+    case legacyMigration = "legacy_migration"
+  }
+
+  public init(from decoder: Decoder) throws {
+    // A single string is accepted as a compact forward-compatible form for
+    // reasons without associated identity. New encoders always use the
+    // keyed form below so associated values cannot be lost.
+    if let single = try? decoder.singleValueContainer(),
+      let raw = try? single.decode(String.self),
+      let kind = Kind(rawValue: raw)
+    {
+      switch kind {
+      case .deployment: self = .deployment
+      case .humanInstall: self = .humanInstall
+      case .explicitDuplicate: self = .explicitDuplicate
+      case .legacyMigration: self = .legacyMigration
+      case .agentProvisioning, .template, .restock, .objectOperation:
+        throw DecodingError.dataCorrupted(
+          .init(
+            codingPath: decoder.codingPath,
+            debugDescription: "materialization reason needs identity fields"
+          )
+        )
+      }
+      return
+    }
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    let kind = try container.decode(Kind.self, forKey: .kind)
+    switch kind {
+    case .deployment: self = .deployment
+    case .humanInstall: self = .humanInstall
+    case .explicitDuplicate: self = .explicitDuplicate
+    case .legacyMigration: self = .legacyMigration
+    case .agentProvisioning:
+      self = .agentProvisioning(
+        agentID: try container.decode(String.self, forKey: .agentID),
+        role: try container.decode(String.self, forKey: .role)
+      )
+    case .template:
+      self = .template(
+        templateID: try container.decode(String.self, forKey: .templateID),
+        nodeID: try container.decode(String.self, forKey: .nodeID)
+      )
+    case .restock:
+      self = .restock(ruleID: try container.decode(String.self, forKey: .ruleID))
+    case .objectOperation:
+      self = .objectOperation(
+        parentObjectID: try container.decode(String.self, forKey: .parentObjectID),
+        actionID: try container.decode(String.self, forKey: .actionID)
+      )
+    }
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    switch self {
+    case .deployment:
+      try container.encode(Kind.deployment, forKey: .kind)
+    case .humanInstall:
+      try container.encode(Kind.humanInstall, forKey: .kind)
+    case .explicitDuplicate:
+      try container.encode(Kind.explicitDuplicate, forKey: .kind)
+    case .agentProvisioning(let agentID, let role):
+      try container.encode(Kind.agentProvisioning, forKey: .kind)
+      try container.encode(agentID, forKey: .agentID)
+      try container.encode(role, forKey: .role)
+    case .template(let templateID, let nodeID):
+      try container.encode(Kind.template, forKey: .kind)
+      try container.encode(templateID, forKey: .templateID)
+      try container.encode(nodeID, forKey: .nodeID)
+    case .restock(let ruleID):
+      try container.encode(Kind.restock, forKey: .kind)
+      try container.encode(ruleID, forKey: .ruleID)
+    case .objectOperation(let parentObjectID, let actionID):
+      try container.encode(Kind.objectOperation, forKey: .kind)
+      try container.encode(parentObjectID, forKey: .parentObjectID)
+      try container.encode(actionID, forKey: .actionID)
+    case .legacyMigration:
+      try container.encode(Kind.legacyMigration, forKey: .kind)
+    }
+  }
+}
+
+/// Stable identity of a node inside a package definition graph.  `root` is
+/// the compatibility default for lineages written before owned-node identity
+/// was persisted.
+public struct ObjectDefinitionNodeIdentity: Codable, Equatable, Sendable {
+  public let definitionID: String
+  public let nodeKey: String
+
+  public init(definitionID: String, nodeKey: String = "root") {
+    self.definitionID = definitionID
+    self.nodeKey = nodeKey.isEmpty ? "root" : nodeKey
+  }
+}
+
+/// Typed provenance for how an object source was made available.  This is
+/// descriptive lineage data; authority still comes from the host's validated
+/// Inventory/World records and exact object id.
+public enum ObjectProvisioningScope: String, Codable, CaseIterable, Sendable {
+  case inventoryGeneral = "inventory_general"
+  case worldFork = "world_fork"
+  case worldDirect = "world_direct"
+  case template
+  case agentGenesis = "agent_genesis"
+  case restockRule = "restock_rule"
+  case humanInstall = "human_install"
+}
+
+public struct ObjectProvisioningMetadata: Codable, Equatable, Sendable {
+  public let scope: ObjectProvisioningScope
+  public let sourceObjectID: String?
+  public let sourceWorldID: String?
+  public let operationID: String?
+
+  public init(
+    scope: ObjectProvisioningScope,
+    sourceObjectID: String? = nil,
+    sourceWorldID: String? = nil,
+    operationID: String? = nil
+  ) {
+    self.scope = scope
+    self.sourceObjectID = sourceObjectID
+    self.sourceWorldID = sourceWorldID
+    self.operationID = operationID
+  }
+}
+
+public typealias ObjectDefinitionNode = ObjectDefinitionNodeIdentity
+public typealias ObjectProvisioningInfo = ObjectProvisioningMetadata
+
 public struct ObjectLineage: Codable, Equatable, Sendable {
   public let packageID: String
   public let packageVersion: String
@@ -2169,6 +2875,15 @@ public struct ObjectLineage: Codable, Equatable, Sendable {
   public let deploymentID: String
   public let restockRuleID: String?
   public let worldTemplate: WorldTemplateComponentLineage?
+  public let definitionID: String
+  public let definitionNodeKey: String
+  public let materializationOperationID: String
+  public let materializationReason: MaterializationReason
+  public let provisioning: ObjectProvisioningMetadata?
+
+  public var definitionNode: ObjectDefinitionNodeIdentity {
+    ObjectDefinitionNodeIdentity(definitionID: definitionID, nodeKey: definitionNodeKey)
+  }
 
   public init(
     packageID: String,
@@ -2178,7 +2893,12 @@ public struct ObjectLineage: Codable, Equatable, Sendable {
     inventoryRevision: Int,
     deploymentID: String,
     restockRuleID: String? = nil,
-    worldTemplate: WorldTemplateComponentLineage? = nil
+    worldTemplate: WorldTemplateComponentLineage? = nil,
+    definitionID: String? = nil,
+    definitionNodeKey: String = "root",
+    materializationOperationID: String? = nil,
+    materializationReason: MaterializationReason? = nil,
+    provisioning: ObjectProvisioningMetadata? = nil
   ) {
     self.packageID = packageID
     self.packageVersion = packageVersion
@@ -2188,6 +2908,89 @@ public struct ObjectLineage: Codable, Equatable, Sendable {
     self.deploymentID = deploymentID
     self.restockRuleID = restockRuleID
     self.worldTemplate = worldTemplate
+    self.definitionID = definitionID ?? packageID
+    self.definitionNodeKey = definitionNodeKey.isEmpty ? "root" : definitionNodeKey
+    self.materializationOperationID = materializationOperationID ?? deploymentID
+    if let materializationReason {
+      self.materializationReason = materializationReason
+    } else if let worldTemplate {
+      self.materializationReason = .template(
+        templateID: worldTemplate.templateID,
+        nodeID: worldTemplate.componentKey
+      )
+    } else if let restockRuleID {
+      self.materializationReason = .restock(ruleID: restockRuleID)
+    } else {
+      self.materializationReason = .deployment
+    }
+    self.provisioning = provisioning
+  }
+
+  private enum CodingKeys: String, CodingKey {
+    case packageID
+    case packageVersion
+    case packageHash
+    case inventoryObjectID
+    case inventoryRevision
+    case deploymentID
+    case restockRuleID
+    case worldTemplate
+    case definitionID
+    case definitionNodeKey
+    case materializationOperationID
+    case materializationReason
+    case provisioning
+  }
+
+  public init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    try self.init(
+      packageID: container.decode(String.self, forKey: .packageID),
+      packageVersion: container.decode(String.self, forKey: .packageVersion),
+      packageHash: container.decode(String.self, forKey: .packageHash),
+      inventoryObjectID: container.decode(String.self, forKey: .inventoryObjectID),
+      inventoryRevision: container.decode(Int.self, forKey: .inventoryRevision),
+      deploymentID: container.decode(String.self, forKey: .deploymentID),
+      restockRuleID: container.decodeIfPresent(String.self, forKey: .restockRuleID),
+      worldTemplate: container.decodeIfPresent(
+        WorldTemplateComponentLineage.self,
+        forKey: .worldTemplate
+      ),
+      definitionID: container.decodeIfPresent(String.self, forKey: .definitionID),
+      definitionNodeKey: container.decodeIfPresent(
+        String.self,
+        forKey: .definitionNodeKey
+      ) ?? "root",
+      materializationOperationID: container.decodeIfPresent(
+        String.self,
+        forKey: .materializationOperationID
+      ),
+      materializationReason: container.decodeIfPresent(
+        MaterializationReason.self,
+        forKey: .materializationReason
+      ),
+      provisioning: container.decodeIfPresent(
+        ObjectProvisioningMetadata.self,
+        forKey: .provisioning
+      )
+    )
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    try container.encode(packageID, forKey: .packageID)
+    try container.encode(packageVersion, forKey: .packageVersion)
+    try container.encode(packageHash, forKey: .packageHash)
+    try container.encode(inventoryObjectID, forKey: .inventoryObjectID)
+    try container.encode(inventoryRevision, forKey: .inventoryRevision)
+    try container.encode(deploymentID, forKey: .deploymentID)
+    try container.encodeIfPresent(restockRuleID, forKey: .restockRuleID)
+    try container.encodeIfPresent(worldTemplate, forKey: .worldTemplate)
+    try container.encode(definitionID, forKey: .definitionID)
+    try container.encode(definitionNodeKey, forKey: .definitionNodeKey)
+    try container.encode(materializationOperationID, forKey: .materializationOperationID)
+    try container.encode(materializationReason, forKey: .materializationReason)
+    try container.encodeIfPresent(provisioning, forKey: .provisioning)
   }
 }
 
@@ -2633,9 +3436,9 @@ private func validateManagementScalar(_ value: JSONValue, for field: ManagementF
   case .text, .url, .path, .secret:
     valid = value.stringValue != nil
   case .integer:
-    valid = value.intValue != nil
+    valid = ManagementValueCodec.decodeInteger(value) != nil
   case .decimal:
-    valid = value.numberValue != nil
+    valid = ManagementValueCodec.decodeDecimal(value) != nil
   case .boolean:
     valid = value.boolValue != nil
   case .choice:
@@ -2663,8 +3466,10 @@ private func validateManagementScalar(_ value: JSONValue, for field: ManagementF
       details: ["field": field.id, "type": field.kind.rawValue]
     )
   }
-  if let number = value.numberValue {
-    guard field.minimum.map({ number >= $0 }) != false,
+  if let decimal = ManagementValueCodec.decodeDecimal(value) {
+    let number = NSDecimalNumber(decimal: decimal).doubleValue
+    guard number.isFinite,
+      field.minimum.map({ number >= $0 }) != false,
       field.maximum.map({ number <= $0 }) != false
     else {
       throw MikroKhorosError.runtime(

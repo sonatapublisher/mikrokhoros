@@ -13,6 +13,7 @@
 // limitations under the License.
 
 import Foundation
+import MikroKhorosApplication
 
 /// The exact effect of deleting one world-bound Inventory fork as part of a
 /// General-to-world scope move.  The cleanup preview is retained in the
@@ -161,6 +162,10 @@ public final class InventoryScopeMoveService: @unchecked Sendable {
   public let inventory: InventoryStore
   public let root: URL
   public let configuration: RuntimeConfiguration
+  /// The Application-owned durable boundary used by production composition
+  /// roots.  `nil` remains a compatibility path for direct legacy callers;
+  /// CLI/Web composition should inject the coordinator explicitly.
+  public let transactionBoundary: (any ProductMutationTransactionBoundary)?
 
   private struct PendingChallenge {
     let challenge: InventoryScopeMoveChallenge
@@ -183,7 +188,8 @@ public final class InventoryScopeMoveService: @unchecked Sendable {
     secondConfirmationDelay: TimeInterval =
       InventoryScopeMoveService.defaultSecondConfirmationDelay,
     confirmationLifetime: TimeInterval =
-      InventoryScopeMoveService.defaultConfirmationLifetime
+      InventoryScopeMoveService.defaultConfirmationLifetime,
+    transactionBoundary: (any ProductMutationTransactionBoundary)? = nil
   ) throws {
     try configuration.validate()
     let inventoryURL = inventory.url.standardizedFileURL
@@ -201,6 +207,7 @@ public final class InventoryScopeMoveService: @unchecked Sendable {
     self.inventory = inventory
     self.root = canonicalRoot
     self.configuration = configuration
+    self.transactionBoundary = transactionBoundary
     self.now = now
     self.identityProvider = identityProvider
     let delay = Self.boundedDuration(secondConfirmationDelay)
@@ -663,6 +670,28 @@ public final class InventoryScopeMoveService: @unchecked Sendable {
     _ expectedPreview: InventoryScopeMovePreview,
     worldLoader: WorldLoader?
   ) throws -> InventoryScopeMoveResult {
+    _ = worldLoader
+    let expectedWorldIDs = expectedPreview.affectedWorldIDs
+    let expectedWorldURLs = try expectedWorldIDs.map(worldURL)
+    let scope = ProductTransactionScope(
+      rootPath: root.path,
+      targetPaths: ([inventory.url] + expectedWorldURLs).map(\.path),
+      affectedWorldIDs: Set(expectedWorldIDs)
+    )
+    if let transactionBoundary {
+      let result = try transactionBoundary.run(
+        scope: scope,
+        operation: { [self] in
+          try executeWithinBoundary(expectedPreview)
+        },
+        restoreInMemory: { [self] in
+          try inventory.reloadFromDisk()
+        }
+      )
+      inventory.garbageCollectUnreferencedCredentials()
+      return result
+    }
+
     let lock = try ProductStateLock(root: root)
     defer { withExtendedLifetime(lock) {} }
     try ProductDataResetService.recoverPending(root: root, whileHolding: lock)
@@ -698,73 +727,10 @@ public final class InventoryScopeMoveService: @unchecked Sendable {
     )
     let priorInventory = inventory.document
     do {
-      var runtimes: [String: WorldRuntime] = [:]
-      for worldID in currentPreview.affectedWorldIDs {
-        runtimes[worldID] = try loadAuthoritativeWorld(worldID)
-      }
-      for impact in currentPreview.impacts {
-        guard let runtime = runtimes[impact.worldID] else {
-          throw moveFailure(
-            "inventory.move_world_missing",
-            "the dependent world could not be loaded",
-            details: ["world": impact.worldID]
-          )
-        }
-        guard let moveContext = impact.cleanup.moveContext else {
-          throw moveFailure(
-            "inventory.move_cleanup_identity_missing",
-            "a scope-move impact is missing its authenticated cleanup context",
-            details: ["world": impact.worldID, "object": impact.forkID]
-          )
-        }
-        _ = try runtime.removeInventoryUsingDataForScopeMove(
-          inventoryID: impact.forkID,
-          expected: impact.cleanup,
-          moveContext: moveContext
-        )
-      }
-
-      try inventory.tombstoneObjects(
-        currentPreview.plan.dependentForkIDs,
-        persist: false,
-        garbageCollectCredentials: false
-      )
-      let moved = try inventory.moveAfterDependentCleanup(
-        id: currentPreview.plan.objectID,
-        to: currentPreview.plan.to,
-        dependentForkIDs: currentPreview.plan.dependentForkIDs,
-        persist: false
-      )
-
-      // World references are part of Inventory's durable retention contract.
-      // Recompute each affected world from its post-cleanup graph before the
-      // one Inventory save, so no per-world save can strand a half-move.
-      for worldID in currentPreview.affectedWorldIDs {
-        guard let runtime = runtimes[worldID] else { continue }
-        let references = runtime.activeInventoryArtifactReferences
-        try inventory.synchronizeWorldReferences(
-          worldID: worldID,
-          credentialHandles: references.credentialHandles,
-          packageHashes: references.packageHashes,
-          persist: false
-        )
-      }
-      try inventory.save(garbageCollectCredentials: false)
-      for worldID in currentPreview.affectedWorldIDs {
-        guard let runtime = runtimes[worldID] else { continue }
-        try WorldStore.save(
-          runtime.document,
-          to: try worldURL(worldID),
-          maximumBytes: configuration.runtime.maximumWorldBytes
-        )
-      }
+      let result = try executeWithinBoundary(expectedPreview)
       try transaction.commit()
       inventory.garbageCollectUnreferencedCredentials()
-      return InventoryScopeMoveResult(
-        movedObject: moved,
-        deletedForkIDs: currentPreview.plan.dependentForkIDs,
-        cleanedWorldIDs: currentPreview.affectedWorldIDs
-      )
+      return result
     } catch {
       var recoveryErrors: [Error] = []
       do {
@@ -794,6 +760,94 @@ public final class InventoryScopeMoveService: @unchecked Sendable {
       }
       throw error
     }
+  }
+
+  /// Performs the scope move after the Application transaction boundary has
+  /// acquired the product lock and recovered durable state.  This function
+  /// deliberately contains no lock or transaction operations; all file scope
+  /// and rollback policy belongs to the injected Application boundary.
+  private func executeWithinBoundary(
+    _ expectedPreview: InventoryScopeMovePreview
+  ) throws -> InventoryScopeMoveResult {
+    try inventory.reloadFromDisk()
+    let currentPreview = try preview(
+      id: expectedPreview.plan.objectID,
+      to: expectedPreview.plan.to,
+      worldLoader: nil
+    )
+    guard currentPreview == expectedPreview else {
+      throw moveFailure(
+        "inventory.move_plan_stale",
+        "Inventory or world state changed after the move confirmation",
+        suggestions: ["run the Inventory move preview again"]
+      )
+    }
+
+    var runtimes: [String: WorldRuntime] = [:]
+    for worldID in currentPreview.affectedWorldIDs {
+      runtimes[worldID] = try loadAuthoritativeWorld(worldID)
+    }
+    for impact in currentPreview.impacts {
+      guard let runtime = runtimes[impact.worldID] else {
+        throw moveFailure(
+          "inventory.move_world_missing",
+          "the dependent world could not be loaded",
+          details: ["world": impact.worldID]
+        )
+      }
+      guard let moveContext = impact.cleanup.moveContext else {
+        throw moveFailure(
+          "inventory.move_cleanup_identity_missing",
+          "a scope-move impact is missing its authenticated cleanup context",
+          details: ["world": impact.worldID, "object": impact.forkID]
+        )
+      }
+      _ = try runtime.removeInventoryUsingDataForScopeMove(
+        inventoryID: impact.forkID,
+        expected: impact.cleanup,
+        moveContext: moveContext
+      )
+    }
+
+    try inventory.tombstoneObjects(
+      currentPreview.plan.dependentForkIDs,
+      persist: false,
+      garbageCollectCredentials: false
+    )
+    let moved = try inventory.moveAfterDependentCleanup(
+      id: currentPreview.plan.objectID,
+      to: currentPreview.plan.to,
+      dependentForkIDs: currentPreview.plan.dependentForkIDs,
+      persist: false
+    )
+
+    // World references are part of Inventory's durable retention contract.
+    // Recompute each affected world from its post-cleanup graph before the
+    // one Inventory save, so no per-world save can strand a half-move.
+    for worldID in currentPreview.affectedWorldIDs {
+      guard let runtime = runtimes[worldID] else { continue }
+      let references = runtime.activeInventoryArtifactReferences
+      try inventory.synchronizeWorldReferences(
+        worldID: worldID,
+        credentialHandles: references.credentialHandles,
+        packageHashes: references.packageHashes,
+        persist: false
+      )
+    }
+    try inventory.save(garbageCollectCredentials: false)
+    for worldID in currentPreview.affectedWorldIDs {
+      guard let runtime = runtimes[worldID] else { continue }
+      try WorldStore.save(
+        runtime.document,
+        to: try worldURL(worldID),
+        maximumBytes: configuration.runtime.maximumWorldBytes
+      )
+    }
+    return InventoryScopeMoveResult(
+      movedObject: moved,
+      deletedForkIDs: currentPreview.plan.dependentForkIDs,
+      cleanedWorldIDs: currentPreview.affectedWorldIDs
+    )
   }
 
   private func loadWorld(_ worldID: String, with loader: WorldLoader?) throws -> WorldRuntime {

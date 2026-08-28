@@ -83,13 +83,19 @@ private final class WorldHumanUsingAuthority: @unchecked Sendable {
   ) throws -> ObjectForkAndInstallResult {
     try requireMutationAuthorization()
     try validateWorld(request.worldID)
-    _ = try marketplaceRootAndMerchant()
     let inventory = try requireInventory()
     let source = try inventory.resolve(request.generalObjectID)
     guard source.scope.isGeneral, !source.isFork else {
       throw MikroKhorosError.runtime(
         "object.fork_install_source_invalid",
         "only an object in Inventory General can be installed into this world"
+      )
+    }
+    guard !FirstPartyPackageID.isFixedAgentAttachment(source.packageID) else {
+      throw MikroKhorosError.runtime(
+        "object.fixed_agent_attachment",
+        "the Backpack is a fixed agent attachment and cannot be installed into a World",
+        suggestions: ["use backpack open or backpack close for the carrying agent"]
       )
     }
     let worldID = runtime.harness.world.hash
@@ -193,17 +199,68 @@ private final class WorldHumanUsingAuthority: @unchecked Sendable {
 
   func perform(_ request: ObjectHumanUsingOperationRequest) throws -> JSONValue {
     try validateWorld(request.worldID)
+    if let objectID = request.objectID, objectID != callerObjectID {
+      throw MikroKhorosError.runtime(
+        "object.human_using_object_mismatch",
+        "the Using operation targets a different world object"
+      )
+    }
     switch request.operationID {
     case FirstPartyPackageID.marketplaceConfigureStockOperation:
       return try configureMarketplaceStock(request.payload)
     case FirstPartyPackageID.marketplaceStockStatusOperation:
       return try marketplaceStockStatus(request.payload)
+    case FirstPartyPackageID.messengerSendOperation,
+      FirstPartyPackageID.messengerReadOperation,
+      FirstPartyPackageID.messengerAcknowledgeOperation:
+      guard isMessengerUsingObject else {
+        throw MikroKhorosError.runtime(
+          "object.human_using_operation_denied",
+          "the selected object is not an exact Messenger world installation"
+        )
+      }
+      return try performMessenger(request.operationID, payload: request.payload)
     default:
       throw MikroKhorosError.runtime(
         "object.human_using_operation_denied",
         "the selected object is not authorized for this world Using operation"
       )
     }
+  }
+
+  func performAction(_ request: ObjectHumanUsingActionRequest) throws -> JSONValue {
+    try validateWorld(request.worldID)
+    guard request.objectID == callerObjectID else {
+      throw MikroKhorosError.runtime(
+        "object.human_using_object_mismatch",
+        "the Using action targets a different world object"
+      )
+    }
+    return try perform(
+      ObjectHumanUsingOperationRequest(
+        operationID: request.actionID,
+        worldID: request.worldID,
+        objectID: request.objectID,
+        payload: .object(request.values)
+      )
+    )
+  }
+
+  func renderView(_ request: ObjectHumanUsingViewRequest) throws -> JSONValue {
+    try validateWorld(request.worldID)
+    guard request.objectID == callerObjectID else {
+      throw MikroKhorosError.runtime(
+        "object.human_using_object_mismatch",
+        "the Using view targets a different world object"
+      )
+    }
+    guard isMessengerUsingObject else {
+      throw MikroKhorosError.runtime(
+        "object.human_using_view_denied",
+        "the selected object is not an exact Messenger world installation"
+      )
+    }
+    return try renderMessengerView(request)
   }
 
   /// Resolves the dynamic options declared by the selected object's typed
@@ -219,6 +276,22 @@ private final class WorldHumanUsingAuthority: @unchecked Sendable {
       throw MikroKhorosError.runtime(
         "object.management_options_object_mismatch",
         "dynamic options were requested for a different world object"
+      )
+    }
+    if isMessengerUsingObject {
+      let options = try messengerOptions(
+        actionID: request.actionID,
+        fieldID: request.fieldID,
+        enteredValues: request.enteredValues
+      )
+      let query = request.query.trimmingCharacters(in: .whitespacesAndNewlines)
+      return Array(
+        options.filter { option in
+          query.isEmpty
+            || option.value.localizedCaseInsensitiveContains(query)
+            || option.label?.localizedCaseInsensitiveContains(query) == true
+            || option.summary?.localizedCaseInsensitiveContains(query) == true
+        }.prefix(64)
       )
     }
     _ = try marketplaceRootAndMerchant()
@@ -244,12 +317,298 @@ private final class WorldHumanUsingAuthority: @unchecked Sendable {
     return Array(filtered.prefix(64))
   }
 
+  private var isMessengerUsingObject: Bool {
+    // Messenger is commonly the agent's genesis object inside its Backpack.
+    // Human pinning is allowed for that exact concrete object even though the
+    // root-oriented World Using projection intentionally excludes lifecycle
+    // equipment.  Resolve through the authoritative location index so a
+    // copied object or a display-name collision cannot acquire this surface.
+    guard let object = try? runtime.exactPinnableWorldUsingObject(callerObjectID),
+      object.hash == callerObjectID
+    else { return false }
+    return object.lineage?.packageID == FirstPartyPackageID.messenger
+  }
+
+  private func messengerOptions(
+    actionID: String,
+    fieldID: String,
+    enteredValues: [String: JSONValue]
+  ) throws -> [ObjectManagementOption] {
+    switch (actionID, fieldID) {
+    case ("send", "agent"), ("read", "agent"), ("acknowledge", "agent"):
+      return try messengerAgentOptions()
+    case ("send", "thread"), ("read", "thread"):
+      guard let agentID = enteredValues["agent"]?.stringValue else { return [] }
+      return try messengerThreadOptions(for: agentID)
+    case ("acknowledge", "message-id"):
+      guard let agentID = enteredValues["agent"]?.stringValue else { return [] }
+      return try messengerMessageOptions(for: agentID)
+    default:
+      return []
+    }
+  }
+
+  private func messengerAgentOptions() throws -> [ObjectManagementOption] {
+    try runtime.harness.activeAgents
+      .sorted { left, right in
+        let comparison = left.name.localizedCaseInsensitiveCompare(right.name)
+        return comparison == .orderedSame ? left.hash < right.hash : comparison == .orderedAscending
+      }
+      .map { agent in
+        try ObjectManagementOption(
+          value: agent.hash,
+          label: agent.name,
+          summary: "Agent Messenger · \(agent.hash.prefix(12))"
+        )
+      }
+  }
+
+  private func messengerThreadOptions(for agentID: String) throws -> [ObjectManagementOption] {
+    let agent = try runtime.harness.resolveAgent(agentID)
+    let messenger = try runtime.harness.messenger(for: agent)
+    let messages = try mergedMessengerMessages(for: agent)
+    return try messenger.threads.map { thread in
+      let unread = messages.filter {
+        $0.threadID == thread.id && !$0.isRead
+      }.count
+      return try ObjectManagementOption(
+        value: thread.id,
+        label: thread.title,
+        summary: "\(unread) unread"
+      )
+    }
+  }
+
+  private func messengerMessageOptions(for agentID: String) throws -> [ObjectManagementOption] {
+    let agent = try runtime.harness.resolveAgent(agentID)
+    return try mergedMessengerMessages(for: agent).suffix(128).map { message in
+      try ObjectManagementOption(
+        value: message.id,
+        label: String(message.body.prefix(96)),
+        summary: "\(message.sender) · \(message.threadID)"
+      )
+    }
+  }
+
+  private func performMessenger(_ operationID: String, payload: JSONValue) throws -> JSONValue {
+    let values = try payloadObject(payload)
+    switch operationID {
+    case FirstPartyPackageID.messengerSendOperation:
+      try requireKeys(values, exactly: ["agent", "thread", "message", "priority"])
+      let agent = try runtime.harness.resolveAgent(try requiredString("agent", in: values))
+      let threadID = try requiredString("thread", in: values)
+      let body = try requiredText(
+        "message",
+        in: values,
+        maximum: MessengerObject.maximumMessageCharacters
+      )
+      let priorityValue = try requiredString("priority", in: values)
+      let priority: BroadcastPriority?
+      if priorityValue == "none" || priorityValue.isEmpty {
+        priority = nil
+      } else {
+        priority = try BroadcastPriority.parse(priorityValue)
+      }
+      let message = try runtime.sendMessage(
+        to: agent,
+        body: body,
+        sender: "human",
+        threadID: threadID,
+        priority: priority
+      )
+      return .object([
+        "message_id": .string(message.id),
+        "agent_id": .string(agent.hash),
+        "thread_id": .string(message.threadID),
+      ])
+
+    case FirstPartyPackageID.messengerReadOperation:
+      try requireKeys(values, exactly: ["agent", "thread"])
+      let agent = try runtime.harness.resolveAgent(try requiredString("agent", in: values))
+      let threadID = try requiredString("thread", in: values)
+      let messenger = try runtime.harness.messenger(for: agent)
+      guard messenger.threads.contains(where: { $0.id == threadID }) else {
+        throw MikroKhorosError.runtime(
+          "object.human_using_thread_not_found",
+          "the selected conversation does not exist"
+        )
+      }
+      return .object([
+        "agent_id": .string(agent.hash),
+        "thread_id": .string(threadID),
+        "messages": .array(
+          try mergedMessengerMessages(for: agent)
+            .filter { $0.threadID == threadID }
+            .suffix(128)
+            .map { messengerMessageJSON($0, agentID: agent.hash) }
+        ),
+      ])
+
+    case FirstPartyPackageID.messengerAcknowledgeOperation:
+      try requireKeys(values, exactly: ["agent", "message-id"])
+      try requireMutationAuthorization()
+      let agent = try runtime.harness.resolveAgent(try requiredString("agent", in: values))
+      let messageID = try requiredString("message-id", in: values)
+      let messenger = try runtime.harness.messenger(for: agent)
+      let result = try runtime.runAuthorizedNativeManagementAction(
+        "ack",
+        inputs: [messageID],
+        on: messenger,
+        mutationAuthorization: mutationAuthorization!
+      )
+      var output = result.objectValue ?? [:]
+      output["message_id"] = .string(messageID)
+      output["agent_id"] = .string(agent.hash)
+      return .object(output)
+
+    default:
+      throw MikroKhorosError.runtime(
+        "object.human_using_operation_denied",
+        "the selected Messenger operation is not authorized"
+      )
+    }
+  }
+
+  private func renderMessengerView(_ request: ObjectHumanUsingViewRequest) throws -> JSONValue {
+    let values = request.enteredValues
+    switch request.viewID {
+    case FirstPartyPackageID.messengerAgentsViewOperation:
+      return .object([
+        "agents": .array(
+          try messengerAgentOptions().map { option in
+            .object([
+              "id": .string(option.value),
+              "name": option.label.map(JSONValue.string) ?? .null,
+              "summary": option.summary.map(JSONValue.string) ?? .null,
+              // Region selection is a generic Human Using interaction.  A
+              // renderer merges these values into the next declared region
+              // without knowing that this object is Messenger.
+              "resolved_values": .object([
+                "agent": .string(option.value)
+              ]),
+            ])
+          }
+        )
+      ])
+
+    case FirstPartyPackageID.messengerThreadsViewOperation:
+      if let agentID = values["agent"]?.stringValue {
+        let agent = try runtime.harness.resolveAgent(agentID)
+        let messenger = try runtime.harness.messenger(for: agent)
+        let messages = try mergedMessengerMessages(for: agent)
+        return .object([
+          "agent_id": .string(agent.hash),
+          "threads": .array(
+            messenger.threads.map { thread in
+              let unread = messages.filter {
+                $0.threadID == thread.id && !$0.isRead
+              }.count
+              return .object([
+                "id": .string(thread.id),
+                "title": .string(thread.title),
+                "unread": ManagementValueCodec.encodeInteger(unread),
+                "resolved_values": .object([
+                  "agent": .string(agent.hash),
+                  "thread": .string(thread.id),
+                ]),
+              ])
+            }
+          ),
+        ])
+      }
+      let allThreads = try runtime.harness.activeAgents.flatMap { agent in
+        let messenger = try runtime.harness.messenger(for: agent)
+        let messages = try mergedMessengerMessages(for: agent)
+        return messenger.threads.map { thread in
+          let unread = messages.filter {
+            $0.threadID == thread.id && !$0.isRead
+          }.count
+          return JSONValue.object([
+            "agent_id": .string(agent.hash),
+            "id": .string(thread.id),
+            "title": .string(thread.title),
+            "unread": ManagementValueCodec.encodeInteger(unread),
+            "resolved_values": .object([
+              "agent": .string(agent.hash),
+              "thread": .string(thread.id),
+            ]),
+          ])
+        }
+      }
+      return .object(["threads": .array(Array(allThreads.prefix(128)))])
+
+    case FirstPartyPackageID.messengerConversationViewOperation:
+      guard let agentID = values["agent"]?.stringValue,
+        let threadID = values["thread"]?.stringValue
+      else { return .object(["messages": .array([])]) }
+      let agent = try runtime.harness.resolveAgent(agentID)
+      return .object([
+        "agent_id": .string(agent.hash),
+        "thread_id": .string(threadID),
+        "messages": .array(
+          try mergedMessengerMessages(for: agent)
+            .filter { $0.threadID == threadID }
+            .suffix(128)
+            .map { messengerMessageJSON($0, agentID: agent.hash) }
+        ),
+      ])
+
+    case FirstPartyPackageID.messengerInboxViewOperation,
+      FirstPartyPackageID.messengerUnreadViewOperation:
+      let agents: [Agent]
+      if let agentID = values["agent"]?.stringValue {
+        agents = [try runtime.harness.resolveAgent(agentID)]
+      } else {
+        agents = runtime.harness.activeAgents
+      }
+      let unreadOnly = request.viewID == FirstPartyPackageID.messengerUnreadViewOperation
+      let messages = try agents.flatMap { agent in
+        try mergedMessengerMessages(for: agent).filter { !unreadOnly || !$0.isRead }
+          .map { messengerMessageJSON($0, agentID: agent.hash) }
+      }
+      return .object(["messages": .array(Array(messages.suffix(128)))])
+
+    default:
+      throw MikroKhorosError.runtime(
+        "object.human_using_view_denied",
+        "the selected Messenger view is not authorized"
+      )
+    }
+  }
+
+  private func mergedMessengerMessages(for agent: Agent) throws -> [MessengerMessage] {
+    let messenger = try runtime.harness.messenger(for: agent)
+    var merged = messenger.messages
+    for message in try runtime.harness.humanInbox(for: agent) {
+      if let index = merged.firstIndex(where: { $0.id == message.id }) {
+        merged[index] = message
+      } else {
+        merged.append(message)
+      }
+    }
+    return merged
+  }
+
+  private func messengerMessageJSON(_ message: MessengerMessage, agentID: String) -> JSONValue {
+    .object([
+      "id": .string(message.id),
+      "agent_id": .string(agentID),
+      "thread": .string(message.threadID),
+      "sender": .string(message.sender),
+      "body": .string(message.body),
+      "read": .bool(message.isRead),
+      "timestamp": .string(ISO8601DateFormatter().string(from: message.timestamp)),
+      "priority": message.priority.map { .string($0.rawValue) } ?? .null,
+    ])
+  }
+
   private func sourceOptions() throws -> [ObjectManagementOption] {
     let inventory = try requireInventory()
     let worldID = runtime.harness.world.hash
     var options: [ObjectManagementOption] = []
 
-    for source in inventory.generalObjects() {
+    for source in inventory.generalObjects()
+    where !FirstPartyPackageID.isFixedAgentAttachment(source.packageID) {
       let package = try inventory.package(contentHash: source.packageHash)
       options.append(
         try ObjectManagementOption(
@@ -261,7 +620,8 @@ private final class WorldHumanUsingAuthority: @unchecked Sendable {
     }
 
     let forks = try inventory.worldObjects(worldID: worldID).filter { $0.isFork }
-    for fork in forks {
+    for fork in forks
+    where !FirstPartyPackageID.isFixedAgentAttachment(fork.packageID) {
       let package = try inventory.package(contentHash: fork.packageHash)
       options.append(
         try ObjectManagementOption(
@@ -443,6 +803,13 @@ private final class WorldHumanUsingAuthority: @unchecked Sendable {
 
   private func validateSource(_ id: String, claimedScope: String) throws {
     let source = try requireInventory().resolve(id)
+    guard !FirstPartyPackageID.isFixedAgentAttachment(source.packageID) else {
+      throw MikroKhorosError.runtime(
+        "object.fixed_agent_attachment",
+        "the Backpack is a fixed agent attachment and cannot be installed or stocked",
+        suggestions: ["use backpack open or backpack close for the carrying agent"]
+      )
+    }
     switch claimedScope {
     case "general":
       guard source.scope.isGeneral, !source.isFork else {
@@ -517,7 +884,31 @@ private final class WorldHumanUsingAuthority: @unchecked Sendable {
       merchant.origin == .package,
       merchant.parentSpace === space,
       merchant.shopHash == shop.hash,
-      merchant.lineage == shop.lineage,
+      let shopLineage = shop.lineage,
+      let merchantLineage = merchant.lineage,
+      // Owned children are concrete nodes in the same verified
+      // materialization graph as their root. They intentionally share the
+      // source, artifact, revision, deployment, operation, template and
+      // provisioning identities; only the stable definition node differs.
+      // Compare the complete derived lineage so the human Using host stays
+      // fail-closed while accepting the canonical `merchant` child instead
+      // of treating it as if it were another root object.
+      merchantLineage
+        == ObjectLineage(
+          packageID: shopLineage.packageID,
+          packageVersion: shopLineage.packageVersion,
+          packageHash: shopLineage.packageHash,
+          inventoryObjectID: shopLineage.inventoryObjectID,
+          inventoryRevision: shopLineage.inventoryRevision,
+          deploymentID: shopLineage.deploymentID,
+          restockRuleID: shopLineage.restockRuleID,
+          worldTemplate: shopLineage.worldTemplate,
+          definitionID: shopLineage.definitionID,
+          definitionNodeKey: "merchant",
+          materializationOperationID: shopLineage.materializationOperationID,
+          materializationReason: shopLineage.materializationReason,
+          provisioning: shopLineage.provisioning
+        ),
       shop.lockInfo
         == ObjectLock(authority: .system, owner: shop.hash, reason: "template_anchor"),
       merchant.lockInfo
@@ -602,6 +993,24 @@ private final class WorldHumanUsingAuthority: @unchecked Sendable {
     return value
   }
 
+  private func requiredText(
+    _ key: String,
+    in values: [String: JSONValue],
+    maximum: Int
+  ) throws -> String {
+    guard let value = values[key]?.stringValue,
+      !value.isEmpty,
+      value.count <= maximum,
+      !value.contains("\0")
+    else {
+      throw MikroKhorosError.runtime(
+        "object.human_using_payload_invalid",
+        "the Using operation field '\(key)' must be non-empty text of at most \(maximum) characters"
+      )
+    }
+    return value
+  }
+
   private func requiredInteger(
     _ key: String,
     in values: [String: JSONValue]
@@ -654,7 +1063,7 @@ private final class WorldHumanUsingAuthority: @unchecked Sendable {
 }
 
 extension WorldRuntime {
-  /// Creates the generic host boundary only for an exact Marketplace Using
+  /// Creates the generic host boundary only for an exact lineaged Human Using
   /// root. This grants no authority to a child/concrete object and keeps every
   /// mutation inside the selected runtime and its outer product transaction.
   public func humanUsingHostService(for object: MikroObject) throws -> ObjectHumanHostService? {
@@ -668,8 +1077,8 @@ extension WorldRuntime {
     for object: MikroObject,
     mutationAuthorization: WorldManagementMutationAuthorization?
   ) throws -> ObjectHumanHostService? {
-    guard object.lineage?.packageID == FirstPartyPackageID.marketplace,
-      (try? exactWorldUsingObject(object.hash)) === object
+    guard object.lineage != nil,
+      (try? exactPinnableWorldUsingObject(object.hash)) === object
     else { return nil }
     let authority = WorldHumanUsingAuthority(
       runtime: self,
@@ -680,6 +1089,8 @@ extension WorldRuntime {
       listGeneralObjects: { try authority.listGeneralObjects() },
       forkAndInstall: { try authority.forkAndInstall($0) },
       performUsingOperation: { try authority.perform($0) },
+      performUsingAction: { try authority.performAction($0) },
+      renderUsingView: { try authority.renderView($0) },
       resolveManagementOptions: { try authority.resolveManagementOptions($0) }
     )
   }

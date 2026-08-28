@@ -14,7 +14,9 @@
 
 import Foundation
 import MikroKhoros
+import MikroKhorosApplication
 import MikroKhorosServices
+import MikroKhorosTemplates
 import NIOCore
 import NIOHTTP1
 import NIOPosix
@@ -36,6 +38,8 @@ private let webMaximumHeaderBytes = 16_384
 private let webMaximumWorldCreationBytes = 512
 private let webMaximumAgentAdditionBytes = 1_024
 private let webMaximumInventoryScopeMoveBytes = 2_048
+private let webMaximumWorldCellMutationBytes = 4_096
+private let webMaximumTemplateMutationBytes = 8_192
 private let webMaximumCommandRequestBytes = 8_192
 private let webMaximumCommandSourceCharacters = 4_096
 private let webMaximumCapabilityRequestBytes = 64 * 1_024
@@ -261,6 +265,7 @@ private enum KhorosWebStreamRoute: Sendable {
 public final class KhorosWebRouter: @unchecked Sendable {
   private let projection: WorldProjectionService
   private let worldCreation: WorldCreationService
+  private let userTemplateProduct: PersistentWorldTemplateProductService
   private let agentPresence: WorldAgentPresenceService
   private let webProjections: WebProjectionService
   private let commandConsole: (any WorldCommandConsoleServing)?
@@ -277,6 +282,13 @@ public final class KhorosWebRouter: @unchecked Sendable {
   /// this lock only protects lazy service construction.
   private let inventoryScopeMoveStateLock = NSLock()
   private var inventoryScopeMoveService: InventoryScopeMoveService?
+  /// World-cell mutations use a separate product service because their
+  /// confirmation state and exact-object authority are distinct from
+  /// Inventory source scope moves.  The router retains one instance so a
+  /// browser can perform preview -> begin -> first -> delayed second across
+  /// requests without moving the challenge into browser state.
+  private let worldCellMutationStateLock = NSLock()
+  private var worldCellMutationService: WorldCellMutationService?
   private let assets: WebAssetStore
   /// A router is the native authority boundary for one host instance.  The
   /// capability layer still needs a private action context to bind prepared
@@ -297,6 +309,7 @@ public final class KhorosWebRouter: @unchecked Sendable {
   ) {
     self.projection = projection
     worldCreation = WorldCreationService(layout: projection.layout)
+    userTemplateProduct = PersistentWorldTemplateProductService(layout: projection.layout)
     agentPresence = WorldAgentPresenceService(layout: projection.layout, readLockTimeout: 2)
     webProjections = WebProjectionService(layout: projection.layout)
     self.commandConsole = commandConsole
@@ -501,6 +514,10 @@ public final class KhorosWebRouter: @unchecked Sendable {
       switch target.path {
       case "/api/v1/worlds":
         return createWorld(request: request, target: target)
+      case "/api/v1/templates/preview":
+        return userTemplateMutation(request: request, target: target, previewOnly: true)
+      case "/api/v1/templates":
+        return userTemplateMutation(request: request, target: target, previewOnly: false)
       case "/api/v1/world-agents":
         return addWorldAgent(request: request, target: target)
       case "/api/v1/world-command/completions", "/api/v1/world-command/execute":
@@ -514,6 +531,8 @@ public final class KhorosWebRouter: @unchecked Sendable {
         return productDataResetMutation(request: request, target: target)
       case "/api/v1/inventory/scope-move":
         return inventoryScopeMoveMutation(request: request, target: target)
+      case "/api/v1/world/cell", "/api/v1/world-cell":
+        return worldCellMutation(request: request, target: target)
       default:
         return failure(405)
       }
@@ -541,6 +560,7 @@ public final class KhorosWebRouter: @unchecked Sendable {
     guard
       target.query.isEmpty || target.path == "/api/v1/world"
         || target.path == "/api/v1/object" || target.path == "/api/v1/world-agents"
+        || target.path == "/api/v1/world-objects"
     else { return failure(400) }
     switch target.path {
     case "/api/v1/web/capabilities":
@@ -556,6 +576,8 @@ public final class KhorosWebRouter: @unchecked Sendable {
       return world(target: target, headOnly: headOnly)
     case "/api/v1/object":
       return object(target: target, headOnly: headOnly)
+    case "/api/v1/world-objects":
+      return worldObjects(target: target, headOnly: headOnly)
     case "/api/v1/world-agents":
       return worldAgentOptions(target: target, headOnly: headOnly)
     case "/api/v1/worlds":
@@ -810,6 +832,17 @@ public final class KhorosWebRouter: @unchecked Sendable {
         try productDataReset.recoverPending()
         guard let token = body.token else { return failure(400) }
         _ = try productDataReset.confirmSecond(token: token)
+        // Capture the completed reset state while the root is still the
+        // service's empty first-run boundary.  Bootstrap then creates the
+        // canonical system sources before this request returns; those sources
+        // must not make the just-completed confirmation look cancelled.
+        let completedResponse = try productDataResetResponse(includeToken: false)
+        // Reset returns the product to its operational first-run state in the
+        // same request.  General therefore contains every canonical built-in
+        // source immediately; the running Web host does not require a restart
+        // and read projections remain free of write side effects.
+        try PersistentProductBootstrapService(layout: projection.layout).bootstrap()
+        return try json(completedResponse)
       case "cancel":
         // Cancellation is also a startup/recovery boundary.  If a previous
         // reset crashed after staging, restore that state before clearing the
@@ -920,6 +953,306 @@ public final class KhorosWebRouter: @unchecked Sendable {
       secondsRemaining: secondsRemaining
     )
     return (try? json(response, statusCode: 409)) ?? failure(409)
+  }
+
+  /// Routes the exact World-cell object surface.  This endpoint is kept
+  /// outside the generic capability catalog because it is a product-level
+  /// mutation: selecting a source may create/reuse a World source, while
+  /// deleting a concrete object may remove a subtree and world-local Using
+  /// state.  The dedicated service owns both the product transaction and the
+  /// delayed two-confirmation challenge; the Web router only validates the
+  /// bounded transport and formats its snapshots.
+  private func worldCellMutation(
+    request: KhorosWebRequest,
+    target: ParsedTarget
+  ) -> KhorosWebResponse {
+    guard target.query.isEmpty else { return failure(400) }
+    guard request.body.count <= webMaximumWorldCellMutationBytes else {
+      return failure(413)
+    }
+    guard request.headers["content-type"]?.count == 1,
+      request.headers["content-type"]?.first == "application/json"
+    else { return failure(415) }
+    guard let body = StrictWorldCellMutationBody.decode(request.body) else {
+      return failure(400)
+    }
+
+    do {
+      switch body.action {
+      case "source_options":
+        guard let worldID = body.worldID else { return failure(400) }
+        return try withWorldCellMutationRead(bootstrap: true) { service in
+          let options = try service.sourceOptions(for: worldID)
+          return try json(WebWorldCellSourceOptionsResponse(worldID: worldID, options: options))
+        }
+      case "add_preview", "preview_add":
+        guard let worldID = body.worldID,
+          let sourceID = body.sourceID,
+          let x = body.x,
+          let y = body.y
+        else { return failure(400) }
+        return try withWorldCellMutationRead(bootstrap: true) { service in
+          let preview = try service.previewAdd(
+            sourceID: sourceID,
+            worldID: worldID,
+            at: Coordinate(x: x, y: y)
+          )
+          return try json(WebWorldCellAddResponse.preview(preview))
+        }
+      case "add":
+        guard let worldID = body.worldID,
+          let sourceID = body.sourceID,
+          let x = body.x,
+          let y = body.y
+        else { return failure(400) }
+        // Bootstrap and recover before handing the request to the mutation
+        // service.  The service then acquires its own product lock for the
+        // authoritative preview/revalidation and cross-file commit.
+        let service = try worldCellMutationService(bootstrap: true)
+        let deployment = try service.add(
+          sourceID: sourceID,
+          worldID: worldID,
+          at: Coordinate(x: x, y: y),
+          autoAdapt: body.autoAdapt
+        )
+        return try json(WebWorldCellAddResponse.completed(deployment), statusCode: 201)
+      case "delete_preview", "preview_delete":
+        guard let worldID = body.worldID, let objectID = body.objectID else {
+          return failure(400)
+        }
+        return try withWorldCellMutationRead(bootstrap: false) { service in
+          let preview = try service.previewDelete(worldID: worldID, objectID: objectID)
+          return try json(WebWorldCellDeleteResponse.preview(preview))
+        }
+      case "delete":
+        guard let worldID = body.worldID, let objectID = body.objectID else {
+          return failure(400)
+        }
+        let service = try worldCellMutationService(bootstrap: false)
+        let result = try service.delete(worldID: worldID, objectID: objectID)
+        return try json(WebWorldCellDeleteResponse.completed(result))
+      case "begin":
+        guard let worldID = body.worldID, let objectID = body.objectID else {
+          return failure(400)
+        }
+        return try withWorldCellMutationRead(bootstrap: false) { service in
+          let challenge = try service.beginDelete(worldID: worldID, objectID: objectID)
+          return try json(WebWorldCellDeleteResponse.awaitingFirst(challenge))
+        }
+      case "confirm_first":
+        guard let token = body.token else { return failure(400) }
+        guard let service = existingWorldCellMutationService() else {
+          return worldCellMutationFailure(
+            MikroKhorosError.runtime(
+              "world.cell_delete_confirmation_required",
+              "the World object deletion requires a valid first confirmation"
+            )
+          )
+        }
+        let challenge = try service.confirmFirst(token: token)
+        return try json(WebWorldCellDeleteResponse.waitingForSecond(challenge))
+      case "confirm_second":
+        guard let token = body.token else { return failure(400) }
+        guard let service = existingWorldCellMutationService() else {
+          return worldCellMutationFailure(
+            MikroKhorosError.runtime(
+              "world.cell_delete_confirmation_required",
+              "the World object deletion requires a valid second confirmation"
+            )
+          )
+        }
+        let result = try service.confirmSecond(token: token)
+        return try json(WebWorldCellDeleteResponse.completed(result))
+      case "cancel":
+        existingWorldCellMutationService()?.cancelConfirmation(token: body.token)
+        return try json(WebWorldCellDeleteResponse.cancelled)
+      default:
+        return failure(400)
+      }
+    } catch {
+      return worldCellMutationFailure(error)
+    }
+  }
+
+  /// Opens the same recovered product boundary used by the cell service for
+  /// read phases.  Bootstrap is intentionally explicit because a direct
+  /// in-process router may be constructed before the long-lived Web server's
+  /// startup session; source options must never show a falsely empty General
+  /// catalog in that case.
+  private func withWorldCellMutationRead<T>(
+    bootstrap: Bool,
+    _ body: (WorldCellMutationService) throws -> T
+  ) throws -> T {
+    let lock = try ProductStateLock(
+      root: projection.layout.canonicalRoot,
+      acquisitionTimeout: ProductReadContext.webReadLockTimeout,
+      retryInterval: ProductReadContext.webReadLockRetryInterval
+    )
+    defer { withExtendedLifetime(lock) {} }
+    try ProductDataResetService.recoverPending(
+      root: projection.layout.canonicalRoot,
+      whileHolding: lock
+    )
+    try ProductStateTransaction.recoverPending(root: projection.layout.canonicalRoot)
+    if bootstrap {
+      _ = try PersistentProductBootstrapService(layout: projection.layout).bootstrap(
+        whileHolding: lock
+      )
+    }
+    let service = try worldCellMutationServiceAssumingLocked()
+    try service.inventory.reloadFromDisk()
+    return try body(service)
+  }
+
+  private func worldCellMutationService(
+    bootstrap: Bool
+  ) throws -> WorldCellMutationService {
+    let lock = try ProductStateLock(
+      root: projection.layout.canonicalRoot,
+      acquisitionTimeout: ProductReadContext.webReadLockTimeout,
+      retryInterval: ProductReadContext.webReadLockRetryInterval
+    )
+    defer { withExtendedLifetime(lock) {} }
+    try ProductDataResetService.recoverPending(
+      root: projection.layout.canonicalRoot,
+      whileHolding: lock
+    )
+    try ProductStateTransaction.recoverPending(root: projection.layout.canonicalRoot)
+    if bootstrap {
+      _ = try PersistentProductBootstrapService(layout: projection.layout).bootstrap(
+        whileHolding: lock
+      )
+    }
+    let service = try worldCellMutationServiceAssumingLocked()
+    try service.inventory.reloadFromDisk()
+    return service
+  }
+
+  /// Lazy construction happens only after recovery/bootstrap has completed.
+  /// The service is retained by the router so the Web confirmation sequence
+  /// has one bounded challenge authority for its lifetime.
+  private func worldCellMutationServiceAssumingLocked()
+    throws -> WorldCellMutationService
+  {
+    worldCellMutationStateLock.lock()
+    defer { worldCellMutationStateLock.unlock() }
+    if let worldCellMutationService { return worldCellMutationService }
+    let configuration = try ConfigurationStore.load(
+      from: projection.layout.configurationURL
+    )
+    let inventory = try InventoryStore(
+      url: projection.layout.inventoryURL,
+      packageDirectory: projection.layout.packagesDirectoryURL,
+      limits: configuration.runtime,
+      runtimeRegistry: .installedCLI()
+    )
+    let service = try WorldCellMutationService(
+      inventory: inventory,
+      root: projection.layout.canonicalRoot,
+      configuration: configuration,
+      transactionBoundary: ProductApplicationTransactionCoordinator(
+        layout: projection.layout
+      )
+    )
+    worldCellMutationService = service
+    return service
+  }
+
+  private func existingWorldCellMutationService() -> WorldCellMutationService? {
+    worldCellMutationStateLock.withLock { worldCellMutationService }
+  }
+
+  private func worldCellMutationFailure(_ error: Error) -> KhorosWebResponse {
+    if let cellError = error as? WorldCellMutationError {
+      let code: String
+      let message: String
+      let statusCode: Int
+      switch cellError {
+      case .objectNotFound:
+        code = "world.cell_object_not_found"
+        message = "The exact World object no longer exists."
+        statusCode = 404
+      case .worldRootCannotBeDeleted:
+        code = "world.cell_world_root_forbidden"
+        message = "The World root is not a concrete object and cannot be deleted."
+        statusCode = 409
+      case .fixedBackpackAttachment:
+        code = "object.fixed_agent_attachment"
+        message = "Backpack is a fixed agent attachment; use backpack open or close."
+        statusCode = 409
+      case .objectLineageMissing:
+        code = "world.cell_object_lineage_missing"
+        message = "The exact World object has no verified Inventory source lineage."
+        statusCode = 409
+      case .objectNotPlacedInWorld:
+        code = "world.cell_object_not_placed"
+        message = "Only an object placed in a World cell can use this action."
+        statusCode = 409
+      case .deletionPreviewChanged:
+        code = "world.cell_delete_plan_stale"
+        message = "The exact object or its impact changed; preview it again."
+        statusCode = 409
+      }
+      return webWorldCellErrorResponse(code: code, message: message, statusCode: statusCode)
+    }
+
+    guard let runtimeError = error as? MikroKhorosError else {
+      return operationalFailure(
+        503,
+        code: "capability_unavailable",
+        cause: "world_cell_mutation_failed"
+      )
+    }
+    let issue = runtimeError.issue
+    let statusCode: Int
+    if issue.code == "world.cell_source_deleted"
+      || issue.code == "world.cell_source_scope_mismatch"
+      || issue.code == "world.cell_add_plan_stale"
+      || issue.code == "world.cell_delete_plan_stale"
+      || issue.code == "world.cell_delete_confirmation_required"
+      || issue.code == "world.cell_delete_confirmation_not_required"
+      || issue.code == "world.cell_delete_confirmation_locked"
+      || issue.code == "world.cell_delete_confirmation_expired"
+      || issue.code == "object.fork_install_duplicate"
+      || issue.code == "object.fork_install_stale_duplicate"
+      || issue.code == "object.fixed_agent_attachment"
+    {
+      statusCode = 409
+    } else if issue.code == "world.id_invalid" || issue.code == "world.identity_invalid" {
+      statusCode = 400
+    } else if issue.code == "world.persistence_failed" {
+      return operationalFailure(
+        503,
+        code: "capability_unavailable",
+        cause: "world_cell_persistence_failed"
+      )
+    } else {
+      return operationalFailure(
+        503,
+        code: "capability_unavailable",
+        cause: "world_cell_mutation_failed"
+      )
+    }
+    return webWorldCellErrorResponse(
+      code: issue.code,
+      message: issue.message,
+      statusCode: statusCode,
+      secondsRemaining: issue.details["seconds_remaining"].flatMap(Int.init)
+    )
+  }
+
+  private func webWorldCellErrorResponse(
+    code: String,
+    message: String,
+    statusCode: Int,
+    secondsRemaining: Int? = nil
+  ) -> KhorosWebResponse {
+    let response = WebWorldCellErrorResponse(
+      error: code,
+      message: String(message.prefix(256)),
+      secondsRemaining: secondsRemaining
+    )
+    return (try? json(response, statusCode: statusCode)) ?? failure(statusCode)
   }
 
   /// Routes the dedicated Inventory scope operation.  This is intentionally
@@ -1052,7 +1385,10 @@ public final class KhorosWebRouter: @unchecked Sendable {
     let service = try InventoryScopeMoveService(
       inventory: inventory,
       root: projection.layout.canonicalRoot,
-      configuration: configuration
+      configuration: configuration,
+      transactionBoundary: ProductApplicationTransactionCoordinator(
+        layout: projection.layout
+      )
     )
     inventoryScopeMoveService = service
     return service
@@ -1386,17 +1722,101 @@ public final class KhorosWebRouter: @unchecked Sendable {
     guard request.headers["content-type"]?.count == 1,
       request.headers["content-type"]?.first == "application/json"
     else { return failure(415) }
-    guard let name = StrictWorldCreationBody.decode(request.body) else { return failure(400) }
+    guard let body = StrictWorldCreationBody.decode(request.body) else { return failure(400) }
     do {
-      let result = try worldCreation.createBareWorld(name: name)
+      let result = try worldCreation.createWorld(
+        name: body.name,
+        selection: body.selection
+      )
       return try json(result, statusCode: 201)
     } catch WorldCreationError.invalidName {
       return failure(400)
+    } catch let error as WorldTemplateError {
+      switch error {
+      case .invalid, .notFound, .sourceUnavailable, .objectUnmaterializable,
+        .placementConflict, .stalePlan:
+        return failure(400, cause: "world_template_invalid")
+      case .corrupt, .unsupportedSchema, .transactionRequired:
+        return operationalFailure(
+          503,
+          code: "capability_unavailable",
+          cause: "world_template_unavailable"
+        )
+      }
     } catch {
       return operationalFailure(
         503,
         code: "capability_unavailable",
         cause: "world_creation_failure"
+      )
+    }
+  }
+
+  /// Captures a complete, sanitized spatial World into the durable user
+  /// template store. The product service owns the read lock, recovery, and
+  /// transaction; this route only validates the bounded wire DTO and maps its
+  /// result to a redacted preview/creation response.
+  private func userTemplateMutation(
+    request: KhorosWebRequest,
+    target: ParsedTarget,
+    previewOnly: Bool
+  ) -> KhorosWebResponse {
+    guard target.query.isEmpty else { return failure(400) }
+    guard request.body.count <= webMaximumTemplateMutationBytes else {
+      return failure(413)
+    }
+    guard request.headers["content-type"]?.count == 1,
+      request.headers["content-type"]?.first == "application/json"
+    else { return failure(415) }
+    guard let body = StrictUserTemplateBody.decode(request.body) else {
+      return failure(400)
+    }
+    do {
+      let requestValue = try WebUserTemplateCaptureRequest(
+        worldID: body.worldID,
+        templateID: body.templateID,
+        version: body.version,
+        displayName: body.displayName,
+        summary: body.summary
+      )
+      if previewOnly {
+        let preview = try userTemplateProduct.preview(requestValue)
+        return try json(WebUserTemplateCaptureResponse(preview: preview))
+      }
+      let result = try userTemplateProduct.create(requestValue)
+      return try json(
+        WebUserTemplateCaptureResponse(result: result),
+        statusCode: 201
+      )
+    } catch let error as WorldTemplateError {
+      switch error {
+      case .invalid, .notFound, .sourceUnavailable, .objectUnmaterializable,
+        .placementConflict, .stalePlan:
+        return failure(400, cause: "template_request_invalid")
+      case .corrupt, .unsupportedSchema:
+        return operationalFailure(
+          503,
+          code: "capability_unavailable",
+          cause: "template_catalog_unavailable"
+        )
+      case .transactionRequired:
+        return operationalFailure(
+          503,
+          code: "capability_unavailable",
+          cause: "template_transaction_unavailable"
+        )
+      }
+    } catch let error as WebProjectionFailure {
+      return operationalFailure(
+        503,
+        code: error.publicCode,
+        cause: projectionDiagnosticCause(error)
+      )
+    } catch {
+      return operationalFailure(
+        503,
+        code: "capability_unavailable",
+        cause: previewOnly ? "template_preview_failure" : "template_creation_failure"
       )
     }
   }
@@ -1489,6 +1909,51 @@ public final class KhorosWebRouter: @unchecked Sendable {
         503,
         code: "projection_unavailable",
         cause: "projection_internal_failure"
+      )
+    }
+  }
+
+  /// Cursor-paged exact World object index. This is intentionally a separate
+  /// read route from the bounded World map response: the latter remains fast
+  /// for the dot-grid, while this route lets a human inspect every placed,
+  /// nested, held, or attached instance without a 256-row truncation.
+  private func worldObjects(target: ParsedTarget, headOnly: Bool) -> KhorosWebResponse {
+    guard target.allowedQueryKeys.allSatisfy({ ["cursor", "limit", "world"].contains($0) }),
+      target.queryValues.allSatisfy({ $0.value.count == 1 }),
+      let world = target.queryValues["world"]?.first,
+      InventoryIdentity.isValid(world)
+    else { return failure(400) }
+    let cursor = target.queryValues["cursor"]?.first
+    if let cursor, !InventoryIdentity.isValid(cursor) { return failure(400) }
+    let limit: Int
+    if let rawLimit = target.queryValues["limit"]?.first {
+      guard let parsed = Int(rawLimit), (1...256).contains(parsed) else {
+        return failure(400)
+      }
+      limit = parsed
+    } else {
+      limit = 128
+    }
+    do {
+      let snapshot = try projection.objectIndexSnapshot(
+        world: world,
+        cursor: cursor,
+        limit: limit
+      )
+      return try json(snapshot, headOnly: headOnly)
+    } catch WorldProjectionError.invalidSelector {
+      return failure(404)
+    } catch let error as WebProjectionFailure {
+      return operationalFailure(
+        503,
+        code: error.publicCode,
+        cause: projectionDiagnosticCause(error)
+      )
+    } catch {
+      return operationalFailure(
+        503,
+        code: "projection_unavailable",
+        cause: "world_object_index_failure"
       )
     }
   }
@@ -1697,8 +2162,9 @@ public final class KhorosWebRouter: @unchecked Sendable {
       return path
     case "/api/v1/agents", "/api/v1/inventory",
       "/api/v1/templates", "/api/v1/settings", "/api/v1/settings/data-reset", "/api/v1/world",
-      "/api/v1/object", "/api/v1/world-agents", "/api/v1/worlds",
+      "/api/v1/object", "/api/v1/world-objects", "/api/v1/world-agents", "/api/v1/worlds",
       "/api/v1/inventory/scope-move",
+      "/api/v1/world/cell", "/api/v1/world-cell",
       "/api/v1/web/capabilities":
       return path
     case let path where path.hasPrefix("/api/v1/web/"):
@@ -2210,6 +2676,394 @@ private struct StrictInventoryScopeMoveBody {
   }
 }
 
+/// Strict body for the exact World-cell Add/Delete endpoint.  Cell mutations
+/// are deliberately not represented as generic `inventoryDeploy` or
+/// `inventoryCopiesDelete` capability requests: the object ID, source ID,
+/// coordinate, and confirmation action are all validated as one bounded
+/// product-level request.
+private struct StrictWorldCellMutationBody {
+  let action: String
+  let worldID: String?
+  let sourceID: String?
+  let objectID: String?
+  let x: Int?
+  let y: Int?
+  let autoAdapt: Bool
+  let token: String?
+
+  static func decode(_ data: Data) -> StrictWorldCellMutationBody? {
+    guard let object = StrictJSONPrimitiveObject.decode(data),
+      let actionValue = object["action"],
+      case .string(let action) = actionValue,
+      action.count <= 32,
+      !action.contains("\0")
+    else { return nil }
+
+    switch action {
+    case "source_options", "options":
+      guard Set(object.keys) == ["action", "world_id"],
+        let worldID = exactIdentity(object["world_id"])
+      else { return nil }
+      return StrictWorldCellMutationBody(
+        action: "source_options",
+        worldID: worldID,
+        sourceID: nil,
+        objectID: nil,
+        x: nil,
+        y: nil,
+        autoAdapt: false,
+        token: nil
+      )
+    case "add_preview", "preview_add", "add":
+      let required: Set<String> = ["action", "source_id", "world_id", "x", "y"]
+      guard Set(object.keys).isSubset(of: required.union(["auto_adapt"])),
+        required.isSubset(of: Set(object.keys)),
+        let worldID = exactIdentity(object["world_id"]),
+        let sourceID = exactIdentity(object["source_id"]),
+        let x = boundedCoordinate(object["x"]),
+        let y = boundedCoordinate(object["y"])
+      else { return nil }
+      let autoAdapt: Bool
+      if let raw = object["auto_adapt"] {
+        guard case .boolean(let value) = raw else { return nil }
+        autoAdapt = value
+      } else {
+        autoAdapt = false
+      }
+      return StrictWorldCellMutationBody(
+        action: action == "preview_add" ? "add_preview" : action,
+        worldID: worldID,
+        sourceID: sourceID,
+        objectID: nil,
+        x: x,
+        y: y,
+        autoAdapt: autoAdapt,
+        token: nil
+      )
+    case "delete_preview", "preview_delete", "delete", "begin":
+      guard Set(object.keys) == ["action", "object_id", "world_id"],
+        let worldID = exactIdentity(object["world_id"]),
+        let objectID = exactIdentity(object["object_id"])
+      else { return nil }
+      // `world_id` is required for all cell operations. The key-set check
+      // above is written out below to retain strict duplicate/unknown-key
+      // rejection while making the required World identity explicit.
+      return StrictWorldCellMutationBody(
+        action: action == "preview_delete" ? "delete_preview" : action,
+        worldID: worldID,
+        sourceID: nil,
+        objectID: objectID,
+        x: nil,
+        y: nil,
+        autoAdapt: false,
+        token: nil
+      )
+    case "confirm_first", "confirm_second":
+      guard Set(object.keys) == ["action", "token"],
+        let token = exactIdentity(object["token"])
+      else { return nil }
+      return StrictWorldCellMutationBody(
+        action: action,
+        worldID: nil,
+        sourceID: nil,
+        objectID: nil,
+        x: nil,
+        y: nil,
+        autoAdapt: false,
+        token: token
+      )
+    case "cancel":
+      guard Set(object.keys).isSubset(of: ["action", "token"]) else { return nil }
+      let token: String?
+      if let raw = object["token"] {
+        guard let value = exactIdentity(raw) else { return nil }
+        token = value
+      } else {
+        token = nil
+      }
+      return StrictWorldCellMutationBody(
+        action: action,
+        worldID: nil,
+        sourceID: nil,
+        objectID: nil,
+        x: nil,
+        y: nil,
+        autoAdapt: false,
+        token: token
+      )
+    default:
+      return nil
+    }
+  }
+
+  private static func exactIdentity(_ value: StrictJSONPrimitive?) -> String? {
+    guard case .string(let value) = value,
+      InventoryIdentity.isValid(value)
+    else { return nil }
+    return value
+  }
+
+  private static func boundedCoordinate(_ value: StrictJSONPrimitive?) -> Int? {
+    guard case .integer(let value) = value,
+      (-1_000_000...1_000_000).contains(value)
+    else { return nil }
+    return value
+  }
+}
+
+private struct WebWorldCellSourceOptionResponse: Encodable {
+  let id: String
+  let name: String
+  let scope: String
+  let worldID: String?
+
+  enum CodingKeys: String, CodingKey {
+    case id, name, scope
+    case worldID = "world_id"
+  }
+
+  init(_ option: WorldCellSourceOption) {
+    id = option.id
+    name = option.name
+    scope = option.scope.isGeneral ? "general" : "world"
+    worldID = option.scope.worldID
+  }
+}
+
+private struct WebWorldCellSourceOptionsResponse: Encodable {
+  let state: String
+  let worldID: String
+  let sources: [WebWorldCellSourceOptionResponse]
+
+  enum CodingKeys: String, CodingKey {
+    case state
+    case worldID = "world_id"
+    case sources
+  }
+
+  init(worldID: String, options: [WorldCellSourceOption]) {
+    state = "source_options"
+    self.worldID = worldID
+    sources = Array(options.prefix(256)).map(WebWorldCellSourceOptionResponse.init)
+  }
+}
+
+private struct WebWorldCellAddResponse: Encodable {
+  let state: String
+  let worldID: String
+  let sourceID: String
+  let sourceName: String?
+  let sourceScope: String?
+  let x: Int?
+  let y: Int?
+  let willCreateWorldSource: Bool?
+  let objectID: String?
+  let actualX: Int?
+  let actualY: Int?
+
+  enum CodingKeys: String, CodingKey {
+    case state
+    case worldID = "world_id"
+    case sourceID = "source_id"
+    case sourceName = "source_name"
+    case sourceScope = "source_scope"
+    case x, y
+    case willCreateWorldSource = "will_create_world_source"
+    case objectID = "object_id"
+    case actualX = "actual_x"
+    case actualY = "actual_y"
+  }
+
+  static func preview(_ preview: WorldCellAddPreview) -> WebWorldCellAddResponse {
+    WebWorldCellAddResponse(
+      state: "add_preview",
+      worldID: preview.worldID,
+      sourceID: preview.source.id,
+      sourceName: preview.source.name,
+      sourceScope: preview.source.scope.isGeneral ? "general" : "world",
+      x: preview.coordinate.x,
+      y: preview.coordinate.y,
+      willCreateWorldSource: preview.willCreateWorldSource,
+      objectID: nil,
+      actualX: nil,
+      actualY: nil
+    )
+  }
+
+  static func completed(_ deployment: ObjectDeploymentRecord) -> WebWorldCellAddResponse {
+    WebWorldCellAddResponse(
+      state: "added",
+      worldID: deployment.destinationObjectID,
+      sourceID: deployment.snapshot.lineage.inventoryObjectID,
+      sourceName: nil,
+      sourceScope: nil,
+      x: deployment.requestedCoordinate.x,
+      y: deployment.requestedCoordinate.y,
+      willCreateWorldSource: nil,
+      objectID: deployment.snapshot.objectID,
+      actualX: deployment.actualCoordinate.x,
+      actualY: deployment.actualCoordinate.y
+    )
+  }
+}
+
+private struct WebWorldCellErrorResponse: Encodable {
+  let error: String
+  let message: String
+  let secondsRemaining: Int?
+
+  enum CodingKeys: String, CodingKey {
+    case error, message
+    case secondsRemaining = "seconds_remaining"
+  }
+}
+
+private struct WebWorldCellDeleteResponse: Encodable {
+  let state: String
+  let worldID: String?
+  let objectID: String?
+  let inventorySourceID: String?
+  let rootObjectIDs: [String]
+  let affectedObjectIDs: [String]
+  let usingObjectIDs: [String]
+  let listenerObjectIDs: [String]
+  let restockRuleIDs: [String]
+  let notificationIDs: [String]
+  let custodyObjectIDs: [String]
+  let equipmentBindingObjectIDs: [String]
+  let agentBindingIDs: [String]
+  let requiresTwoConfirmations: Bool
+  let affectedObjectCount: Int
+  let custodyObjectCount: Int
+  let agentBindingCount: Int
+  let challengeID: String?
+  let token: String?
+  let issuedAt: Date?
+  let unlocksAt: Date?
+  let expiresAt: Date?
+  let secondsUntilUnlock: Int?
+  let secondsUntilExpiry: Int?
+
+  enum CodingKeys: String, CodingKey {
+    case state
+    case worldID = "world_id"
+    case objectID = "object_id"
+    case inventorySourceID = "inventory_source_id"
+    case rootObjectIDs = "root_object_ids"
+    case affectedObjectIDs = "affected_object_ids"
+    case usingObjectIDs = "using_object_ids"
+    case listenerObjectIDs = "listener_object_ids"
+    case restockRuleIDs = "restock_rule_ids"
+    case notificationIDs = "notification_ids"
+    case custodyObjectIDs = "custody_object_ids"
+    case equipmentBindingObjectIDs = "equipment_binding_object_ids"
+    case agentBindingIDs = "agent_binding_ids"
+    case requiresTwoConfirmations = "requires_two_confirmations"
+    case affectedObjectCount = "affected_object_count"
+    case custodyObjectCount = "custody_object_count"
+    case agentBindingCount = "agent_binding_count"
+    case challengeID = "challenge_id"
+    case token
+    case issuedAt = "issued_at"
+    case unlocksAt = "unlocks_at"
+    case expiresAt = "expires_at"
+    case secondsUntilUnlock = "seconds_until_unlock"
+    case secondsUntilExpiry = "seconds_until_expiry"
+  }
+
+  static func preview(_ preview: WorldCellDeletionPreview) -> WebWorldCellDeleteResponse {
+    make(state: "delete_preview", preview: preview, challenge: nil)
+  }
+
+  static func awaitingFirst(
+    _ challenge: WorldCellDeletionChallenge
+  ) -> WebWorldCellDeleteResponse {
+    make(state: "awaiting_first_confirmation", preview: challenge.preview, challenge: challenge)
+  }
+
+  static func waitingForSecond(
+    _ challenge: WorldCellDeletionChallenge
+  ) -> WebWorldCellDeleteResponse {
+    make(state: "waiting_for_second_confirmation", preview: challenge.preview, challenge: challenge)
+  }
+
+  static func completed(_ result: WorldCellDeletionResult) -> WebWorldCellDeleteResponse {
+    make(state: "completed", preview: result.preview, challenge: nil)
+  }
+
+  static let cancelled = WebWorldCellDeleteResponse(
+    state: "cancelled",
+    worldID: nil,
+    objectID: nil,
+    inventorySourceID: nil,
+    rootObjectIDs: [],
+    affectedObjectIDs: [],
+    usingObjectIDs: [],
+    listenerObjectIDs: [],
+    restockRuleIDs: [],
+    notificationIDs: [],
+    custodyObjectIDs: [],
+    equipmentBindingObjectIDs: [],
+    agentBindingIDs: [],
+    requiresTwoConfirmations: false,
+    affectedObjectCount: 0,
+    custodyObjectCount: 0,
+    agentBindingCount: 0,
+    challengeID: nil,
+    token: nil,
+    issuedAt: nil,
+    unlocksAt: nil,
+    expiresAt: nil,
+    secondsUntilUnlock: nil,
+    secondsUntilExpiry: nil
+  )
+
+  private static func make(
+    state: String,
+    preview: WorldCellDeletionPreview,
+    challenge: WorldCellDeletionChallenge?
+  ) -> WebWorldCellDeleteResponse {
+    let notificationIDs = canonicalIDs(
+      preview.restockNotificationIDs + preview.reportIDs
+    )
+    let now = Date()
+    return WebWorldCellDeleteResponse(
+      state: state,
+      worldID: preview.worldID,
+      objectID: preview.objectID,
+      inventorySourceID: preview.inventoryObjectID,
+      rootObjectIDs: boundedIDs(preview.rootObjectIDs),
+      affectedObjectIDs: boundedIDs(preview.affectedObjectIDs),
+      usingObjectIDs: boundedIDs(preview.usingObjectIDs),
+      listenerObjectIDs: boundedIDs(preview.listenerObjectIDs),
+      restockRuleIDs: boundedIDs(preview.restockRuleIDs),
+      notificationIDs: boundedIDs(notificationIDs),
+      custodyObjectIDs: boundedIDs(preview.custodyObjectIDs),
+      equipmentBindingObjectIDs: boundedIDs(preview.equipmentBindingObjectIDs),
+      agentBindingIDs: boundedIDs(preview.agentBindingIDs),
+      requiresTwoConfirmations: preview.requiresTwoStepConfirmation,
+      affectedObjectCount: preview.affectedObjectIDs.count,
+      custodyObjectCount: preview.custodyObjectIDs.count,
+      agentBindingCount: preview.agentBindingIDs.count,
+      challengeID: challenge?.id,
+      token: challenge?.token,
+      issuedAt: challenge?.issuedAt,
+      unlocksAt: challenge?.unlocksAt,
+      expiresAt: challenge?.expiresAt,
+      secondsUntilUnlock: challenge.map { $0.secondsUntilUnlocked(at: now) },
+      secondsUntilExpiry: challenge.map { $0.secondsUntilExpiry(at: now) }
+    )
+  }
+
+  private static func boundedIDs(_ values: [String]) -> [String] {
+    Array(values.prefix(256))
+  }
+
+  private static func canonicalIDs(_ values: [String]) -> [String] {
+    Array(Set(values)).sorted()
+  }
+}
+
 private struct WebInventoryScopeMoveErrorResponse: Encodable {
   let error: String
   let message: String
@@ -2648,11 +3502,282 @@ private struct StrictJSONDocument {
 }
 
 private struct StrictWorldCreationBody {
-  static func decode(_ data: Data) -> String? {
-    guard let object = StrictJSONPrimitiveObject.decode(data), object.count == 1,
+  let name: String
+  let selection: WebTemplateSelectionRequest
+
+  static func decode(_ data: Data) -> StrictWorldCreationBody? {
+    guard let object = StrictJSONPrimitiveObject.decode(data),
+      Set(object.keys).isSubset(of: [
+        "name", "templateID", "templateVersion", "templateContentHash",
+      ]),
       let value = object["name"], case .string(let name) = value
     else { return nil }
-    return name
+    let templateID: String?
+    if let templateValue = object["templateID"] {
+      switch templateValue {
+      case .string(let value):
+        guard !value.isEmpty, value.count <= 256, !value.contains("\0") else { return nil }
+        templateID = value
+      case .null:
+        templateID = nil
+      case .integer, .boolean:
+        return nil
+      }
+    } else {
+      // Compatibility/noninteractive request with no explicit template stays
+      // Empty. The browser always sends its visible selector value.
+      templateID = nil
+    }
+
+    let version: String?
+    if let versionValue = object["templateVersion"] {
+      guard case .string(let value) = versionValue,
+        isCanonicalSemanticVersion(value)
+      else { return nil }
+      version = value
+    } else {
+      version = nil
+    }
+    let contentHash: String?
+    if let hashValue = object["templateContentHash"] {
+      guard case .string(let value) = hashValue, isContentHash(value) else { return nil }
+      contentHash = value
+    } else {
+      contentHash = nil
+    }
+
+    if templateID == nil {
+      guard version == nil, contentHash == nil else { return nil }
+    }
+    if version == nil {
+      guard contentHash == nil else { return nil }
+    }
+    let selection: WebTemplateSelectionRequest?
+    if templateID == "empty" {
+      guard version == nil, contentHash == nil else { return nil }
+      selection = try? WebTemplateSelectionRequest(templateID: "empty")
+    } else if let templateID {
+      if let version {
+        guard let contentHash else { return nil }
+        selection = try? WebTemplateSelectionRequest(
+          templateID: templateID,
+          version: version,
+          contentHash: contentHash
+        )
+      } else {
+        selection = try? WebTemplateSelectionRequest(templateID: templateID)
+      }
+    } else {
+      selection = try? WebTemplateSelectionRequest(templateID: nil)
+    }
+    guard let selection else { return nil }
+    return StrictWorldCreationBody(name: name, selection: selection)
+  }
+
+  private static func isCanonicalSemanticVersion(_ value: String) -> Bool {
+    let pieces = value.split(separator: ".", omittingEmptySubsequences: false)
+    guard pieces.count == 3, pieces.allSatisfy({ !$0.isEmpty }) else {
+      return false
+    }
+    guard
+      pieces.allSatisfy({ piece in
+        piece.allSatisfy { $0.isNumber }
+          && (piece.count == 1 || piece.first != "0")
+      })
+    else {
+      return false
+    }
+    return pieces.allSatisfy { Int($0) != nil }
+  }
+
+  private static func isContentHash(_ value: String) -> Bool {
+    value.count == 64
+      && value.unicodeScalars.allSatisfy { scalar in
+        ("0"..."9").contains(scalar) || ("a"..."f").contains(scalar)
+      }
+  }
+}
+
+private struct StrictUserTemplateBody {
+  let worldID: String
+  let templateID: String
+  let version: String?
+  let displayName: String
+  let summary: String
+
+  static func decode(_ data: Data) -> StrictUserTemplateBody? {
+    guard let object = StrictJSONPrimitiveObject.decode(data),
+      Set(object.keys).isSubset(of: [
+        "world_id", "template_id", "version", "display_name", "summary",
+      ]),
+      let worldValue = object["world_id"], case .string(let worldID) = worldValue,
+      InventoryIdentity.isValid(worldID), worldID == worldID.lowercased(),
+      let templateValue = object["template_id"], case .string(let templateID) = templateValue,
+      validIdentifier(templateID),
+      let displayValue = object["display_name"], case .string(let displayName) = displayValue,
+      validText(displayName, maximum: 128)
+    else { return nil }
+
+    let version: String?
+    if let versionValue = object["version"] {
+      guard case .string(let value) = versionValue,
+        isCanonicalSemanticVersion(value)
+      else { return nil }
+      version = value
+    } else {
+      version = nil
+    }
+    let summary: String
+    if let summaryValue = object["summary"] {
+      guard case .string(let value) = summaryValue,
+        value.isEmpty || validText(value, maximum: 512)
+      else { return nil }
+      summary = value
+    } else {
+      summary = ""
+    }
+    return StrictUserTemplateBody(
+      worldID: worldID,
+      templateID: templateID,
+      version: version,
+      displayName: displayName,
+      summary: summary
+    )
+  }
+
+  private static func validIdentifier(_ value: String) -> Bool {
+    !value.isEmpty && value.count <= 256
+      && value.unicodeScalars.allSatisfy {
+        !CharacterSet.whitespacesAndNewlines.contains($0) && $0.value != 0
+      }
+  }
+
+  private static func validText(_ value: String, maximum: Int) -> Bool {
+    !value.isEmpty && value.count <= maximum
+      && !value.contains("\0")
+      && !value.contains(where: { $0.isNewline })
+  }
+
+  private static func isCanonicalSemanticVersion(_ value: String) -> Bool {
+    let pieces = value.split(separator: ".", omittingEmptySubsequences: false)
+    guard pieces.count == 3, pieces.allSatisfy({ !$0.isEmpty }) else {
+      return false
+    }
+    guard
+      pieces.allSatisfy({ piece in
+        piece.allSatisfy { $0.isNumber }
+          && (piece.count == 1 || piece.first != "0")
+      })
+    else {
+      return false
+    }
+    return pieces.allSatisfy { Int($0) != nil }
+  }
+}
+
+private struct WebUserTemplateExclusionResponse: Encodable {
+  let objectID: String
+  let reason: String
+  let ancestorObjectID: String?
+
+  enum CodingKeys: String, CodingKey {
+    case objectID = "object_id"
+    case reason
+    case ancestorObjectID = "ancestor_object_id"
+  }
+
+  init(_ exclusion: WorldTemplateExclusion) {
+    objectID = exclusion.objectID.rawValue
+    reason = exclusion.reason.rawValue
+    ancestorObjectID = exclusion.ancestorObjectID?.rawValue
+  }
+}
+
+private struct WebUserTemplateIssueResponse: Encodable {
+  let objectID: String?
+  let code: String
+  let message: String
+
+  enum CodingKeys: String, CodingKey {
+    case objectID = "object_id"
+    case code, message
+  }
+
+  init(_ issue: WorldTemplateCaptureIssue) {
+    objectID = issue.objectID?.rawValue
+    code = String(issue.code.prefix(128))
+    message = String(issue.message.prefix(256))
+  }
+}
+
+private struct WebUserTemplateCaptureResponse: Encodable {
+  let state: String
+  let worldID: String
+  let worldName: String
+  let worldFingerprint: String
+  let templateID: String
+  let version: String
+  let contentHash: String?
+  let displayName: String
+  let summary: String
+  let canCreate: Bool
+  let includedObjectCount: Int
+  let includedSourceCount: Int
+  let excludedObjectCount: Int
+  let exclusions: [WebUserTemplateExclusionResponse]
+  let issues: [WebUserTemplateIssueResponse]
+
+  enum CodingKeys: String, CodingKey {
+    case state
+    case worldID = "world_id"
+    case worldName = "world_name"
+    case worldFingerprint = "world_fingerprint"
+    case templateID = "template_id"
+    case version
+    case contentHash = "content_hash"
+    case displayName = "display_name"
+    case summary
+    case canCreate = "can_create"
+    case includedObjectCount = "included_object_count"
+    case includedSourceCount = "included_source_count"
+    case excludedObjectCount = "excluded_object_count"
+    case exclusions, issues
+  }
+
+  private init(
+    preview: UserWorldTemplateCreationPreview,
+    state: String,
+    contentHash: String?
+  ) {
+    self.state = state
+    worldID = preview.capture.worldID.rawValue
+    worldName = String(preview.capture.worldName.prefix(128))
+    worldFingerprint = String(preview.worldFingerprint.prefix(256))
+    templateID = preview.request.templateID.rawValue
+    version = preview.request.version.description
+    self.contentHash = contentHash
+    displayName = preview.request.displayName
+    summary = preview.request.summary
+    canCreate = preview.capture.canCreate
+    includedObjectCount = max(0, preview.capture.includedObjectCount)
+    includedSourceCount = max(0, preview.capture.includedSourceCount)
+    excludedObjectCount = max(0, preview.capture.excludedObjectCount)
+    exclusions = Array(preview.capture.exclusions.prefix(256)).map(
+      WebUserTemplateExclusionResponse.init
+    )
+    issues = Array(preview.capture.issues.prefix(64)).map(WebUserTemplateIssueResponse.init)
+  }
+
+  init(preview: UserWorldTemplateCreationPreview) {
+    self.init(preview: preview, state: "preview", contentHash: nil)
+  }
+
+  init(result: UserWorldTemplateCreationResult) {
+    self.init(
+      preview: result.preview,
+      state: "created",
+      contentHash: result.record.contentHash.rawValue
+    )
   }
 }
 
@@ -2703,6 +3828,7 @@ private enum StrictJSONPrimitive {
   case string(String)
   case integer(Int)
   case boolean(Bool)
+  case null
 }
 
 private struct StrictJSONPrimitiveObject {
@@ -2754,6 +3880,9 @@ private struct StrictJSONPrimitiveObject {
     }
     if consumeSequence([0x66, 0x61, 0x6C, 0x73, 0x65]) {  // false
       return .boolean(false)
+    }
+    if consumeSequence([0x6E, 0x75, 0x6C, 0x6C]) {  // null
+      return .null
     }
     return jsonInteger().map(StrictJSONPrimitive.integer)
   }
@@ -4267,6 +5396,10 @@ public final class KhorosWebServer: KhorosWebServing, WebResourceDiagnosing, @un
       canonicalRoot: request.canonicalRoot,
       configurationURL: request.configurationURL
     )
+    // A fresh/reset product enters Web with the complete canonical General
+    // catalog. Bootstrap is an explicit application mutation; projections
+    // remain read-only and never seed Inventory as a side effect.
+    try PersistentProductBootstrapService(layout: layout).bootstrap()
     let projection = WorldProjectionService(
       layout: layout,
       defaultWorldSelector: request.worldSelector,

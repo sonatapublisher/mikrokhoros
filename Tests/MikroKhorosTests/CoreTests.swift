@@ -205,11 +205,18 @@ final class CoreTests: XCTestCase {
   }
 
   func testShopReservesConcreteItemUntilPickup() throws {
-    let runtime = try testWorldRuntime()
-    let harness = runtime.harness
-    let agent = try runtime.createAgent(name: "buyer")
-    _ = try runtime.addAgent(agent)
-    let creditService = runtime.creditService
+    // This shop is intentionally an ephemeral compatibility graph. Keep it
+    // on the standalone Harness, whose explicit compatibility mode still
+    // supports the legacy constructors, rather than manufacturing fake
+    // Inventory lineage for a graph that is never persisted.
+    let harness = try Harness()
+    let creditService = try CreditService(
+      worldID: harness.world.hash,
+      authorityState: testTreasuryAuthorityState
+    )
+    try harness.setCreditService(creditService)
+    let agent = try harness.createAgent(name: "buyer")
+    _ = try harness.addAgent(agent)
     try creditService.deposit(
       walletID: agent.wallet.hash,
       amount: try CreditAmount(minorUnits: 1_000),

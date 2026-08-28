@@ -149,11 +149,38 @@ final class WorldTemplateTests: XCTestCase {
       XCTAssertEqual(object.origin, .package)
       XCTAssertEqual(object.lockInfo?.reason, "template_anchor")
       XCTAssertEqual(object.lineage?.worldTemplate?.componentKey, component.componentKey)
+      let componentDefinition = try XCTUnwrap(
+        definition.components.first(where: { $0.key == component.componentKey })
+      )
+      let rootLineage = try XCTUnwrap(object.lineage)
+      var childNodeKeys = Set<String>()
       for childID in component.ownedObjectIDs {
         let child = try XCTUnwrap(fixture.runtime.harness.findObject(childID))
         XCTAssertNotNil(child.lockInfo)
-        XCTAssertEqual(child.lineage, object.lineage)
+        let childLineage = try XCTUnwrap(child.lineage)
+        childNodeKeys.insert(childLineage.definitionNodeKey)
+        XCTAssertTrue(componentDefinition.ownedObjectKeys.contains(childLineage.definitionNodeKey))
+        XCTAssertNotEqual(childLineage.definitionNodeKey, "root")
+        XCTAssertEqual(
+          childLineage,
+          ObjectLineage(
+            packageID: rootLineage.packageID,
+            packageVersion: rootLineage.packageVersion,
+            packageHash: rootLineage.packageHash,
+            inventoryObjectID: rootLineage.inventoryObjectID,
+            inventoryRevision: rootLineage.inventoryRevision,
+            deploymentID: rootLineage.deploymentID,
+            restockRuleID: rootLineage.restockRuleID,
+            worldTemplate: rootLineage.worldTemplate,
+            definitionID: rootLineage.definitionID,
+            definitionNodeKey: childLineage.definitionNodeKey,
+            materializationOperationID: rootLineage.materializationOperationID,
+            materializationReason: rootLineage.materializationReason,
+            provisioning: rootLineage.provisioning
+          )
+        )
       }
+      XCTAssertEqual(childNodeKeys, Set(componentDefinition.ownedObjectKeys))
     }
 
     let stableDocument = fixture.runtime.document
@@ -176,12 +203,22 @@ final class WorldTemplateTests: XCTestCase {
   func testTemplateConflictFailsOrAdaptsWithoutMovingOccupant() throws {
     let fixture = try makeFixture()
     defer { try? FileManager.default.removeItem(at: fixture.root) }
-    let occupant = try AppleObject(name: "occupant")
-    try fixture.runtime.harness.place(
-      occupant,
-      at: DefaultKhorosLayout.library,
-      in: fixture.runtime.harness.world.container
+    let pencilSource = try XCTUnwrap(
+      fixture.inventory.install(data: FirstPartyPackageCatalog.data(named: "pencil"))
+        .inventoryObject
     )
+    _ = try fixture.inventory.grant(
+      id: pencilSource.id,
+      capabilities: pencilSource.requestedCapabilities
+    )
+    let occupantDeployment = try fixture.runtime.deployInventoryObject(
+      pencilSource.id,
+      at: DefaultKhorosLayout.library
+    )
+    let occupant = try XCTUnwrap(
+      fixture.runtime.harness.findObject(occupantDeployment.snapshot.objectID)
+    )
+    XCTAssertEqual(occupant.coordinate, DefaultKhorosLayout.library)
     let service = WorldTemplateService()
     let blocked = try service.preflight(
       templateID: "default-khoros",
@@ -471,7 +508,11 @@ final class WorldTemplateTests: XCTestCase {
     XCTAssertEqual(rejected, 1)
     XCTAssertEqual(io.readCount, 0)
     XCTAssertFalse(FileManager.default.fileExists(atPath: WorldCatalogStore.defaultURL.path))
-    XCTAssertFalse(FileManager.default.fileExists(atPath: InventoryStore.defaultURL.path))
+    // Runtime startup bootstraps the canonical General source catalog before
+    // dispatching a command.  A rejected template approval must not create a
+    // World, but it must still leave the reusable built-in Inventory sources
+    // available for the next command.
+    XCTAssertTrue(FileManager.default.fileExists(atPath: InventoryStore.defaultURL.path))
 
     let approved = await CommandExecutor.execute(
       arguments: [
@@ -527,7 +568,10 @@ final class WorldTemplateTests: XCTestCase {
     XCTAssertEqual(exitCode, 1)
     XCTAssertEqual(try Data(contentsOf: worldURL), before)
     XCTAssertFalse(FileManager.default.fileExists(atPath: ConfigurationStore.defaultURL.path))
-    XCTAssertFalse(FileManager.default.fileExists(atPath: InventoryStore.defaultURL.path))
+    // Bootstrap runs before init's placement preflight, so the failed init
+    // preserves the canonical General catalog while rolling back the World,
+    // agent, and configuration mutations owned by init itself.
+    XCTAssertTrue(FileManager.default.fileExists(atPath: InventoryStore.defaultURL.path))
     XCTAssertFalse(FileManager.default.fileExists(atPath: AgentStore.defaultURL.path))
   }
 
@@ -540,6 +584,7 @@ final class WorldTemplateTests: XCTestCase {
       "mikrokhoros-world-template-tests-\(UUID().uuidString)",
       isDirectory: true
     )
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     let inventory = try InventoryStore(
       url: root.appendingPathComponent("inventory.json"),
       packageDirectory: root.appendingPathComponent("packages", isDirectory: true),

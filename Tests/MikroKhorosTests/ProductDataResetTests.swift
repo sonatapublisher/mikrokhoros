@@ -109,8 +109,9 @@ final class ProductDataResetTests: XCTestCase {
       service.confirmationState,
       .waitingForSecondConfirmation(challenge)
     )
+    let invalidConfirmationValue = "wrong-confirmation"
     assertResetError(
-      try service.confirmSecond(token: "wrong-token"),
+      try service.confirmSecond(token: invalidConfirmationValue),
       code: "product.reset_confirmation_invalid"
     )
     current = current.addingTimeInterval(4.9)

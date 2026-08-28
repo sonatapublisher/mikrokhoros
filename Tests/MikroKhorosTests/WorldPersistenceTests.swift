@@ -68,6 +68,27 @@ final class WorldPersistenceTests: XCTestCase {
     )
   }
 
+  func testFixedBackpackAttachmentCannotUseWorldObjectMove() throws {
+    let runtime = try testWorldRuntime()
+    let agent = try runtime.createAgent(name: "fixed-backpack")
+    _ = try runtime.addAgent(agent, at: Coordinate(x: 2, y: 2))
+
+    XCTAssertThrowsError(
+      try runtime.moveWorldObject(
+        objectID: agent.backpack.hash,
+        to: "world",
+        at: Coordinate(x: 8, y: 8)
+      )
+    ) { error in
+      XCTAssertEqual(
+        (error as? MikroKhorosError)?.issue.code,
+        "object.fixed_agent_attachment"
+      )
+    }
+    XCTAssertNil(agent.backpack.parentSpace)
+    XCTAssertTrue(runtime.harness.objects.contains { $0 === agent.backpack })
+  }
+
   func testUnreadMessageAndAttachProfileTriggerSurviveRestart() throws {
     let url = temporaryWorldURL()
     defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
@@ -348,7 +369,9 @@ final class WorldPersistenceTests: XCTestCase {
         with: JSONEncoder().encode(WorldDocument())
       ) as? [String: Any]
     )
-    encoded["schemaVersion"] = WorldDocument.currentSchemaVersion - 2
+    // Schemas 7 and 8 are accepted as migration inputs; use an older
+    // unsupported version for the fail-closed assertion.
+    encoded["schemaVersion"] = WorldDocument.currentSchemaVersion - 3
     try JSONSerialization.data(withJSONObject: encoded, options: [.sortedKeys]).write(
       to: url,
       options: .atomic
@@ -357,7 +380,7 @@ final class WorldPersistenceTests: XCTestCase {
       XCTAssertEqual((error as? MikroKhorosError)?.issue.code, "world.persistence_failed")
       XCTAssertEqual(
         (error as? MikroKhorosError)?.issue.message,
-        "unsupported world schema version found 6; required 8"
+        "unsupported world schema version found 6; required 9"
       )
     }
   }

@@ -41,8 +41,9 @@ khoros init
 khoros web
 ```
 
-`khoros init` creates the complete `default-khoros@1.1.0` setup and one unprofiled
-agent without external model configuration. `khoros web` prints the exact local
+`khoros init` seeds General with every public built-in source exactly once, creates
+the complete `default-khoros@1.1.0` setup, and adds one unprofiled agent without
+external model configuration. `khoros web` prints the exact local
 endpoint for the native browser interface. Windows setup is covered in the
 [installation instructions](#install-khoros), and the
 [first-world tour](docs/tours/01-first-world.md) continues from initialization.
@@ -96,12 +97,22 @@ Inventory General
   reusable object sources and shared Config
        ├─────────────── duplicate/install into World A
        └─────────────── duplicate/install into World B
-World Using (one record per world)
+World Using (one record per exact World object)
   world-local use, such as stock, price, and restock settings
                          ↓ runtime deployment
 Concrete world instance
   the exact object an agent can observe and use
 ```
+
+The runtime keeps five distinct identities in one object chain: an immutable
+`ObjectDefinition` graph, a human-managed `InventorySource`, a materialization
+operation, an exact `ObjectInstance`, and its current `ObjectLocation`. Using
+state belongs to the exact World instance. Every concrete instance can be
+resolved back to its source, verified definition artifact, stable definition
+node, and materialization record; location is derived from the current World
+graph and custody state. An agent is an actor with custody, not a second object
+ontology. `WorldSpace` is the World host space, while a container is an ordinary
+object that may own a local space.
 
 An object is developed once against the Object SDK. Its declared fields, typed
 controls, actions, views, navigation, and result shapes are the same contract for
@@ -111,8 +122,9 @@ renderer. The implementation artifact may be content-addressed internally, but
 `khoros inventory install <object-source>` adds an object source to Inventory.
 
 Inventory has two human-facing scopes. **General** contains reusable sources and
-their shared Config. A World inventory scope can contain a source moved there or a
-World duplicate made from General. A new duplicate initially reuses General values
+their shared Config. A World inventory scope can contain a source moved there, a
+World duplicate made from General, or a source created directly in that World. A
+new duplicate initially reuses General values
 field by field; changing a field in that World creates an override for that World
 only. Fields that have never been overridden continue to follow the latest General
 value, and the interactive form offers **Keep current value** and **Use from General**
@@ -121,12 +133,15 @@ but **fork** is an internal lineage term, not the human operation. Moving an obj
 between General and a World is a move of the source record, not a second installation;
 dependent World sources are handled before the move.
 
-Config is only the object’s human settings. **Using** is how that object is used in
-one selected World and is stored at World level, not in Inventory General. A World
-installation exposes one root object Using surface by default; package-owned
-children, agent equipment, and concrete merchandise are runtime details rather than
-additional installed roots. The exact concrete instance is world state used by an
-agent; it is not an Inventory source or a human ownership claim.
+Config is only the object source’s human settings and is edited in Inventory.
+**Using** is how an exact installed object is used in one selected World and is
+stored at World level, not in Inventory General. Inventory shows sources; the
+World object index and `world object list` show every exact concrete instance,
+including placed, nested, held, and attached instances. A definition’s owned
+children remain part of its composition rather than becoming fake General cards,
+but they are still visible through the exact World object index when materialized.
+An instance is world state used by an agent; it is not an Inventory source or a
+human ownership claim.
 
 ### Marketplace Using
 
@@ -150,6 +165,14 @@ Spatial structure expresses locality, possession, containment, shared resources,
 access. Nested containers and material occupancy make those relationships visible to
 agents and enforceable by the runtime.
 
+An agent’s Backpack is a fixed attachment, not a movable World object. The General
+source exists for agent lifecycle provisioning only: a human cannot install or
+restock a Backpack as an ordinary World instance. It cannot be dropped, moved, or
+deleted, and template capture excludes the Backpack and all objects still beneath
+an agent-custodied Backpack. `backpack open|close` only navigates the active local
+Backpack space; `pickup`, `drop`, and relocation apply only to ordinary objects in
+the agent’s holding/space rules.
+
 <img src="https://github.com/sonatapublisher/mikrokhoros/raw/refs/heads/main/assets/mikrokhoros-amphitheatre.png" alt="Concept illustration of an amphitheater showing distinct audience, stage, and arena spaces." width="100%" />
 
 *Objects, places, and access boundaries make an agent’s current situation legible.*
@@ -163,16 +186,17 @@ capabilities, possession, placement, locks, permissions, persistence, and effect
 replay.
 
 `khoros web` serves mikrokhoros Web from the same native executable and
-canonical product data. Its single custom app menu contains World, Agent Manager,
-Inventory, and Templates; Settings remains fixed in the sidebar footer, and Help is
-a searchable command reference. Implementation packages are retained behind these
+canonical product data. Its single custom app-view dropdown contains World, Agent
+Manager, Inventory, and Templates; Settings remains fixed in the sidebar footer,
+and Help is a searchable command reference. The World selector is a second
+dropdown in World view. Implementation packages are retained behind these
 surfaces, not exposed as a separate human navigation area. World alone owns
 persistent world selection. An exact target is collected inside an action everywhere
 else.
 
 Each web view is a deliberately designed, typed projection of its domain:
 Agent Manager is the identity and assignment catalog; Inventory is the General and
-per-World source tree; Templates is the trusted template catalog; and Settings
+per-World source tree; Templates is the Built-in/My templates catalog; and Settings
 groups product configuration and diagnostics. The capability catalog remains
 execution and Help infrastructure. It binds named contextual controls to the native
 in-process command engine. Domain views define browser navigation. Only an Inventory
@@ -251,12 +275,14 @@ General/per-World scope, duplicate provenance, readiness, and human Config metad
 Implementation identity, runtime, retention, and content hashes remain internal
 metadata. The install field is labelled **Trusted object source** and accepts only an
 exact built-in source such as `builtin:paper` or an HTTPS URL; every redirect must
-remain within the same HTTPS, host, and no-user-information policy. Templates
-present every root and owned object with internal implementation provenance and
-requested parent-space coordinate. A template declaration uses the neutral Phosphor Cube;
-canonical mikrokhoros identity appears only after an object exists. World-dependent
-template actions collect their exact target inside the action, and Create World is
-an overflow action.
+remain within the same HTTPS, host, and no-user-information policy. Templates are
+grouped for humans as **Built-in** and **My templates**. The page has a clear
+**Create new template** action; “Trusted templates” is internal security metadata,
+not a primary navigation label. Each template presents its root and owned objects
+with definition provenance and requested parent-space coordinates. A template
+declaration uses the neutral Phosphor Cube; canonical mikrokhoros identity appears
+only after an object exists. World-dependent template actions collect their exact
+target inside the action.
 
 Private World inspection is an explicit local reveal. A World export is a sensitive
 download that can contain the journal, durable records, object private state, and opaque
@@ -279,6 +305,13 @@ declared type, title, body, and structured payload. Notifications are the concis
 human entry point for exact-world events; they are not agent broadcasts, agent
 messages, or authority.
 
+Messenger is an ordinary built-in source and an exact per-agent instance, not a
+special global command. Its shared SDK contract gives the human a three-region
+surface—agent/object context, thread navigation, and chat/composer—and gives the
+agent only the capability allowed by the exact Messenger instance’s current
+custody. Pinning the instance keeps the human surface addressable even when the
+instance changes location.
+
 ## Available today
 
 - Persistent sparse worlds with nested containers, material occupancy, structural
@@ -297,9 +330,10 @@ messages, or authority.
 - Direct, shell-free coding-CLI execution through a 27-adapter runtime registry,
   bounded probes and stream parsers, adapter-owned tool loops, and native sessions
   for the adapters that support them.
-- Bare worlds by default and the trusted `default-khoros@1.1.0` template, which
+- Explicit Empty worlds and the built-in `default-khoros@1.1.0` template, which
   composes Athena, Objective Board, Library, Warehouse, and Marketplace from five
-  independent Inventory sources. Persisted `default-khoros@1.0.0` worlds retain
+  independent Inventory sources; Web Create World defaults to that template.
+  Persisted `default-khoros@1.0.0` worlds retain
   their exact legacy artifact and receive only the trusted Marketplace Using overlay;
   a missing legacy artifact fails with `world_template.migration_artifact_missing`.
 - mikrokhoros Web with World, Agent Manager, Inventory, Templates, fixed Settings,
@@ -307,12 +341,14 @@ messages, or authority.
   explicit confirmations, write-only credentials, private viewers, downloads, and
   cancellable human-notification following through the shared in-process command engine.
 - A World page with exact world and container routes, a stable collapsible
-  active-agent roster, root-level world Using objects, notifications, click-open inspection for occupied
-  and empty cells, consumed empty-cell dismissal while an object menu is open, local
-  pins, generic structured object interfaces, exact existing-agent entry for
-  user-owned identities, bare-world creation from the persistent World picker, and
-  the bounded World command console with catalog-derived completion, syntax styling,
-  inert in-memory output, and exact-world object movement.
+  active-agent roster, an all-concrete-object index, notifications, click-open
+  inspection for occupied and empty cells, `Add object…` on empty cells, exact
+  object rows and `Delete object` on occupied cells, consumed empty-cell dismissal
+  while an object menu is open, universal exact-object pins, generic structured
+  object interfaces, exact existing-agent entry for user identities, bare-world
+  creation from the persistent World picker, and the bounded World command console
+  with catalog-derived completion, syntax styling, inert in-memory output, and
+  exact-world object movement.
 
 ## Current scope
 
@@ -334,15 +370,19 @@ compatibility tombstones or aliases; they are absent from Help, autocomplete, an
 Web discovery.
 
 `default-khoros@1.1.0` resolves facilities from exact template lineage, and agent
-equipment follows its own lifecycle. The catalog retains the exact
+equipment follows the same source/materializer lineage while remaining an agent
+attachment/custody concern. The catalog retains the exact
 `default-khoros@1.0.0` definition and Marketplace 1.0.0 artifact for persisted
 worlds; the overlay never replaces the old package bytes or creates a second
 facility.
 
-World schema 8, AgentStore schema 3, and administrative snapshot schema 2 define
-the current persistence line. World schema 7 is upgraded transactionally to schema
-8 by adding an empty provider-continuation map; older Coin, single-hand, and other
-legacy files remain unsupported.
+Inventory schema 5, World schema 9, AgentStore schema 3, and administrative
+snapshot schema 2 define the current persistence line. Inventory schema 4 and
+World schema 8 are migrated transactionally under the product lock: source records
+gain the unified definition/source metadata and inheritance state, while legacy
+concrete objects gain verified source, definition-node, location, and
+materialization lineage without changing their IDs or custody. Older Coin,
+single-hand, and unrelated legacy files remain unsupported.
 
 ## Reset product data
 
@@ -357,9 +397,10 @@ product root is configured). Interactive use shows the root and entry count, ask
 for a first confirmation, waits about five seconds, then asks for a second
 confirmation. Non-interactive use requires both `--delete-data` and
 `--confirm-delete-data`. After a successful reset, mikrokhoros recreates the empty
-first-run state and can continue running; it does not silently recreate a default
-world. The same two-step flow is available from Web Settings, including the visible
-countdown and cancellation before deletion.
+product root and immediately runs the idempotent first-run bootstrap: General
+contains every public built-in source exactly once, while no World is silently
+created. The same two-step flow is available from Web Settings, including the
+visible countdown and cancellation before deletion.
 
 Planned layers include the Hall, cross-world networking, and network or blockchain
 settlement. See the
@@ -400,8 +441,11 @@ forwarded Host values, proxies, and exposed/forwarded listeners are rejected.
 The host remains attached to the command; stop it with Ctrl-C and wait for the command
 to exit before starting it again. A graceful stop closes the listener and drains
 bounded in-flight work; it does not open a browser automatically. When no world exists,
-open the custom World menu and choose `Create new world`; the committed bare world
-becomes current and opens at its exact route.
+open the custom World menu and choose `Create new world`; the dialog offers a template
+selector whose default is `default-khoros@1.1.0` and whose explicit `Empty` choice
+creates a bare world. The committed world becomes current and opens at its exact
+route. A request with no template selection remains the compatibility Empty behavior
+for scripts and APIs.
 If an exact port is occupied, mikrokhoros does not silently move: a known
 mikrokhoros Web listener is reported as an existing local service, and an unknown
 local listener directs you to choose `--port` or `--available-port`. The listener
@@ -431,7 +475,9 @@ data.
 | Windows with Swift 6.1+ | Supported |
 
 `Package.swift` declares the macOS minimum. SwiftPM does not express Linux or
-Windows OS versions. GitHub Actions builds and tests the supported platform matrix.
+Windows OS versions. The platform table describes the intended support matrix;
+platform-specific CI is the authority for those targets, and a local macOS run
+must not be read as Linux or Windows verification.
 
 ## Install khoros
 

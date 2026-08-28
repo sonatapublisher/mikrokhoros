@@ -7,16 +7,28 @@ runtime and the capabilities available in the current source tree.
 
 ### Human object surfaces and World Using
 
+- The runtime now presents one object chain: immutable definition graph, human
+  Inventory source, materialization operation, exact World instance, and current
+  location. Inventory lists sources and Config; the World object index and
+  `world object list` list every concrete instance, including placed, nested,
+  held, attached, owned-child, and Marketplace-stock instances. A concrete
+  instance is not an Inventory source or an automatic human-ownership claim.
 - The human object model is now organized as Inventory General plus per-World
   sources. General holds shared Config; a World duplicate inherits each field until
   that World overrides it, and **Use from General** resumes inheritance. Using is
   World-local and is not an Inventory tab. The same Object SDK schema supplies
   typed fields, autocomplete/current-value choices, actions, views, navigation, and
   results to both the interactive CLI and Web.
-- `world object list` presents installed root Using surfaces by default. Package
-  children, agent equipment, and concrete Marketplace stock remain exact runtime
-  details rather than additional installed roots. Package records remain internal
-  implementation metadata; `inventory install` accepts an object source.
+- The agent Backpack is a fixed attachment created by agent lifecycle provisioning.
+  It is never a human-installed or restocked World instance and cannot be dropped,
+  moved, or deleted. `backpack open|close` only navigates its active local space;
+  ordinary contents remain independent exact objects and follow normal custody and
+  relocation rules. Backpack and its agent-custodied contents are excluded from
+  user-template capture.
+- Empty World cells offer `Add object…`, while occupied cells list exact instances
+  with contextual Open, Pin/Unpin, and `Delete object` actions. General selection
+  atomically duplicates/installs the source into the World; the human is not asked
+  for a redundant confirmation. The universal pin points to the exact instance ID.
 - Marketplace starts with an empty Merchant stock. World Using stock entries define
   price, target stock (the replenishment level), and total cap (the lifetime number
   of concrete instances). Initial fill and purchase-triggered deficits are bounded
@@ -26,6 +38,10 @@ runtime and the capabilities available in the current source tree.
   `default-khoros@1.0.0` applications keep their exact legacy template and hidden
   Marketplace artifact; the trusted current Using surface is exposed through a
   canonical overlay without changing facility IDs or installing a second facility.
+  The legacy template hash is
+  `49b2abe3c8bd7337cfcd3c4593495a3c8115a87cab3122b227db9984e3b87adc` and the
+  Marketplace 1.0 artifact hash is
+  `7a0109fc0c7a207c113f0edc13693b16fd08f617e55791602c2472d5ef14c8d5`.
   Missing or altered legacy bytes fail with `world_template.migration_artifact_missing`.
 - The canonical human event vocabulary is `world notifications list|show|follow`.
   Direct Library, Merchant, Messenger, package, and inventory-restock command
@@ -41,6 +57,10 @@ runtime and the capabilities available in the current source tree.
   delay, and second confirmation. Non-interactive CLI callers must also provide
   `--confirm-delete-data`; successful reset recreates the empty first-run state and
   continues without silently creating a default World.
+- Templates are presented as **Built-in** and **My templates**, with a visible
+  **Create new template** action. Create World exposes an explicit template
+  selector; Web defaults it to `default-khoros`, while `Empty` remains available
+  and omitted selections retain the compatibility Empty behavior.
 
 ### AI provider core
 
@@ -70,9 +90,11 @@ runtime and the capabilities available in the current source tree.
 
 ### Provider persistence and safety
 
-- World schema 8 stores bounded provider continuations by exact agent ID. Schema 7
-  worlds migrate under the product lock and recoverable transaction with all prior
-  agent, journal, history, credit, and operation state preserved.
+- Inventory schema 5 and World schema 9 store source/definition lineage, exact
+  concrete locations, World-local Using, and bounded provider continuations by
+  exact agent ID. Inventory schema 4 and World schema 8 migrate under the product
+  lock and recoverable transaction with all prior agent, journal, history, credit,
+  and operation state preserved.
 - Accepted continuation, model history, and action journal state are saved together.
   Provider/protocol failure, rejected output, failed actions, profile or working-
   directory changes, profile clearing, and concrete-world removal invalidate the
@@ -130,8 +152,12 @@ runtime and the capabilities available in the current source tree.
 - Explicit observation, bounded actions, real preconditions, validated state
   transitions, and recoverable consequences for AI agents.
 - User-global agents with explicit world assignment and replaceable AI profiles.
-- Bare worlds by default and the trusted `default-khoros` template, composed from
-  five canonical Inventory sources.
+- Bare worlds can be created explicitly; Web’s Create World dialog defaults to the
+  built-in `default-khoros` template, composed from five facility sources, while
+  `Empty` creates a bare World. General is idempotently seeded with every public
+  built-in source, including Backpack, Wallet, Eye, Scratchpad, Messenger, and
+  Calculator for agent lifecycle provisioning. Backpack itself remains a fixed
+  attachment rather than a human World instance.
 - Native Wallet, Messenger, Objective Board, Scratchpad, calculator, Eye, and
   workspace objects, with four holdings for agent equipment.
 - Signed local credit records for resource, property, and custody interactions
@@ -140,8 +166,7 @@ runtime and the capabilities available in the current source tree.
 ### Object SDK and services
 
 - Declarative Object SDK implementations, one typed Config/Using schema, capability
-  grants, internal Inventory folders, General/World duplicates and fork provenance,
-  and host bridges. Implementation
+  grants, General/World sources with duplicate provenance, and host bridges. Implementation
   packages remain internal runtime artifacts.
 - Independent deployments with captured implementation content, configuration,
   state, durability, locks, identities, and replayable lineage.
@@ -171,4 +196,6 @@ runtime and the capabilities available in the current source tree.
 - Persistent data uses versioned formats with recoverable product transactions.
 - Apache-2.0 licensing with third-party dependency, font, and icon attribution
   recorded in [`NOTICE`](NOTICE).
-- The supported platform matrix and release checks cover macOS, Linux, and Windows.
+- The documented platform matrix targets macOS, Linux, and Windows; platform-specific
+  CI is the authority for those targets, and a local macOS run is not a Linux or
+  Windows verification claim.

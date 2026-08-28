@@ -54,6 +54,18 @@ public struct LineEditorSuggestion: Equatable, Sendable {
 
   public var displayValue: String { displayLabel ?? acceptedValue }
 
+  /// Human-facing text for the suggestion palette.
+  ///
+  /// Semantic choices carry their current value in `summary`, but that value
+  /// is part of the label rather than a second, visually unrelated column.
+  /// Keeping this presentation concern separate from `displayValue` leaves
+  /// the latter as the stable label used by callers that need to match or
+  /// translate ordinary completions.
+  public var presentationValue: String {
+    guard action != nil, let summary, !summary.isEmpty else { return displayValue }
+    return "\(displayValue) (\(summary))"
+  }
+
   public static func keepCurrent(
     _ currentValue: String? = nil,
     secret: Bool = false
@@ -247,7 +259,10 @@ public struct LineEditorState: Equatable, Sendable {
       replace(with: suggestion.acceptedValue)
       return
     }
-    characters = Array(suggestion.displayValue)
+    // The accepted action remains the opaque token below; the visible
+    // preview is display-only and must not allow a persisted value to inject
+    // terminal control characters into the input buffer or scrollback.
+    characters = Array(TerminalText.escapedUntrusted(suggestion.presentationValue))
     cursor = characters.count
     selectedSuggestion = -1
     suggestionSelectionActive = true
@@ -565,8 +580,13 @@ public final class LineEditor {
     let visibleSuggestions = paletteVisible ? suggestions : []
     for (index, suggestion) in visibleSuggestions.prefix(maximumRows).enumerated() {
       let marker = index == state.selectedSuggestion ? (unicodeEnabled ? "›" : ">") : " "
-      let value = TerminalText.escapedUntrusted(suggestion.displayValue)
-      let summary = suggestion.summary.map(TerminalText.escapedUntrusted)
+      let value = TerminalText.escapedUntrusted(suggestion.presentationValue)
+      // Semantic actions render the current value inside their label above.
+      // Do not append it a second time as the ordinary completion summary.
+      let summary =
+        suggestion.action == nil
+        ? suggestion.summary.map(TerminalText.escapedUntrusted)
+        : nil
       let separator = unicodeEnabled ? " — " : " - "
       let plain = "  \(marker) \(value)" + (summary.map { separator + $0 } ?? "")
       let fitted = TerminalCellWidth.ellipsized(plain, fitting: columns, marker: ellipsis)

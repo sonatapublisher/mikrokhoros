@@ -51,8 +51,52 @@ class PublicSurfaceTests(unittest.TestCase):
         self.assertIsNotNone(CHECK.PRODUCT_CASE.search(CHECK.normalized(compatibility)))
 
     def test_technical_module_paths_are_not_public_brand_claims(self) -> None:
-        text = "Keep Sources/" + PRODUCT_TOKEN + "CLIKit as the technical Swift target."
-        self.assertIsNone(CHECK.PRODUCT_CASE.search(CHECK.public_text_for_case_check(text)))
+        suffixes = (
+            "Application",
+            "Artifacts",
+            "CLIKit",
+            "Domain",
+            "Inventory",
+            "ObjectSDK",
+            "Persistence",
+            "Presentation",
+            "Services",
+            "Templates",
+            "Tests",
+            "Web",
+            "World",
+        )
+        for suffix in suffixes:
+            with self.subTest(suffix=suffix):
+                path = (
+                    "Keep Sources/"
+                    + PRODUCT_TOKEN
+                    + suffix
+                    + "/Thing.swift as the technical Swift target."
+                )
+                self.assertIsNone(
+                    CHECK.PRODUCT_CASE.search(CHECK.public_text_for_case_check(path))
+                )
+                identifier = "The Swift target is " + PRODUCT_TOKEN + suffix + "."
+                self.assertIsNone(
+                    CHECK.PRODUCT_CASE.search(CHECK.public_text_for_case_check(identifier))
+                )
+
+        ordinary_prose = "The product name remains " + PRODUCT_TOKEN + "."
+        self.assertIsNotNone(
+            CHECK.PRODUCT_CASE.search(CHECK.public_text_for_case_check(ordinary_prose))
+        )
+        technical_comment = "legacy " + PRODUCT_TOKEN + " document types"
+        self.assertIsNone(
+            CHECK.PRODUCT_CASE.search(
+                CHECK.public_text_for_case_check(
+                    technical_comment, "Sources/MikroKhorosPersistence/SchemaMigration.swift"
+                )
+            )
+        )
+        self.assertIsNotNone(
+            CHECK.PRODUCT_CASE.search(CHECK.public_text_for_case_check(technical_comment))
+        )
 
     def test_forbidden_categories_have_deterministic_patterns(self) -> None:
         samples = {

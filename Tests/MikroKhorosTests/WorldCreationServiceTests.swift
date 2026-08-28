@@ -168,7 +168,7 @@ final class WorldCreationServiceTests: XCTestCase {
       maximumBytes: configuration.runtime.maximumWorldBytes
     )
     XCTAssertEqual(document.schemaVersion, WorldDocument.currentSchemaVersion)
-    XCTAssertEqual(document.schemaVersion, 8)
+    XCTAssertEqual(document.schemaVersion, 9)
     XCTAssertEqual(document.worldID, result.id)
     XCTAssertEqual(document.worldName, name)
     XCTAssertTrue(document.agents.isEmpty)
@@ -180,8 +180,11 @@ final class WorldCreationServiceTests: XCTestCase {
     XCTAssertEqual(document.credit?.worldID, result.id)
 
     let inventory = try inventory(for: data.layout)
-    XCTAssertTrue(inventory.document.packages.isEmpty)
-    XCTAssertTrue(inventory.document.objects.isEmpty)
+    XCTAssertEqual(
+      Set(inventory.generalObjects().map(\.packageID)),
+      Set(FirstPartyPackageID.all)
+    )
+    XCTAssertEqual(inventory.generalObjects().count, FirstPartyPackageID.all.count)
     XCTAssertEqual(
       inventory.document.worldReferences,
       [result.id: WorldArtifactReferences.empty]
@@ -208,7 +211,7 @@ final class WorldCreationServiceTests: XCTestCase {
     XCTAssertTrue(snapshot.primaryAgents.isEmpty)
     XCTAssertTrue(snapshot.otherAgents.isEmpty)
     XCTAssertTrue(snapshot.objects.isEmpty)
-    XCTAssertEqual(snapshot.inventoryObjectCount, 0)
+    XCTAssertEqual(snapshot.inventoryObjectCount, FirstPartyPackageID.all.count)
 
     let worldFiles = try FileManager.default.contentsOfDirectory(
       at: data.layout.worldsDirectoryURL,
@@ -220,6 +223,35 @@ final class WorldCreationServiceTests: XCTestCase {
       Set([data.layout.catalogURL.standardizedFileURL.path, worldURL.standardizedFileURL.path])
     )
     try assertNoUnexpectedGlobalWrites(before: globalBefore)
+  }
+
+  func testExplicitDefaultKhorosSelectionIsAppliedInsideWorldCreation() throws {
+    let data = fixture()
+    defer { try? FileManager.default.removeItem(at: data.root) }
+
+    let result = try data.service.createWorld(
+      name: "Templated World",
+      templateID: "default-khoros"
+    )
+    XCTAssertEqual(result.templateID, "default-khoros")
+
+    let configuration = try configuration(for: data.layout)
+    let document = try WorldStore.load(
+      from: data.layout.worldURL(for: result.id),
+      maximumBytes: configuration.runtime.maximumWorldBytes
+    )
+    XCTAssertEqual(document.templateApplications.count, 1)
+    XCTAssertEqual(document.templateApplications.first?.templateID, "default-khoros")
+    let inventory = try inventory(for: data.layout)
+    XCTAssertEqual(
+      Set(inventory.generalObjects().map(\.packageID)),
+      Set(FirstPartyPackageID.all)
+    )
+    let installedSources = try inventory.worldObjects(worldID: result.id)
+    XCTAssertFalse(
+      installedSources.isEmpty,
+      "template application must materialize from World-bound sources"
+    )
   }
 
   func testRepeatedDisplayNameCreationPreservesTheFirstWorldAndTreasuryAuthority() throws {

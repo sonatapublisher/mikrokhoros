@@ -44,6 +44,7 @@ public final class ScratchpadObject: MikroObject {
     name: String = "scratchpad",
     text: String = "",
     origin: ObjectOrigin = .genesis,
+    lineage: ObjectLineage? = nil,
     hash: String? = nil
   ) throws {
     guard text.count <= Self.maximumCharacters else {
@@ -55,6 +56,7 @@ public final class ScratchpadObject: MikroObject {
       name: name,
       summary: "Private persistent text for the carrying agent.",
       origin: origin,
+      lineage: lineage,
       hash: hash
     )
     try registerFunction(name: "read", summary: "Read the complete note.") {
@@ -275,6 +277,7 @@ public final class CalculatorObject: MikroObject {
   public init(
     name: String = "calculator",
     origin: ObjectOrigin = .genesis,
+    lineage: ObjectLineage? = nil,
     hash: String? = nil
   ) throws {
     try super.init(
@@ -282,6 +285,7 @@ public final class CalculatorObject: MikroObject {
       name: name,
       summary: "A small arithmetic calculator with no code execution.",
       origin: origin,
+      lineage: lineage,
       hash: hash
     )
     try registerFunction(
@@ -310,6 +314,8 @@ public final class EyeObject: MikroObject {
   public init(
     name: String = "Eye",
     durability: Int? = nil,
+    origin: ObjectOrigin = .genesis,
+    lineage: ObjectLineage? = nil,
     hash: String? = nil
   ) throws {
     try super.init(
@@ -318,7 +324,8 @@ public final class EyeObject: MikroObject {
       summary: "A handheld object for seeing the nearby 5-by-5 world.",
       publicData: ["view_width": .number(5), "view_height": .number(5)],
       durability: durability,
-      origin: .genesis,
+      origin: origin,
+      lineage: lineage,
       hash: hash
     )
     try registerFunction(
@@ -452,6 +459,7 @@ public final class MessengerObject: MikroObject, BroadcastSource {
     messages: [MessengerMessage] = [],
     readReceipts: [MessengerReadReceipt] = [],
     origin: ObjectOrigin = .genesis,
+    lineage: ObjectLineage? = nil,
     hash: String? = nil
   ) throws {
     self.threads = threads.isEmpty ? [MessengerThread(id: "#1", title: "Messages")] : threads
@@ -463,6 +471,7 @@ public final class MessengerObject: MikroObject, BroadcastSource {
       summary: "A persistent messenger application with threads and read receipts.",
       publicData: ["broadcastable": .bool(true), "preview_limit": .number(255)],
       origin: origin,
+      lineage: lineage,
       hash: hash
     )
     try registerFunction(name: "threads", summary: "List persistent chat threads.") {
@@ -780,6 +789,8 @@ public final class WalletObject: MikroObject, BroadcastSource {
 
   public init(
     name: String = "wallet",
+    origin: ObjectOrigin = .genesis,
+    lineage: ObjectLineage? = nil,
     hash: String? = nil
   ) throws {
     try super.init(
@@ -787,7 +798,8 @@ public final class WalletObject: MikroObject, BroadcastSource {
       name: name,
       summary: "A native signed credit account bound to one agent backpack.",
       publicData: ["currency": .string("credit")],
-      origin: .genesis,
+      origin: origin,
+      lineage: lineage,
       hash: hash,
       allowReservedNativeType: true
     )
@@ -1458,28 +1470,52 @@ public func createBackpack(
   scratchpadHash: String? = nil,
   messengerHash: String? = nil,
   calculatorHash: String? = nil,
-  walletHash: String? = nil
+  walletHash: String? = nil,
+  origin: ObjectOrigin = .genesis,
+  backpackLineage: ObjectLineage? = nil,
+  scratchpadLineage: ObjectLineage? = nil,
+  messengerLineage: ObjectLineage? = nil,
+  calculatorLineage: ObjectLineage? = nil,
+  walletLineage: ObjectLineage? = nil
 ) throws -> MikroObject {
   let backpack = try MikroObject(
     typeName: "backpack.object",
     name: "backpack",
     summary: "An attached infinite container carried by one agent.",
-    origin: .genesis,
+    origin: origin,
+    lineage: backpackLineage,
     hash: hash
   )
   try backpack.addContainerCapability()
   // Origin stays empty so an agent can enter and store its selected held object.
   try backpack.container!.place(
-    try ScratchpadObject(hash: scratchpadHash), at: Coordinate(x: 1, y: 0)
+    try ScratchpadObject(
+      origin: origin,
+      lineage: scratchpadLineage,
+      hash: scratchpadHash
+    ), at: Coordinate(x: 1, y: 0)
   )
   try backpack.container!.place(
-    try MessengerObject(hash: messengerHash), at: Coordinate(x: 2, y: 0)
+    try MessengerObject(
+      name: origin == .package ? "messenger" : "messager",
+      origin: origin,
+      lineage: messengerLineage,
+      hash: messengerHash
+    ), at: Coordinate(x: 2, y: 0)
   )
   try backpack.container!.place(
-    try CalculatorObject(hash: calculatorHash), at: Coordinate(x: 3, y: 0)
+    try CalculatorObject(
+      origin: origin,
+      lineage: calculatorLineage,
+      hash: calculatorHash
+    ), at: Coordinate(x: 3, y: 0)
   )
   try backpack.container!.place(
-    try WalletObject(hash: walletHash), at: Coordinate(x: 4, y: 0)
+    try WalletObject(
+      origin: origin,
+      lineage: walletLineage,
+      hash: walletHash
+    ), at: Coordinate(x: 4, y: 0)
   )
   return backpack
 }

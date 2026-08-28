@@ -46,7 +46,7 @@ public enum WorldCommandConsolePolicy {
       .inventoryRestockCreate, .inventoryRestockList, .inventoryRestockShow,
       .inventoryRestockSet, .inventoryRestockRun, .inventoryRestockDelete,
       .worldList, .worldUse, .worldCreate, .worldRename, .worldDelete,
-      .worldTemplateList, .worldTemplateShow, .worldTemplateApply,
+      .worldTemplateList, .worldTemplateShow, .worldTemplateCreate, .worldTemplateApply,
       .worldInspect, .worldExport, .worldObjectShow, .worldObjectInterface,
       .worldObjectActionList, .worldObjectActionRun, .worldObjectViewShow:
       false
@@ -79,7 +79,7 @@ public enum WorldCommandConsolePolicy {
       .inventoryRestockCreate, .inventoryRestockList, .inventoryRestockShow,
       .inventoryRestockSet, .inventoryRestockRun, .inventoryRestockDelete,
       .worldList, .worldUse, .worldCreate, .worldRename, .worldDelete,
-      .worldTemplateList, .worldTemplateShow, .worldTemplateStatus,
+      .worldTemplateList, .worldTemplateShow, .worldTemplateCreate, .worldTemplateStatus,
       .worldTemplateApply, .worldShow, .worldInspect, .worldExport,
       .worldObjectList, .worldObjectShow, .worldObjectInterface,
       .worldObjectActionList, .worldObjectActionRun, .worldObjectViewList,
@@ -353,6 +353,7 @@ public final class CLIWorldCommandConsoleService: WorldCommandConsoleServing,
   }
 
   private static func quotedArgument(_ value: String) -> String {
+    if value.isEmpty { return "\"\"" }
     guard value.contains(where: { $0.isWhitespace || $0 == "\"" || $0 == "\\" }) else {
       return value
     }
@@ -368,7 +369,10 @@ public final class CLIWorldCommandConsoleService: WorldCommandConsoleServing,
     configuration: RuntimeConfiguration
   ) -> [WorldCommandSuggestion] {
     let partial = PartialCommandLine(source)
-    let definitions = CommandCatalog.all.filter { WorldCommandConsolePolicy.allows($0.kind) }
+    // Agent shell completion is still a human-facing surface. Keep legacy
+    // compatibility routes parseable, but never advertise their package,
+    // folder, or direct-restock vocabulary in the palette.
+    let definitions = CommandCatalog.canonical.filter { WorldCommandConsolePolicy.allows($0.kind) }
     guard !partial.tokens.isEmpty else { return [] }
     let hasKhorosPrefix = partial.tokens.first?.caseInsensitiveCompare("khoros") == .orderedSame
     let tokens = hasKhorosPrefix ? Array(partial.tokens.dropFirst()) : partial.tokens
@@ -436,12 +440,18 @@ public final class CLIWorldCommandConsoleService: WorldCommandConsoleServing,
       activeToken: activeToken,
       trailingWhitespace: partial.trailingWhitespace
     ) {
-      let values = CompletionResolver.values(
+      var values = CompletionResolver.values(
         for: field.completion,
         globals: globals,
         configuration: configuration,
         source: activeToken
       )
+      if definition.kind == .inventoryDeploy, field.id == "to" {
+        // `worldObjectID` intentionally lists children only. Cell Add also
+        // accepts the root World, so expose that default in the shell palette
+        // alongside the same object-ID completion used by the guided form.
+        values.insert("world", at: 0)
+      }
       for value in values
       where activeToken.isEmpty
         || value.localizedCaseInsensitiveContains(activeToken)

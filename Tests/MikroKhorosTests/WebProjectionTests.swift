@@ -349,10 +349,12 @@ final class WebProjectionTests: XCTestCase {
       options: .atomic
     )
 
-    let invalidContext = try ProductReadContext(
-      layout: ProductLayout(canonicalRoot: invalidRoot)
-    )
-    XCTAssertThrowsError(try invalidContext.configuration()) { error in
+    // Startup/read contexts validate their root configuration before exposing
+    // lazy stores.  A malformed config therefore fails at context creation,
+    // rather than being deferred to the first configuration read.
+    XCTAssertThrowsError(
+      try ProductReadContext(layout: ProductLayout(canonicalRoot: invalidRoot))
+    ) { error in
       XCTAssertEqual(error as? WebProjectionFailure, .invalidRequiredState)
     }
 

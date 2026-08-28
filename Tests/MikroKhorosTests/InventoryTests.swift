@@ -132,6 +132,64 @@ final class InventoryTests: XCTestCase {
     return try fixture.inventory.grant(id: object.id, capabilities: [.network])
   }
 
+  /// Build the old auto-restock shape with explicit compatibility evidence.
+  /// The test exercises the persistent-world rejection of the legacy
+  /// fresh-copy path; it must not bypass the runtime's source/lineage
+  /// registration guard merely because it is a legacy fixture.
+  private func legacyAutoRestockShop() throws -> (
+    shop: MikroObject,
+    merchant: MerchantObject,
+    item: MikroObject
+  ) {
+    let packageHash = String(repeating: "a", count: 64)
+    let sourceID = InventoryIdentity.make()
+    func lineage() -> ObjectLineage {
+      let operationID = InventoryIdentity.make()
+      return ObjectLineage(
+        packageID: "legacy.shop.fixture",
+        packageVersion: "1.0.0",
+        packageHash: packageHash,
+        inventoryObjectID: sourceID,
+        inventoryRevision: 1,
+        deploymentID: operationID,
+        materializationOperationID: operationID,
+        materializationReason: .legacyMigration
+      )
+    }
+
+    let shop = try MikroObject(
+      typeName: "shop.object",
+      name: "Transient Shop",
+      summary: "A legacy compatibility shop.",
+      origin: .package,
+      lineage: lineage(),
+      hash: InventoryIdentity.make()
+    )
+    try shop.addContainerCapability()
+    let item = try MikroObject(
+      typeName: "apple.object",
+      name: "apple",
+      summary: "A legacy compatibility item.",
+      durability: 3,
+      origin: .package,
+      lineage: lineage(),
+      hash: InventoryIdentity.make()
+    )
+    let merchant = try MerchantObject(
+      shopHash: shop.hash,
+      prices: [item.hash: Decimal(string: "2.00")!],
+      autoRestock: true,
+      origin: .package,
+      lineage: lineage(),
+      hash: InventoryIdentity.make()
+    )
+    try merchant.lock(authority: .system, owner: merchant.hash, reason: "merchant_anchor")
+    try shop.container!.place(merchant, at: .origin)
+    try item.lock(MerchantObject.shopInventoryLock(for: merchant.hash))
+    try shop.container!.place(item, at: Coordinate(x: 1, y: 0))
+    return (shop: shop, merchant: merchant, item: item)
+  }
+
   func testPackageSelectedInstallationBehaviorAndUserLevelRegistry() throws {
     let fixture = try fixture()
     defer { try? FileManager.default.removeItem(at: fixture.root) }
@@ -512,7 +570,26 @@ final class InventoryTests: XCTestCase {
     let root = try XCTUnwrap(runtime.harness.findObject(deployment.snapshot.objectID))
     let drawer = try XCTUnwrap(root.container?.object(at: Coordinate(x: 1, y: 0)))
     let note = try XCTUnwrap(drawer.container?.object(at: Coordinate(x: -2, y: 3)))
-    XCTAssertEqual(note.lineage, deployment.snapshot.lineage)
+    // Owned nodes are concrete objects in their own right.  They share the
+    // materialization/source evidence with the root, but their stable
+    // definition node is intentionally distinct ("note" here).
+    XCTAssertEqual(note.lineage?.definitionID, deployment.snapshot.lineage.definitionID)
+    XCTAssertEqual(note.lineage?.definitionNodeKey, "note")
+    XCTAssertEqual(note.lineage?.inventoryObjectID, deployment.snapshot.lineage.inventoryObjectID)
+    XCTAssertEqual(note.lineage?.inventoryRevision, deployment.snapshot.lineage.inventoryRevision)
+    XCTAssertEqual(note.lineage?.deploymentID, deployment.snapshot.lineage.deploymentID)
+    XCTAssertEqual(
+      note.lineage?.materializationOperationID,
+      deployment.snapshot.lineage.materializationOperationID
+    )
+    XCTAssertEqual(
+      note.lineage?.materializationReason,
+      deployment.snapshot.lineage.materializationReason
+    )
+    XCTAssertNotEqual(
+      note.lineage?.definitionNodeKey,
+      deployment.snapshot.lineage.definitionNodeKey
+    )
 
     let restored = try testWorldRuntime(document: runtime.document, inventory: fixture.inventory)
     XCTAssertEqual(restored.harness.findObject(note.hash)?.hash, note.hash)
@@ -900,12 +977,8 @@ final class InventoryTests: XCTestCase {
     _ = try runtime.addAgent(buyer)
     try runtime.deposit(try CreditAmount.parse("5"), to: buyer.wallet)
     try runtime.harness.stowHeldObject(for: buyer)
-    let item = try AppleObject(durability: 3)
-    let shop = try createShop(
-      name: "Transient Shop",
-      inventory: [PricedObject(item, price: 2)],
-      autoRestock: true
-    )
+    let shop = try legacyAutoRestockShop()
+    let item = shop.item
     try runtime.harness.place(shop.shop)
     _ = try runtime.harness.enterContainer(for: buyer)
     let balanceBefore = try runtime.creditService.balance(for: buyer.wallet.hash)
@@ -1210,6 +1283,95 @@ final class InventoryTests: XCTestCase {
         "inventory.world_binding_mismatch"
       )
     }
+  }
+
+  func testSchemaFourInventoryMigratesLosslesslyAndCommitsExplicitly() throws {
+    let fixture = try fixture()
+    defer { try? FileManager.default.removeItem(at: fixture.root) }
+
+    let general = try installedReadyObject(fixture)
+    _ = try fixture.inventory.configure(
+      id: general.id,
+      setting: ["label": .string("migrated-general")]
+    )
+    let fork = try fixture.inventory.fork(
+      id: general.id,
+      worldID: String(repeating: "a", count: 32),
+      name: "Migrated fork"
+    )
+    _ = try fixture.inventory.setSecret(
+      id: fork.id,
+      fieldID: "api_key",
+      value: Data("fork-secret".utf8)
+    )
+    let deleted = try fixture.inventory.fork(
+      id: general.id,
+      worldID: String(repeating: "b", count: 32),
+      name: "Deleted fork"
+    )
+    _ = try fixture.inventory.delete(id: deleted.id)
+
+    // Establish the canonical current-schema round-trip first.  The legacy
+    // encoder predates fractional-second date preservation, so comparing to
+    // the in-memory document directly would make this test report timestamp
+    // formatting noise instead of migration state loss.
+    let canonical = try InventoryStore(
+      url: fixture.inventory.url,
+      packageDirectory: fixture.inventory.packageDirectory,
+      credentialStore: fixture.inventory.credentialStore,
+      runtimeRegistry: .installedCLI()
+    )
+    let expected = canonical.document
+    var legacy =
+      try JSONSerialization.jsonObject(
+        with: Data(contentsOf: fixture.inventory.url)
+      ) as! [String: Any]
+    legacy["schemaVersion"] = InventoryDocument.lastLegacySchemaVersion
+    try JSONSerialization.data(withJSONObject: legacy, options: [.sortedKeys]).write(
+      to: fixture.inventory.url,
+      options: [.atomic]
+    )
+
+    let migrated = try InventoryStore(
+      url: fixture.inventory.url,
+      packageDirectory: fixture.inventory.packageDirectory,
+      credentialStore: fixture.inventory.credentialStore,
+      runtimeRegistry: .installedCLI()
+    )
+    XCTAssertEqual(migrated.document.schemaVersion, InventoryDocument.currentSchemaVersion)
+    XCTAssertTrue(migrated.needsPersistenceMigration)
+    XCTAssertEqual(migrated.document.packages, expected.packages)
+    XCTAssertEqual(migrated.document.folders, expected.folders)
+    XCTAssertEqual(migrated.document.objects, expected.objects)
+    XCTAssertEqual(migrated.document.worldReferences, expected.worldReferences)
+    let expectedFork = try XCTUnwrap(expected.objects.first { $0.id == fork.id })
+    XCTAssertEqual(
+      try migrated.resolve(fork.id).credentialInheritance,
+      expectedFork.credentialInheritance
+    )
+    XCTAssertEqual(try migrated.resolve(fork.id).forkProvenance, expectedFork.forkProvenance)
+    XCTAssertEqual(try migrated.resolve(fork.id).worldBinding, expectedFork.worldBinding)
+    XCTAssertTrue(try migrated.resolve(deleted.id, includeDeleted: true).deleted)
+
+    do {
+      let lock = try ProductStateLock(root: fixture.root)
+      XCTAssertTrue(try migrated.persistPendingSchemaMigration(whileHolding: lock))
+    }
+    XCTAssertFalse(migrated.needsPersistenceMigration)
+    let persisted =
+      try JSONSerialization.jsonObject(
+        with: Data(contentsOf: fixture.inventory.url)
+      ) as! [String: Any]
+    XCTAssertEqual(persisted["schemaVersion"] as? Int, InventoryDocument.currentSchemaVersion)
+
+    let reopened = try InventoryStore(
+      url: fixture.inventory.url,
+      packageDirectory: fixture.inventory.packageDirectory,
+      credentialStore: fixture.inventory.credentialStore,
+      runtimeRegistry: .installedCLI()
+    )
+    XCTAssertFalse(reopened.needsPersistenceMigration)
+    XCTAssertEqual(reopened.document, expected)
   }
 
   func testSchemaOneInventoryMigratesObjectsIntoPermanentRootFolder() throws {

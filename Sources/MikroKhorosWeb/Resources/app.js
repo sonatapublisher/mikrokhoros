@@ -31,7 +31,7 @@ const WEB_VIEW_META = {
   world: { label: "World", icon: "globe", description: "Explore the selected world and its active objects." },
   agentManager: { label: "Agent Manager", icon: "user-plus", description: "Create, inspect, and place agent identities." },
   inventory: { label: "Inventory", icon: "archive", description: "Browse object sources available for configuration and Worlds." },
-  templates: { label: "Templates", icon: "file-text", description: "Inspect trusted templates and their exact source lineage." },
+  templates: { label: "Templates", icon: "file-text", description: "Use built-in and personal templates when creating Worlds." },
   settings: { label: "Settings", icon: "gear-six", description: "Inspect mikrokhoros Web status and supported behavior." },
 };
 const MAX_PINS_PER_WORLD = 12;
@@ -83,6 +83,15 @@ const COLORS = [
 ];
 const INTERFACE_SECTION_ORDER = ["fields", "actions", "views", "notifications"];
 
+// Human-facing object labels are intentionally separate from runtime names.
+// Runtime names/IDs remain lossless, while the small secondary line on a card
+// follows the product's lowercase vocabulary (for example `Eye` / `eye`).
+const OBJECT_ROLE_SUBTITLES = Object.freeze({
+  eye: "eye",
+  messager: "messenger",
+  messenger: "messenger",
+});
+
 const elements = {
   appShell: document.querySelector("#appShell"),
   worldMain: document.querySelector("#worldMain"),
@@ -102,6 +111,8 @@ const elements = {
   agentsEmpty: document.querySelector("#agentsEmpty"),
   inventoryShortcut: document.querySelector("#inventoryShortcut"),
   inventoryCount: document.querySelector("#inventoryCount"),
+  worldObjectIndexButton: document.querySelector("#worldObjectIndexButton"),
+  worldObjectIndexCount: document.querySelector("#worldObjectIndexCount"),
   pinnedObjects: document.querySelector("#pinnedObjects"),
   settingsButton: document.querySelector("#settingsButton"),
   helpButton: document.querySelector("#helpButton"),
@@ -180,10 +191,35 @@ const elements = {
   worldCreateDialog: document.querySelector("#worldCreateDialog"),
   worldCreateForm: document.querySelector("#worldCreateForm"),
   worldNameInput: document.querySelector("#worldNameInput"),
+  worldTemplateChoiceTrigger: document.querySelector("#worldTemplateChoiceTrigger"),
+  worldTemplateChoiceMenu: document.querySelector("#worldTemplateChoiceMenu"),
+  worldTemplateChoiceValue: document.querySelector("#worldTemplateChoiceValue"),
+  worldTemplateChoiceHint: document.querySelector("#worldTemplateChoiceHint"),
   worldCreateError: document.querySelector("#worldCreateError"),
   worldCreateCancel: document.querySelector("#worldCreateCancel"),
   worldCreateSubmit: document.querySelector("#worldCreateSubmit"),
   worldCreateSubmitLabel: document.querySelector("#worldCreateSubmitLabel"),
+  templateCreateBackdrop: document.querySelector("#templateCreateBackdrop"),
+  templateCreateDialog: document.querySelector("#templateCreateDialog"),
+  templateCreateForm: document.querySelector("#templateCreateForm"),
+  templateCreateWorldTrigger: document.querySelector("#templateCreateWorldTrigger"),
+  templateCreateWorldMenu: document.querySelector("#templateCreateWorldMenu"),
+  templateCreateWorldValue: document.querySelector("#templateCreateWorldValue"),
+  templateCreateWorldHint: document.querySelector("#templateCreateWorldHint"),
+  templateCreateID: document.querySelector("#templateCreateID"),
+  templateCreateVersion: document.querySelector("#templateCreateVersion"),
+  templateCreateName: document.querySelector("#templateCreateName"),
+  templateCreateSummary: document.querySelector("#templateCreateSummary"),
+  templateCreatePreviewButton: document.querySelector("#templateCreatePreviewButton"),
+  templateCreateSubmit: document.querySelector("#templateCreateSubmit"),
+  templateCreateSubmitLabel: document.querySelector("#templateCreateSubmitLabel"),
+  templateCreateCancel: document.querySelector("#templateCreateCancel"),
+  templateCreateError: document.querySelector("#templateCreateError"),
+  templateCreatePreviewPanel: document.querySelector("#templateCreatePreviewPanel"),
+  templateCreatePreviewState: document.querySelector("#templateCreatePreviewState"),
+  templateCreateCounts: document.querySelector("#templateCreateCounts"),
+  templateCreateExclusions: document.querySelector("#templateCreateExclusions"),
+  templateCreateIssues: document.querySelector("#templateCreateIssues"),
   agentAddBackdrop: document.querySelector("#agentAddBackdrop"),
   agentAddDialog: document.querySelector("#agentAddDialog"),
   agentAddForm: document.querySelector("#agentAddForm"),
@@ -217,7 +253,13 @@ const elements = {
 
 const state = {
   snapshot: null,
+  worldObjectIndexPage: null,
+  worldObjectIndexLoading: false,
+  worldObjectIndexSequence: 0,
   selectedObject: null,
+  objectPresentationGeneration: 0,
+  objectPresentationValues: {},
+  objectPresentationSelections: new Map(),
   cameraX: 0,
   cameraY: 0,
   zoom: 1,
@@ -248,12 +290,24 @@ const state = {
   inventoryScopeMoveTimer: null,
   inventoryScopeMoveSequence: 0,
   inventoryScopeMoveToken: null,
+  worldCellMutationTimer: null,
+  worldCellMutationSequence: 0,
+  worldCellMutationToken: null,
   agentOrderByWorld: new Map(),
   expandedAgentWorlds: new Set(),
   knownWorlds: [],
   currentWorldID: null,
   worldCreateReturnFocus: null,
   worldCreateInFlight: false,
+  worldCreateTemplateID: "default-khoros",
+  worldCreateTemplateSelection: null,
+  worldObjectMutationInFlight: false,
+  templateCreateReturnFocus: null,
+  templateCreateInFlight: false,
+  templateCreateRequest: null,
+  templateCreatePreview: null,
+  templateCreatePreviewSignature: null,
+  templateCreateWorldID: null,
   agentAddReturnFocus: null,
   agentAddInFlight: false,
   agentAddLoading: false,
@@ -333,6 +387,37 @@ function formatKey(value) {
     .replace(/[_-]+/g, " ")
     .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
     .replace(/^./, (letter) => letter.toUpperCase());
+}
+
+function objectSubtitle(item) {
+  const explicit = item?.subtitle;
+  if (typeof explicit === "string" && explicit.trim()) return explicit.trim().toLocaleLowerCase();
+  const role = String(item?.role || item?.type || item?.name || "object")
+    .replace(/\.object$/i, "")
+    .trim()
+    .toLocaleLowerCase();
+  return OBJECT_ROLE_SUBTITLES[role] || role || "object";
+}
+
+function humanObjectType(value) {
+  return String(value || "object").toLocaleLowerCase() === "messager.object"
+    ? "messenger.object"
+    : String(value || "object");
+}
+
+function humanObjectName(item) {
+  const raw = String(item?.name || "").trim();
+  const type = humanObjectType(item?.type).toLocaleLowerCase();
+  if (type === "messenger.object") return "Messenger";
+  const role = objectSubtitle(item);
+  if (raw && raw.toLocaleLowerCase() !== role.toLocaleLowerCase()) return raw;
+  return formatKey(role || raw || "object");
+}
+
+function humanTemplateObjectLabel(value) {
+  const raw = String(value || "").trim();
+  if (!raw) return "Object";
+  return /[A-Z]/.test(raw) ? raw : formatKey(raw);
 }
 
 function safeIndex(value, count) {
@@ -417,24 +502,81 @@ function isWorldUsingObjectID(objectID, snapshot = state.snapshot) {
   return isExactID(objectID) && worldUsingObjectIDs(snapshot).has(objectID);
 }
 
-function pinnedIDs(worldID) {
+function worldSelectableObjects(snapshot = state.snapshot) {
+  // `objectIndex` is the authoritative exact-object registry. It includes
+  // placed, nested, held, and fixed attachment records; root-only
+  // `usingObjects` is only a compatibility fallback for old hosts that have
+  // not shipped the index yet.
+  const hasCanonicalIndex = Array.isArray(snapshot?.objectIndex);
+  const sources = hasCanonicalIndex
+    ? snapshot.objectIndex
+    : Array.isArray(snapshot?.selectableObjects)
+      ? snapshot.selectableObjects
+      : [
+        ...(Array.isArray(snapshot?.usingObjects) ? snapshot.usingObjects : []),
+        ...(Array.isArray(snapshot?.objects) ? snapshot.objects : []),
+      ];
+  const byID = new Map();
+  for (const object of sources) {
+    if (!isExactID(object?.id) || byID.has(object.id)) continue;
+    byID.set(object.id, object);
+  }
+  return Array.from(byID.values());
+}
+
+function worldSelectableObjectIDs(snapshot = state.snapshot) {
+  return new Set(worldSelectableObjects(snapshot).map((object) => object.id));
+}
+
+function isWorldSelectableObjectID(objectID, snapshot = state.snapshot) {
+  return isExactID(objectID) && worldSelectableObjectIDs(snapshot).has(objectID);
+}
+
+function isObjectPinEligible(object, snapshot = state.snapshot) {
+  if (!isExactID(object?.id) || object?.pinEligible === false) return false;
+  const hasCanonicalIndex = Array.isArray(snapshot?.objectIndex)
+    || Array.isArray(snapshot?.selectableObjects);
+  if (object?.pinEligible === true) return true;
+  if (hasCanonicalIndex) return isWorldSelectableObjectID(object.id, snapshot);
+  // An old host has no canonical index, so retain the former using/map
+  // fallback and allow an exact object response to remain pinnable.
+  return isWorldSelectableObjectID(object.id, snapshot);
+}
+
+function isFixedBackpackAttachment(object) {
+  if (!object || typeof object !== "object") return false;
+  // New hosts provide an exact lifecycle authority bit. A protected facility
+  // can also have canMove/canDelete=false, which must never make it look like
+  // an agent Backpack. Only use the bounded legacy identity fallback when the
+  // authority field is absent.
+  if (object.fixedAttachment === true) return true;
+  if (object.fixedAttachment === false) return false;
+  const role = String(object.role || object.attachmentRole || "").toLocaleLowerCase();
+  const type = String(object.type || "").toLocaleLowerCase();
+  const name = String(object.name || "").toLocaleLowerCase();
+  const path = String(object.path || "").toLocaleLowerCase();
+  return role === "backpack"
+    || type.includes("backpack.object")
+    || (name === "backpack" && (path.includes("backpack") || path.includes("agent") || path.includes("holding")));
+}
+
+function pinnedIDs(worldID, snapshot = state.snapshot) {
   if (!isExactID(worldID)) return [];
   const stored = preferences().pins[worldID];
   if (!Array.isArray(stored)) return [];
-  const usingIDs = worldUsingObjectIDs();
   return Array.from(new Set(stored.filter(isExactID)))
-    .filter((objectID) => usingIDs.has(objectID))
     .slice(0, MAX_PINS_PER_WORLD);
 }
 
-function setPinned(worldID, objectID, pinned) {
+function setPinned(worldID, objectID, pinned, snapshot = state.snapshot, object = null) {
   if (!isExactID(worldID) || !isExactID(objectID)) return;
-  // Pins are a navigation affordance for World-level Human Using roots. A
-  // physical map item is intentionally not eligible, even if it happens to
-  // expose an object interface.
-  if (pinned && !isWorldUsingObjectID(objectID)) return;
+  // Pins are exact-object navigation affordances. The canonical object index
+  // includes placed, nested, held, and dropped objects; `usingObjects` and
+  // `objects` remain compatibility fallbacks for older hosts.
+  if (pinned && !isWorldSelectableObjectID(objectID, snapshot)
+    && object?.pinEligible !== true) return;
   const next = preferences();
-  const values = pinnedIDs(worldID).filter((value) => value !== objectID);
+  const values = pinnedIDs(worldID, snapshot).filter((value) => value !== objectID);
   if (pinned) values.unshift(objectID);
   next.pins[worldID] = values.slice(0, MAX_PINS_PER_WORLD);
   savePreferences(next);
@@ -1269,6 +1411,7 @@ function purgeWebSensitiveState() {
   window.clearTimeout(state.zoomTimer);
   window.clearInterval(state.productDataResetTimer);
   window.clearInterval(state.inventoryScopeMoveTimer);
+  window.clearInterval(state.worldCellMutationTimer);
   window.clearTimeout(state.followTimer);
   window.clearTimeout(state.consoleCompletionTimer);
   state.emptyCellDismissalClearTimer = null;
@@ -1282,6 +1425,9 @@ function purgeWebSensitiveState() {
   state.inventoryScopeMoveTimer = null;
   cancelInventoryScopeMoveChallenge();
   state.inventoryScopeMoveSequence += 1;
+  state.worldCellMutationTimer = null;
+  cancelWorldCellMutationChallenge();
+  state.worldCellMutationSequence += 1;
   state.consoleCompletionTimer = null;
   state.consoleCompletionSequence += 1;
   state.pointerGesture = null;
@@ -1298,6 +1444,7 @@ function purgeWebSensitiveState() {
   closeHelp({ restoreFocus: false });
   closeInspector();
   closeWorldCreateDialog({ restoreFocus: false, force: true });
+  closeTemplateCreateDialog({ restoreFocus: false, force: true });
   closeAgentAddDialog({ restoreFocus: false, force: true });
   state.worldCreateInFlight = false;
   state.agentAddInFlight = false;
@@ -1309,6 +1456,9 @@ function purgeWebSensitiveState() {
 
   state.snapshot = null;
   state.selectedObject = null;
+  state.objectPresentationGeneration += 1;
+  state.objectPresentationValues = {};
+  state.objectPresentationSelections.clear();
   state.loadingSequence += 1;
   state.knownWorlds = [];
   state.currentWorldID = null;
@@ -1389,6 +1539,7 @@ function purgeWebSensitiveState() {
   elements.inspectorContent.replaceChildren();
   elements.inspectorBackdrop.hidden = true;
   elements.worldCreateBackdrop.hidden = true;
+  elements.templateCreateBackdrop.hidden = true;
   elements.agentAddBackdrop.hidden = true;
   elements.worldCommandInput.value = "";
   elements.commandHighlight.replaceChildren();
@@ -1546,6 +1697,7 @@ function markHostOffline(requestID = null) {
   closeActiveSurface({ restoreFocus: false });
   closeActionSheet({ restoreFocus: false });
   closeWorldCreateDialog({ restoreFocus: false, force: true });
+  closeTemplateCreateDialog({ restoreFocus: false, force: true });
   closeAgentAddDialog({ restoreFocus: false, force: true });
   setWorldCommandAvailability(false);
   updateWebActionAvailability();
@@ -1716,6 +1868,57 @@ async function requestInventoryScopeMove(action, { objectID = null, to = null, t
   return payload;
 }
 
+/// World-cell mutations have a dedicated application-service endpoint because
+/// Add may create/reuse an Inventory source while Delete may require a durable
+/// two-step challenge.  Keep this transport independent of generic command
+/// capabilities so the browser cannot accidentally split one product
+/// transaction into several mutations.
+async function requestWorldCellMutation(action, {
+  worldID = null,
+  sourceID = null,
+  objectID = null,
+  x = null,
+  y = null,
+  autoAdapt = null,
+  token = null,
+} = {}) {
+  const generation = state.webLifecycleGeneration;
+  const body = {
+    action,
+    ...(typeof worldID === "string" && worldID ? { world_id: worldID } : {}),
+    ...(typeof sourceID === "string" && sourceID ? { source_id: sourceID } : {}),
+    ...(typeof objectID === "string" && objectID ? { object_id: objectID } : {}),
+    ...(Number.isInteger(x) ? { x } : {}),
+    ...(Number.isInteger(y) ? { y } : {}),
+    ...(typeof autoAdapt === "boolean" ? { auto_adapt: autoAdapt } : {}),
+    ...(typeof token === "string" && token ? { token } : {}),
+  };
+  const response = await fetchWebMutation(
+    "/api/v1/world/cell",
+    {
+      method: "POST",
+      headers: { "content-type": "application/json", Accept: "application/json" },
+      body: JSON.stringify(body),
+    },
+    { generation },
+  );
+  requireWebGeneration(generation);
+  let payload = null;
+  try { payload = await response.json(); } catch { throw responseInvalidError(); }
+  requireWebGeneration(generation);
+  if (!response.ok) {
+    throw webClientError(
+      payload?.error || "world_cell_mutation_failed",
+      payload?.message || "The World object change could not be completed.",
+      { status: response.status, secondsRemaining: payload?.seconds_remaining },
+    );
+  }
+  if (!payload || typeof payload !== "object" || typeof payload.state !== "string") {
+    throw responseInvalidError();
+  }
+  return payload;
+}
+
 async function requestJSON(
   path,
   { signal = null, retry = true, generation = state.webLifecycleGeneration } = {},
@@ -1793,16 +1996,28 @@ async function requestWorldCommand(endpoint, source) {
   return webJSONResponse(response, { generation });
 }
 
-async function requestWorldCreation(name) {
+async function requestWorldCreation(name, templateSelection = "default-khoros") {
   requireWebAction();
   const generation = state.webLifecycleGeneration;
+  const selected = findWorldCreateTemplate(templateSelection)
+    || findWorldCreateTemplate("default-khoros");
+  const body = { name };
+  if (selected?.kind === "empty") {
+    body.templateID = null;
+  } else if (selected?.kind === "user") {
+    body.templateID = selected.id;
+    body.templateVersion = selected.version;
+    body.templateContentHash = selected.contentHash;
+  } else {
+    body.templateID = selected?.id || "default-khoros";
+  }
   const response = await fetchWebMutation("/api/v1/worlds", {
     method: "POST",
     headers: {
       Accept: "application/json",
       "Content-Type": "application/json",
     },
-    body: JSON.stringify({ name }),
+    body: JSON.stringify(body),
   }, { generation });
   if (response.status === 400 || response.status === 422) {
     const error = new Error("validation");
@@ -1815,14 +2030,16 @@ async function requestWorldCreation(name) {
     ? Object.keys(result).sort()
     : [];
   if (
-    keys.length !== 2
-    || keys[0] !== "id"
-    || keys[1] !== "name"
+    keys.length < 2
+    || !keys.includes("id")
+    || !keys.includes("name")
+    || keys.some((key) => !["id", "name", "templateID"].includes(key))
     || !isExactID(result.id)
     || typeof result.name !== "string"
     || Array.from(result.name).length > 128
     || result.name.includes("\n")
     || result.name.includes("\r")
+    || (result.templateID !== undefined && result.templateID !== null && !strictWebString(result.templateID, 256))
   ) {
     throw responseInvalidError();
   }
@@ -1948,7 +2165,7 @@ function closeActiveSurface({ restoreFocus = true } = {}) {
   if (restoreFocus) active.trigger.focus({ preventScroll: true });
 }
 
-function openSurface(trigger, panel, { focusFirst = true } = {}) {
+function openSurface(trigger, panel, { focusFirst = true, focusPanel = false } = {}) {
   if (state.activeSurface?.panel === panel) {
     closeActiveSurface();
     return;
@@ -1957,7 +2174,9 @@ function openSurface(trigger, panel, { focusFirst = true } = {}) {
   panel.hidden = false;
   trigger.setAttribute("aria-expanded", "true");
   state.activeSurface = { trigger, panel };
-  if (focusFirst && panel.getAttribute("role") === "menu") {
+  if (focusPanel) {
+    panel.focus({ preventScroll: true });
+  } else if (focusFirst && panel.getAttribute("role") === "menu") {
     const first = menuItems(panel)[0];
     first?.focus({ preventScroll: true });
   }
@@ -1971,6 +2190,11 @@ function menuItems(menu) {
 
 function menuKeyboard(event) {
   const menu = event.currentTarget;
+  if (event.key === "Escape") {
+    event.preventDefault();
+    closeActiveSurface();
+    return;
+  }
   const items = menuItems(menu);
   if (!items.length) return;
   const current = items.indexOf(document.activeElement);
@@ -1987,10 +2211,6 @@ function menuKeyboard(event) {
     event.preventDefault();
     items[current].click();
   }
-  if (event.key === "Escape") {
-    event.preventDefault();
-    closeActiveSurface();
-  }
 }
 
 function wireSurface(trigger, panel, options) {
@@ -2005,6 +2225,21 @@ function worldAPIPath(route = currentRoute()) {
   if (route.focus) parameters.set("focus", route.focus);
   const query = parameters.toString();
   return query ? `/api/v1/world?${query}` : "/api/v1/world";
+}
+
+function worldObjectIndexAPIPath(worldID, { cursor = null, limit = 128 } = {}) {
+  if (!isExactID(worldID)) throw responseInvalidError();
+  const parameters = new URLSearchParams({ world: worldID, limit: String(limit) });
+  if (cursor) parameters.set("cursor", cursor);
+  return `/api/v1/world-objects?${parameters.toString()}`;
+}
+
+async function requestWorldObjectIndexPage(worldID, { cursor = null, limit = 128, generation = state.webLifecycleGeneration } = {}) {
+  const payload = await requestJSON(worldObjectIndexAPIPath(worldID, { cursor, limit }), { generation });
+  requireWebGeneration(generation);
+  const page = normalizedWorldObjectIndexPage(payload);
+  if (page.state === "available" && page.worldID !== worldID) throw responseInvalidError();
+  return page;
 }
 
 function normalizedWorldSnapshot(value) {
@@ -2024,9 +2259,12 @@ function normalizedWorldSnapshot(value) {
     "otherAgents",
     "usingObjects",
     "objects",
+    "objectIndex",
+    "selectableObjects",
     "notifications",
     "reports",
     "inventoryObjectCount",
+    "concreteObjectCount",
     "availability",
   ]);
   if (Object.keys(value).some((key) => !allowedKeys.has(key))) throw responseInvalidError();
@@ -2066,17 +2304,31 @@ function normalizedWorldSnapshot(value) {
     ? value.notifications
     : value.reports;
   const usingObjects = Array.isArray(value.usingObjects) ? value.usingObjects : [];
+  const hasCanonicalObjectIndex = Array.isArray(value.objectIndex)
+    || Array.isArray(value.selectableObjects);
+  const objectIndex = Array.isArray(value.objectIndex)
+    ? value.objectIndex
+    : (Array.isArray(value.selectableObjects) ? value.selectableObjects : []);
+  const selectableObjects = Array.isArray(value.selectableObjects)
+    ? value.selectableObjects
+    : objectIndex;
+  const concreteObjectCount = value.concreteObjectCount === undefined
+    ? objectIndex.length
+    : value.concreteObjectCount;
   if (!stateValues.has(value.state) || !Array.isArray(value.worlds)
     || !Array.isArray(value.primaryAgents) || !Array.isArray(value.otherAgents)
     || !Array.isArray(usingObjects) || !Array.isArray(value.objects)
+    || (hasCanonicalObjectIndex && (!Array.isArray(objectIndex) || !Array.isArray(selectableObjects)))
     || !Array.isArray(notifications)
     || !optionalID(value.currentWorldID) || !optionalID(value.selectedWorldID)
     || !optionalID(value.focusedAgentID)
     || !((value.message === undefined || value.message === null) ? true : text(value.message, 2048))
     || !((value.worldName === undefined || value.worldName === null) ? true : string(value.worldName, 128))
     || !count(value.inventoryObjectCount)
+    || !count(concreteObjectCount) || concreteObjectCount < objectIndex.length
     || value.worlds.length > 128 || value.primaryAgents.length > 128
     || value.otherAgents.length > 128 || usingObjects.length > 256 || value.objects.length > 256
+    || objectIndex.length > 2_048 || selectableObjects.length > 2_048
     || notifications.length > 32
   ) throw responseInvalidError();
 
@@ -2138,14 +2390,36 @@ function normalizedWorldSnapshot(value) {
   if (!value.primaryAgents.every(validAgent) || !value.otherAgents.every(validAgent)) {
     throw responseInvalidError();
   }
-  const validObject = (object) => (
-    object && typeof object === "object" && !Array.isArray(object)
-    && isExactID(object.id) && string(object.name, 256) && string(object.type, 256)
-    && text(object.summary, 2048)
-    && (object.coordinate === undefined || object.coordinate === null || coordinate(object.coordinate))
-    && typeof object.hasContainer === "boolean" && typeof object.canMove === "boolean"
-    && string(object.path, 1024) && isVisualIdentity(object.visual)
-  );
+  const validObject = (object) => {
+    if (
+      !object || typeof object !== "object" || Array.isArray(object)
+      || !isExactID(object.id) || !string(object.name, 256) || !string(object.type, 256)
+      || !text(object.summary, 2048)
+      || (object.coordinate !== undefined && object.coordinate !== null && !coordinate(object.coordinate))
+      || typeof object.hasContainer !== "boolean" || typeof object.canMove !== "boolean"
+      || !string(object.path, 1024) || !isVisualIdentity(object.visual)
+    ) return false;
+    const optionalIDs = [
+      "parentID", "ownerID", "containerID", "agentID", "sourceID", "sourceId", "inventoryObjectID",
+      "inventoryObjectId", "inventorySourceID", "inventorySourceId", "sourceObjectID", "lineageID",
+    ];
+    if (optionalIDs.some((key) => object[key] !== undefined && object[key] !== null && !isExactID(object[key]))) return false;
+    const optionalTextKeys = [
+      "owner", "locationKind", "deleteBlockReason", "attachmentRole", "location",
+      "definitionID", "definitionHash", "definitionNodeKey", "materializationOperationID", "materializationReason",
+    ];
+    if (optionalTextKeys.some((key) => object[key] !== undefined && object[key] !== null && !text(object[key], 256))) return false;
+    if (object.sourceRevision !== undefined && object.sourceRevision !== null
+      && (!Number.isSafeInteger(object.sourceRevision) || object.sourceRevision < 0)) return false;
+    const optionalBooleanKeys = [
+      "pinEligible", "deleteEligible", "fixedAttachment", "canDelete", "canDrop", "isHeld",
+      "isNested", "isDropped", "isUsing", "anchored",
+    ];
+    if (optionalBooleanKeys.some((key) => object[key] !== undefined && object[key] !== null && typeof object[key] !== "boolean")) return false;
+    if (object.custodyState !== undefined && object.custodyState !== null && !text(object.custodyState, 128)) return false;
+    if (object.lineage !== undefined && object.lineage !== null && !boundedJSON(object.lineage)) return false;
+    return true;
+  };
   const objectIDs = new Set();
   if (!value.objects.every((object) => validObject(object) && !objectIDs.has(object.id) && (objectIDs.add(object.id) || true))) {
     throw responseInvalidError();
@@ -2153,6 +2427,16 @@ function normalizedWorldSnapshot(value) {
   const usingObjectIDs = new Set();
   if (!usingObjects.every((object) => validObject(object)
     && !usingObjectIDs.has(object.id) && (usingObjectIDs.add(object.id) || true))) {
+    throw responseInvalidError();
+  }
+  const indexIDs = new Set();
+  if (!objectIndex.every((object) => validObject(object)
+    && !indexIDs.has(object.id) && (indexIDs.add(object.id) || true))) {
+    throw responseInvalidError();
+  }
+  const selectableIDs = new Set();
+  if (!selectableObjects.every((object) => validObject(object)
+    && !selectableIDs.has(object.id) && (selectableIDs.add(object.id) || true))) {
     throw responseInvalidError();
   }
   if (!notifications.every((report) => (
@@ -2167,7 +2451,18 @@ function normalizedWorldSnapshot(value) {
   ))) throw responseInvalidError();
   // Keep the old in-memory spelling as an alias for legacy rendering code;
   // the transport and all new callers use `notifications`.
-  return { ...value, usingObjects, notifications, reports: notifications, availability };
+  const canonicalIndexFields = hasCanonicalObjectIndex
+    ? { objectIndex, selectableObjects }
+    : { objectIndex: undefined, selectableObjects: undefined };
+  return {
+    ...value,
+    usingObjects,
+    ...canonicalIndexFields,
+    notifications,
+    reports: notifications,
+    concreteObjectCount,
+    availability,
+  };
 }
 
 const WEB_MANAGEMENT_KINDS = new Set(["text", "integer", "decimal", "boolean", "choice", "url", "path", "secret"]);
@@ -2275,6 +2570,34 @@ function strictWebManagementField(field) {
   return true;
 }
 
+const WEB_MANAGEMENT_REGION_ROLES = new Set([
+  "context", "navigation", "collection", "detail", "composer",
+]);
+
+function strictWebManagementPresentation(value, { actionIDs, viewIDs }) {
+  if (!strictWebObject(value) || Object.keys(value).sort().join(",") !== "regions") return false;
+  if (!Array.isArray(value.regions) || value.regions.length > 8) return false;
+  const regionIDs = new Set();
+  const roles = new Set();
+  for (const region of value.regions) {
+    if (!strictWebObject(region)) return false;
+    const allowed = new Set(["id", "role", "view_id", "action_id"]);
+    if (Object.keys(region).some((key) => !allowed.has(key))) return false;
+    if (!strictWebString(region.id, 128) || regionIDs.has(region.id)) return false;
+    if (!WEB_MANAGEMENT_REGION_ROLES.has(region.role) || roles.has(region.role)) return false;
+    const viewID = region.view_id;
+    const actionID = region.action_id;
+    if ((viewID === undefined || viewID === null) && (actionID === undefined || actionID === null)) return false;
+    if (viewID !== undefined && viewID !== null
+      && (!strictWebString(viewID, 128) || !viewIDs.has(viewID))) return false;
+    if (actionID !== undefined && actionID !== null
+      && (!strictWebString(actionID, 128) || !actionIDs.has(actionID))) return false;
+    regionIDs.add(region.id);
+    roles.add(region.role);
+  }
+  return true;
+}
+
 function strictWebManagementContract(value) {
   if (!strictWebObject(value)) return false;
   // Inventory Config contracts have a `fields` array. World objects expose
@@ -2284,11 +2607,13 @@ function strictWebManagementContract(value) {
   // world-shaped contract, never as a way to bypass field validation on an
   // Inventory response.
   const hasFields = Object.prototype.hasOwnProperty.call(value, "fields");
-  const keys = Object.keys(value).sort().join(",");
-  const allowedKeys = hasFields
-    ? ["actions,fields,notifications,views", "actions,fields,reports,views"]
-    : ["actions,notifications,views", "actions,reports,views"];
-  if (!allowedKeys.includes(keys)) return false;
+  const allowedKeys = new Set([
+    "actions", "views", "notifications", "reports", "presentation",
+    ...(hasFields ? ["fields"] : []),
+  ]);
+  if (Object.keys(value).some((key) => !allowedKeys.has(key))) return false;
+  if (!Object.prototype.hasOwnProperty.call(value, "actions")
+    || !Object.prototype.hasOwnProperty.call(value, "views")) return false;
   const notificationValues = Array.isArray(value.notifications) ? value.notifications : value.reports;
   if (!Array.isArray(notificationValues)) return false;
   if (value.notifications !== undefined && value.reports !== undefined) return false;
@@ -2384,7 +2709,34 @@ function strictWebManagementContract(value) {
     if (report.maximumPayloadBytes !== undefined && report.maximumPayloadBytes !== null && (!Number.isSafeInteger(report.maximumPayloadBytes) || report.maximumPayloadBytes < 1 || report.maximumPayloadBytes > 1_048_576)) return false;
     if (!strictWebKindMap(report.payload)) return false;
   }
+  if (value.presentation !== undefined && value.presentation !== null
+    && !strictWebManagementPresentation(value.presentation, { actionIDs, viewIDs })) return false;
   return true;
+}
+
+function validObjectWorkspace(value) {
+  if (!strictWebObject(value)) return false;
+  const keys = Object.keys(value);
+  if (keys.some((key) => !["title", "summary", "regions", "selectedRegionID"].includes(key))) return false;
+  if (value.title !== undefined && value.title !== null && !strictWebString(value.title, 256)) return false;
+  if (value.summary !== undefined && value.summary !== null && !strictWebString(value.summary, 2_048, { empty: true })) return false;
+  if (value.selectedRegionID !== undefined && value.selectedRegionID !== null && !strictWebString(value.selectedRegionID, 128)) return false;
+  if (!Array.isArray(value.regions) || value.regions.length > 8) return false;
+  const regionIDs = new Set();
+  return value.regions.every((region) => {
+    if (!strictWebObject(region)) return false;
+    const regionKeys = Object.keys(region);
+    if (regionKeys.some((key) => !["id", "label", "kind", "summary", "items", "selectedItemID", "actions"].includes(key))) return false;
+    if (!strictWebString(region.id, 128) || regionIDs.has(region.id)) return false;
+    regionIDs.add(region.id);
+    if (!strictWebString(region.label, 256)) return false;
+    if (region.kind !== undefined && region.kind !== null && !strictWebString(region.kind, 64)) return false;
+    if (region.summary !== undefined && region.summary !== null && !strictWebString(region.summary, 1_024, { empty: true })) return false;
+    if (region.selectedItemID !== undefined && region.selectedItemID !== null && !strictWebString(region.selectedItemID, 256)) return false;
+    if (!Array.isArray(region.items) || region.items.length > 256 || !region.items.every((item) => strictWebJSON(item))) return false;
+    if (region.actions !== undefined && region.actions !== null && (!Array.isArray(region.actions) || region.actions.length > 32 || !region.actions.every((item) => strictWebJSON(item)))) return false;
+    return true;
+  });
 }
 
 function normalizedObjectSnapshot(value) {
@@ -2419,9 +2771,12 @@ function normalizedObjectSnapshot(value) {
   if (value.interface !== undefined && value.interface !== null) {
     if (
       !strictWebObject(value.interface)
-      || Object.keys(value.interface).sort().join(",") !== "base,object"
+      || Object.keys(value.interface).some((key) => !["base", "object", "workspace"].includes(key))
+      || !Object.prototype.hasOwnProperty.call(value.interface, "base")
+      || !Object.prototype.hasOwnProperty.call(value.interface, "object")
       || !strictWebJSON(value.interface.base)
       || !strictWebManagementContract(value.interface.object)
+      || (value.interface.workspace !== undefined && value.interface.workspace !== null && !validObjectWorkspace(value.interface.workspace))
     ) throw responseInvalidError();
   } else if (value.state === "available") {
     throw responseInvalidError();
@@ -2434,7 +2789,14 @@ function normalizedObjectSnapshot(value) {
   if (
     typeof object !== "object"
     || Array.isArray(object)
-    || Object.keys(object).some((key) => !new Set(["id", "name", "type", "summary", "coordinate", "hasContainer", "canMove", "path", "visual"]).has(key))
+    || Object.keys(object).some((key) => !new Set([
+      "id", "name", "type", "summary", "coordinate", "hasContainer", "canMove", "path", "visual",
+      "parentID", "ownerID", "containerID", "agentID", "sourceID", "sourceId", "inventoryObjectID", "inventoryObjectId",
+      "inventorySourceID", "inventorySourceId", "sourceObjectID", "lineageID", "owner", "locationKind",
+      "deleteBlockReason", "attachmentRole", "location", "pinEligible", "deleteEligible", "fixedAttachment",
+      "canDelete", "canDrop", "isHeld", "isNested", "isDropped", "isUsing", "anchored", "custodyState", "lineage",
+      "subtitle", "workspace", "sourceRevision", "definitionID", "definitionHash", "definitionNodeKey", "materializationOperationID", "materializationReason",
+    ]).has(key))
     || !isExactID(object.id)
     || typeof object.name !== "string" || object.name.length === 0 || object.name.length > 256
     || typeof object.type !== "string" || object.type.length === 0 || object.type.length > 256
@@ -2446,8 +2808,110 @@ function normalizedObjectSnapshot(value) {
     || typeof object.canMove !== "boolean"
     || typeof object.path !== "string" || object.path.length === 0 || object.path.length > 1024
     || !isVisualIdentity(object.visual)
+    || [
+      "parentID", "ownerID", "containerID", "agentID", "sourceID", "sourceId", "inventoryObjectID", "inventoryObjectId",
+      "inventorySourceID", "inventorySourceId", "sourceObjectID", "lineageID",
+    ].some((key) => object[key] !== undefined && object[key] !== null && !isExactID(object[key]))
+    || ["owner", "locationKind", "deleteBlockReason", "attachmentRole", "location"].some((key) => object[key] !== undefined && object[key] !== null && (typeof object[key] !== "string" || object[key].length > 256))
+    || ["definitionID", "definitionHash", "definitionNodeKey", "materializationOperationID", "materializationReason"].some((key) => object[key] !== undefined && object[key] !== null && (typeof object[key] !== "string" || object[key].length > 256))
+    || (object.sourceRevision !== undefined && object.sourceRevision !== null
+      && (!Number.isSafeInteger(object.sourceRevision) || object.sourceRevision < 0))
+    || ["pinEligible", "deleteEligible", "fixedAttachment", "canDelete", "canDrop", "isHeld", "isNested", "isDropped", "isUsing", "anchored"].some((key) => object[key] !== undefined && object[key] !== null && typeof object[key] !== "boolean")
+    || (object.custodyState !== undefined && object.custodyState !== null && (typeof object.custodyState !== "string" || object.custodyState.length > 128))
+    || (object.lineage !== undefined && object.lineage !== null && !strictWebJSON(object.lineage))
+    || (object.subtitle !== undefined && object.subtitle !== null && (typeof object.subtitle !== "string" || object.subtitle.length > 128))
+    || (object.workspace !== undefined && object.workspace !== null && !validObjectWorkspace(object.workspace))
   ) throw responseInvalidError();
   return value;
+}
+
+// The full exact-object index is cursor-paged by the host. Keep its page
+// validator independent from the World map validator so a page can grow past
+// the map's compatibility 256-row projection without weakening any object
+// identity, lineage, or location checks.
+function validWorldObjectIndexEntry(object) {
+  if (!strictWebObject(object)) return false;
+  const allowed = new Set([
+    "id", "sourceID", "sourceRevision", "definitionID", "definitionHash",
+    "definitionNodeKey", "materializationOperationID", "materializationReason",
+    "name", "type", "summary", "coordinate", "hasContainer", "canMove",
+    "fixedAttachment", "attachmentRole", "canDrop", "canDelete",
+    "deleteBlockReason", "pinEligible", "locationKind", "path", "visual",
+  ]);
+  if (Object.keys(object).some((key) => !allowed.has(key))) return false;
+  if (!isExactID(object.id)
+    || !strictWebString(object.name, 256)
+    || !strictWebString(object.type, 256)
+    || !strictWebString(object.summary, 2_048, { empty: true })
+    || !isVisualIdentity(object.visual)
+    || !strictWebString(object.locationKind, 64)
+    || !strictWebString(object.path, 1_024)) return false;
+  if (object.coordinate !== undefined && object.coordinate !== null) {
+    if (!strictWebObject(object.coordinate)
+      || Object.keys(object.coordinate).some((key) => !["x", "y"].includes(key))
+      || !Number.isSafeInteger(object.coordinate.x)
+      || !Number.isSafeInteger(object.coordinate.y)) return false;
+  }
+  for (const key of ["sourceID", "definitionID", "materializationOperationID"]) {
+    if (object[key] !== undefined && object[key] !== null
+      && (key === "sourceID" ? !isExactID(object[key]) : !strictWebString(object[key], 256))) return false;
+  }
+  for (const key of ["sourceRevision"]) {
+    if (object[key] !== undefined && object[key] !== null
+      && (!Number.isSafeInteger(object[key]) || object[key] < 0)) return false;
+  }
+  for (const key of ["definitionHash", "definitionNodeKey", "materializationReason", "attachmentRole", "deleteBlockReason"]) {
+    if (object[key] !== undefined && object[key] !== null
+      && !strictWebString(object[key], 256, { empty: key === "materializationReason" })) return false;
+  }
+  for (const key of ["hasContainer", "canMove", "fixedAttachment", "canDrop", "canDelete", "pinEligible"]) {
+    if (typeof object[key] !== "boolean") return false;
+  }
+  return true;
+}
+
+function normalizedWorldObjectIndexPage(value) {
+  if (!strictWebObject(value)) throw responseInvalidError();
+  const allowed = new Set([
+    "state", "message", "worldID", "objects", "concreteObjectCount", "nextCursor", "availability",
+  ]);
+  if (Object.keys(value).some((key) => !allowed.has(key))) throw responseInvalidError();
+  if (![
+    "available", "unavailable",
+  ].includes(value.state)) throw responseInvalidError();
+  if (value.state === "available" && !isExactID(value.worldID)) throw responseInvalidError();
+  if (value.worldID !== undefined && value.worldID !== null && !isExactID(value.worldID)) throw responseInvalidError();
+  if (value.message !== undefined && value.message !== null && !strictWebString(value.message, 2_048)) throw responseInvalidError();
+  if (!Array.isArray(value.objects) || value.objects.length > 256
+    || !Number.isSafeInteger(value.concreteObjectCount)
+    || value.concreteObjectCount < 0 || value.concreteObjectCount > 1_000_000
+    || value.concreteObjectCount < value.objects.length
+    || (value.nextCursor !== undefined && value.nextCursor !== null && !isExactID(value.nextCursor))) {
+    throw responseInvalidError();
+  }
+  const objectIDs = new Set();
+  if (!value.objects.every((object) => validWorldObjectIndexEntry(object)
+    && !objectIDs.has(object.id) && (objectIDs.add(object.id) || true))) {
+    throw responseInvalidError();
+  }
+  const availability = value.availability === undefined
+    ? { state: "ready", issues: [] }
+    : value.availability;
+  if (!strictWebObject(availability)
+    || Object.keys(availability).some((key) => !["state", "issues"].includes(key))
+    || !["ready", "degraded"].includes(availability.state)
+    || !Array.isArray(availability.issues) || availability.issues.length > 32
+    || !availability.issues.every((issue) => (
+      strictWebObject(issue)
+      && Object.keys(issue).every((key) => ["code", "scope", "subjectID"].includes(key))
+      && strictWebString(issue.code, 64)
+      && strictWebString(issue.scope, 64)
+      && (issue.subjectID === undefined || issue.subjectID === null || strictWebString(issue.subjectID, 128))
+    ))
+    || (availability.state === "ready" && availability.issues.length > 0)) {
+    throw responseInvalidError();
+  }
+  return { ...value, availability };
 }
 
 async function loadWorld({
@@ -2534,6 +2998,7 @@ function renderSnapshot(mode, camera = null) {
   renderAgents(snapshot);
   renderReports(snapshot);
   renderInventory(snapshot);
+  renderWorldObjectIndexSummary(snapshot);
   renderPins();
 
   const available = snapshot?.state === "available" && isExactID(snapshot.selectedWorldID);
@@ -2641,6 +3106,7 @@ function renderUnavailable(description, error = null) {
   clearConsoleContext();
   renderWorldPicker(null);
   renderAgents(null);
+  renderWorldObjectIndexSummary(null);
   elements.pinnedObjects.replaceChildren();
   elements.reportList.replaceChildren();
   elements.worldLayer.replaceChildren();
@@ -2726,18 +3192,174 @@ function renderWorldPicker(snapshot) {
   createRow.append(icon("plus"));
   createRow.append(node("span", "row-title", "Create new world"));
   createRow.append(node("span", "menu-meta", ""));
-  createRow.addEventListener("click", openWorldCreateDialog);
+  createRow.addEventListener("click", () => openWorldCreateDialog());
   elements.worldMenu.append(createRow);
 }
 
-function openWorldCreateDialog() {
+function worldCreateTemplateOptions() {
+  const templates = domainSnapshotFor("templates")?.templates || [];
+  const values = [
+    {
+      id: "default-khoros",
+      key: "built-in:default-khoros",
+      kind: "built-in",
+      label: "default-khoros",
+      summary: "Standard World foundation",
+      builtIn: true,
+    },
+    {
+      id: "empty",
+      key: "empty",
+      kind: "empty",
+      label: "Empty",
+      summary: "Start with no template objects",
+      builtIn: true,
+    },
+  ];
+  const seenBuiltIns = new Set(["default-khoros"]);
+  for (const template of templates) {
+    if (!strictWebString(template?.id, 512)) continue;
+    const builtIn = templateIsBuiltIn(template);
+    const version = strictWebString(template.version, 128) ? template.version : null;
+    const contentHash = strictWebString(template.contentHash, 128) ? template.contentHash : null;
+    if (builtIn) {
+      // The well-known default is rendered synchronously so World creation
+      // stays usable while the catalog loads. Do not duplicate it when the
+      // authoritative catalog arrives.
+      if (seenBuiltIns.has(template.id) || !version || !contentHash) continue;
+      seenBuiltIns.add(template.id);
+      values.push({
+        id: template.id,
+        key: `built-in:${template.id}@${version}#${contentHash}`,
+        kind: "built-in",
+        version,
+        contentHash,
+        label: template.displayName || template.id,
+        summary: template.summary || `${template.id}@${version}`,
+        builtIn: true,
+      });
+      continue;
+    }
+    // A personal template is identified by all three values. An ID alone is
+    // not enough: immutable versions may legitimately share the same ID.
+    if (!version || !contentHash) continue;
+    values.push({
+      id: template.id,
+      key: `user:${template.id}@${version}#${contentHash}`,
+      kind: "user",
+      version,
+      contentHash,
+      label: template.displayName || template.id,
+      summary: template.summary || `${template.id}@${version}`,
+      builtIn: false,
+    });
+  }
+  return values;
+}
+
+function findWorldCreateTemplate(selection) {
+  const options = worldCreateTemplateOptions();
+  if (selection && typeof selection === "object") {
+    if (selection.key) {
+      const byKey = options.find((option) => option.key === selection.key);
+      if (byKey) return byKey;
+    }
+    if (selection.id && selection.version && selection.contentHash) {
+      const byIdentity = options.find((option) => (
+        option.id === selection.id
+        && option.version === selection.version
+        && option.contentHash === selection.contentHash
+      ));
+      if (byIdentity) return byIdentity;
+    }
+    selection = selection.id;
+  }
+  if (typeof selection === "string") {
+    return options.find((option) => option.key === selection)
+      || options.find((option) => option.id === selection);
+  }
+  return null;
+}
+
+function setWorldCreateTemplate(templateSelection) {
+  const options = worldCreateTemplateOptions();
+  const selected = findWorldCreateTemplate(templateSelection) || options[0];
+  state.worldCreateTemplateID = selected.id;
+  state.worldCreateTemplateSelection = { ...selected };
+  if (elements.worldTemplateChoiceValue) {
+    elements.worldTemplateChoiceValue.textContent = selected.kind === "user" && selected.version
+      ? `${selected.label} · ${selected.version}`
+      : selected.label;
+  }
+  if (elements.worldTemplateChoiceTrigger) {
+    elements.worldTemplateChoiceTrigger.setAttribute("aria-label", `Template: ${selected.label}`);
+  }
+  if (elements.worldTemplateChoiceHint) elements.worldTemplateChoiceHint.textContent = selected.summary;
+  for (const row of elements.worldTemplateChoiceMenu?.querySelectorAll("[role='menuitemradio']") || []) {
+    const active = row.dataset.templateKey === selected.key;
+    row.setAttribute("aria-checked", active ? "true" : "false");
+    row.classList.toggle("is-selected", active);
+    const check = row.querySelector(".menu-check");
+    if (check) check.hidden = !active;
+  }
+  return selected;
+}
+
+function renderWorldCreateTemplateChoices() {
+  const menu = elements.worldTemplateChoiceMenu;
+  if (!menu) return;
+  menu.replaceChildren();
+  for (const option of worldCreateTemplateOptions()) {
+    const row = node("button", "menu-row");
+    row.type = "button";
+    markWebAction(row);
+    row.setAttribute("role", "menuitemradio");
+    row.dataset.templateKey = option.key;
+    const copy = node("span", "row-copy");
+    copy.append(node("strong", "row-title", option.label));
+    copy.append(node("span", "row-subtitle", option.summary));
+    const check = icon("check", "menu-check", "Selected");
+    check.hidden = true;
+    row.append(
+      icon(option.id === "empty" ? "archive" : option.builtIn ? "shield" : "file-text"),
+      copy,
+      check,
+    );
+    row.addEventListener("click", () => {
+      setWorldCreateTemplate(option.key);
+      closeActiveSurface({ restoreFocus: false });
+      elements.worldTemplateChoiceTrigger.focus({ preventScroll: true });
+    });
+    menu.append(row);
+  }
+  setWorldCreateTemplate(state.worldCreateTemplateSelection?.key || state.worldCreateTemplateID || "default-khoros");
+}
+
+function openWorldCreateDialog(templateSelection = null, { returnFocus = elements.worldTrigger } = {}) {
   if (!guardWebAction()) return;
   closeActiveSurface({ restoreFocus: false });
-  state.worldCreateReturnFocus = elements.worldTrigger;
+  state.worldCreateReturnFocus = returnFocus;
+  renderWorldCreateTemplateChoices();
+  const requestedTemplate = findWorldCreateTemplate(templateSelection) || findWorldCreateTemplate("default-khoros");
+  const requestedTemplateKey = requestedTemplate?.key || "built-in:default-khoros";
+  setWorldCreateTemplate(requestedTemplateKey);
   elements.worldCreateError.hidden = true;
   elements.worldCreateError.textContent = "";
   if (!elements.worldNameInput.value) elements.worldNameInput.value = "world";
   elements.worldCreateBackdrop.hidden = false;
+  // The World picker can be opened directly from the shell before the
+  // Templates destination has ever been visited. Load that catalog lazily so
+  // personal/built-in choices appear in the selector without making World
+  // creation depend on a prior navigation step.
+  const generation = state.webLifecycleGeneration;
+  void loadDomainSnapshot("templates", { quiet: true }).then((snapshot) => {
+    if (!webGenerationCurrent(generation) || !snapshot || elements.worldCreateBackdrop.hidden) return;
+    renderWorldCreateTemplateChoices();
+    setWorldCreateTemplate(requestedTemplateKey);
+  }).catch(() => {
+    // default-khoros and Empty were rendered synchronously above; a template
+    // catalog failure should not turn the basic World form into a dead end.
+  });
   window.requestAnimationFrame(() => {
     elements.worldNameInput.focus({ preventScroll: true });
     elements.worldNameInput.select();
@@ -2752,10 +3374,372 @@ function closeWorldCreateDialog({ restoreFocus = true, force = false } = {}) {
   if (restoreFocus && returnFocus?.isConnected) returnFocus.focus({ preventScroll: true });
 }
 
+function templateCreateWorldOptions() {
+  const worlds = Array.isArray(state.knownWorlds) ? state.knownWorlds : [];
+  const selectedID = state.snapshot?.selectedWorldID || state.currentWorldID;
+  return worlds
+    .filter((world) => isExactID(world?.id) && typeof world?.name === "string")
+    .sort((left, right) => (
+      (left.id === selectedID ? -1 : 0) - (right.id === selectedID ? -1 : 0)
+      || String(left.name).localeCompare(String(right.name))
+      || left.id.localeCompare(right.id)
+    ));
+}
+
+function setTemplateCreateWorld(worldID) {
+  const options = templateCreateWorldOptions();
+  const selected = options.find((world) => world.id === worldID) || options[0] || null;
+  state.templateCreateWorldID = selected?.id || null;
+  if (elements.templateCreateWorldValue) {
+    elements.templateCreateWorldValue.textContent = selected?.name || "Choose a World…";
+  }
+  if (elements.templateCreateWorldTrigger) {
+    elements.templateCreateWorldTrigger.setAttribute(
+      "aria-label",
+      selected ? `Source World: ${selected.name}` : "Choose a source World",
+    );
+  }
+  if (elements.templateCreateWorldHint) {
+    elements.templateCreateWorldHint.textContent = selected
+      ? "Only objects in the spatial World are captured; agent custody and private state are excluded."
+      : "Create or open a World before capturing a template.";
+  }
+  for (const row of elements.templateCreateWorldMenu?.querySelectorAll("[role='menuitemradio']") || []) {
+    const active = row.dataset.worldID === selected?.id;
+    row.setAttribute("aria-checked", active ? "true" : "false");
+    row.classList.toggle("is-selected", active);
+    const check = row.querySelector(".menu-check");
+    if (check) check.hidden = !active;
+  }
+  return selected;
+}
+
+function renderTemplateCreateWorldChoices() {
+  const menu = elements.templateCreateWorldMenu;
+  if (!menu) return;
+  menu.replaceChildren();
+  for (const world of templateCreateWorldOptions()) {
+    const row = node("button", "menu-row");
+    row.type = "button";
+    markWebAction(row);
+    row.setAttribute("role", "menuitemradio");
+    row.dataset.worldID = world.id;
+    row.append(icon("globe"));
+    const copy = node("span", "row-copy");
+    copy.append(node("span", "row-title", world.name));
+    copy.append(node("code", "row-subtitle identity-code", world.id));
+    row.append(copy);
+    const check = icon("check", "menu-check", "Selected");
+    check.hidden = true;
+    row.append(check);
+    row.addEventListener("click", () => {
+      setTemplateCreateWorld(world.id);
+      closeActiveSurface({ restoreFocus: false });
+      elements.templateCreateWorldTrigger?.focus({ preventScroll: true });
+      clearTemplateCreatePreview();
+    });
+    menu.append(row);
+  }
+  setTemplateCreateWorld(state.templateCreateWorldID || state.snapshot?.selectedWorldID);
+}
+
+function validTemplateCreateIdentifier(value) {
+  return typeof value === "string"
+    && value.length > 0
+    && value.length <= 256
+    && !value.includes("\0")
+    && !value.includes("\n")
+    && !value.includes("\r")
+    && value.trim() !== ""
+    && !/\s/u.test(value);
+}
+
+function validTemplateCreateVersion(value) {
+  if (typeof value !== "string") return false;
+  const pieces = value.split(".");
+  return pieces.length === 3
+    && pieces.every((piece) => /^\d+$/.test(piece) && (piece.length === 1 || piece[0] !== "0"));
+}
+
+function validTemplateCreateText(value, maximum, { empty = false } = {}) {
+  return typeof value === "string"
+    && (empty || value.length > 0)
+    && value.length <= maximum
+    && !value.includes("\0")
+    && !value.includes("\n")
+    && !value.includes("\r");
+}
+
+function templateCreatePayload() {
+  const worldID = state.templateCreateWorldID;
+  const templateID = elements.templateCreateID?.value.trim() || "";
+  const version = elements.templateCreateVersion?.value.trim() || "";
+  const displayName = elements.templateCreateName?.value.trim() || "";
+  const summary = elements.templateCreateSummary?.value || "";
+  if (!isExactID(worldID)
+    || !validTemplateCreateIdentifier(templateID)
+    || !validTemplateCreateVersion(version)
+    || !validTemplateCreateText(displayName, 128)
+    || !validTemplateCreateText(summary, 512, { empty: true })) return null;
+  return {
+    world_id: worldID,
+    template_id: templateID,
+    version,
+    display_name: displayName,
+    summary,
+  };
+}
+
+function templateCreateSignature(payload) {
+  if (!payload) return null;
+  return [payload.world_id, payload.template_id, payload.version, payload.display_name, payload.summary].join("\u001f");
+}
+
+function setTemplateCreateError(message) {
+  if (!elements.templateCreateError) return;
+  elements.templateCreateError.textContent = message;
+  elements.templateCreateError.hidden = !message;
+}
+
+function clearTemplateCreatePreview() {
+  state.templateCreatePreview = null;
+  state.templateCreatePreviewSignature = null;
+  if (elements.templateCreatePreviewPanel) elements.templateCreatePreviewPanel.hidden = true;
+  if (elements.templateCreateCounts) elements.templateCreateCounts.replaceChildren();
+  if (elements.templateCreateExclusions) elements.templateCreateExclusions.replaceChildren();
+  if (elements.templateCreateIssues) elements.templateCreateIssues.replaceChildren();
+  if (elements.templateCreateSubmit) elements.templateCreateSubmit.disabled = true;
+  if (elements.templateCreatePreviewState) elements.templateCreatePreviewState.textContent = "Not previewed";
+}
+
+function templateCreateResponseIsHash(value) {
+  return typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+}
+
+function validateTemplateCreateResponse(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw responseInvalidError();
+  const requiredStrings = ["state", "world_id", "world_name", "world_fingerprint", "template_id", "version", "display_name", "summary"];
+  if (!requiredStrings.every((key) => strictWebString(value[key], key === "summary" || key === "display_name" ? 512 : 256))) throw responseInvalidError();
+  if (!new Set(["preview", "created"]).has(value.state)
+    || !isExactID(value.world_id)
+    || !validTemplateCreateVersion(value.version)
+    || typeof value.can_create !== "boolean"
+    || !Number.isSafeInteger(value.included_object_count) || value.included_object_count < 0
+    || !Number.isSafeInteger(value.included_source_count) || value.included_source_count < 0
+    || !Number.isSafeInteger(value.excluded_object_count) || value.excluded_object_count < 0
+    || !Array.isArray(value.exclusions) || value.exclusions.length > 256
+    || !Array.isArray(value.issues) || value.issues.length > 64
+    || (value.content_hash !== null && value.content_hash !== undefined && !templateCreateResponseIsHash(value.content_hash))) {
+    throw responseInvalidError();
+  }
+  if (!value.exclusions.every((item) => (
+    item && typeof item === "object" && !Array.isArray(item)
+    && isExactID(item.object_id)
+    && strictWebString(item.reason, 128)
+    && (item.ancestor_object_id === null || item.ancestor_object_id === undefined || isExactID(item.ancestor_object_id))
+  ))) throw responseInvalidError();
+  if (!value.issues.every((item) => (
+    item && typeof item === "object" && !Array.isArray(item)
+    && (item.object_id === null || item.object_id === undefined || isExactID(item.object_id))
+    && strictWebString(item.code, 128)
+    && strictWebString(item.message, 256)
+  ))) throw responseInvalidError();
+  return value;
+}
+
+function renderTemplateCreatePreview(value) {
+  state.templateCreatePreview = value;
+  if (!elements.templateCreatePreviewPanel) return;
+  elements.templateCreatePreviewPanel.hidden = false;
+  elements.templateCreatePreviewState.textContent = value.can_create ? "Ready to create" : "Needs attention";
+  elements.templateCreateCounts.replaceChildren(
+    templateCaptureCount(value.included_object_count, "Objects included"),
+    templateCaptureCount(value.included_source_count, "Sources included"),
+    templateCaptureCount(value.excluded_object_count, "Objects excluded"),
+  );
+  const renderList = (target, title, rows, empty) => {
+    target.replaceChildren();
+    if (!rows.length) return;
+    target.append(node("h3", "", title));
+    const list = node("ul");
+    for (const row of rows.slice(0, 24)) list.append(row);
+    target.append(list);
+    if (rows.length > 24) target.append(node("span", "", `Showing 24 of ${rows.length}.`));
+    if (empty) target.append(node("span", "", empty));
+  };
+  renderList(
+    elements.templateCreateExclusions,
+    "Excluded from capture",
+    value.exclusions.map((item) => node("li", "", `${formatKey(item.reason)} · ${item.object_id}`)),
+  );
+  renderList(
+    elements.templateCreateIssues,
+    "Needs attention",
+    value.issues.map((item) => node("li", "", `${formatKey(item.code)}${item.object_id ? ` · ${item.object_id}` : ""}: ${item.message}`)),
+  );
+  elements.templateCreateSubmit.disabled = !value.can_create || state.templateCreateInFlight;
+}
+
+function templateCaptureCount(value, label) {
+  const item = node("div", "template-capture-count");
+  item.append(node("strong", "", String(value)), node("span", "", label));
+  return item;
+}
+
+function setTemplateCreateBusy(busy, mode = null) {
+  state.templateCreateInFlight = busy;
+  elements.templateCreateDialog?.setAttribute("aria-busy", busy ? "true" : "false");
+  for (const control of [
+    elements.templateCreateWorldTrigger,
+    elements.templateCreateID,
+    elements.templateCreateVersion,
+    elements.templateCreateName,
+    elements.templateCreateSummary,
+    elements.templateCreatePreviewButton,
+  ]) if (control) control.disabled = busy;
+  if (elements.templateCreateCancel) elements.templateCreateCancel.disabled = busy;
+  setWebActionBusy(elements.templateCreatePreviewButton, busy && mode === "preview");
+  setWebActionBusy(elements.templateCreateSubmit, busy && mode === "create");
+  if (elements.templateCreatePreviewButton) {
+    elements.templateCreatePreviewButton.lastElementChild.textContent = busy && mode === "preview" ? "Previewing…" : "Preview";
+  }
+  if (elements.templateCreateSubmitLabel) {
+    elements.templateCreateSubmitLabel.textContent = busy && mode === "create" ? "Creating…" : "Create template";
+  }
+  if (!busy && state.templateCreatePreview) {
+    elements.templateCreateSubmit.disabled = !state.templateCreatePreview.can_create
+      || state.templateCreatePreviewSignature !== templateCreateSignature(templateCreatePayload());
+  }
+}
+
+function templateCreateRequestError(error, action) {
+  if (error?.code === "validation" || error?.publicCode === "template_request_invalid") {
+    return action === "preview" ? "Check the World, ID, version, and display name." : "The template changed; preview it again.";
+  }
+  if (error?.publicCode === "contract_mismatch" || error?.code === RESPONSE_INVALID_ERROR_CODE) return RESPONSE_INVALID_MESSAGE;
+  return action === "preview" ? "The World could not be previewed." : "The template could not be created.";
+}
+
+async function requestTemplateCapture(path, payload) {
+  requireWebAction();
+  const generation = state.webLifecycleGeneration;
+  const controller = new AbortController();
+  state.templateCreateRequest = controller;
+  try {
+    const response = await fetchWebMutation(path, {
+      method: "POST",
+      headers: { Accept: "application/json", "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    }, { generation });
+    if (response.status === 400 || response.status === 422) {
+      const error = new Error("validation");
+      error.code = "validation";
+      throw error;
+    }
+    if (response.status !== (path.endsWith("/preview") ? 200 : 201)) {
+      throw await webResponseError(response, { generation });
+    }
+    return validateTemplateCreateResponse(await webJSONResponse(response, { generation }));
+  } finally {
+    if (state.templateCreateRequest === controller) state.templateCreateRequest = null;
+  }
+}
+
+async function submitTemplateCreatePreview() {
+  if (!guardWebAction() || state.templateCreateInFlight) return;
+  const payload = templateCreatePayload();
+  if (!payload) {
+    setTemplateCreateError("Choose a World and enter a valid ID, version, and display name.");
+    return;
+  }
+  setTemplateCreateError("");
+  setTemplateCreateBusy(true, "preview");
+  try {
+    const response = await requestTemplateCapture("/api/v1/templates/preview", payload);
+    state.templateCreatePreviewSignature = templateCreateSignature(payload);
+    renderTemplateCreatePreview(response);
+  } catch (error) {
+    if (error?.name !== "AbortError") setTemplateCreateError(templateCreateRequestError(error, "preview"));
+  } finally {
+    setTemplateCreateBusy(false);
+  }
+}
+
+async function submitTemplateCreate(event) {
+  event.preventDefault();
+  if (!guardWebAction() || state.templateCreateInFlight) return;
+  const payload = templateCreatePayload();
+  const signature = templateCreateSignature(payload);
+  if (!payload) {
+    setTemplateCreateError("Choose a World and enter a valid ID, version, and display name.");
+    return;
+  }
+  if (!state.templateCreatePreview || state.templateCreatePreviewSignature !== signature) {
+    setTemplateCreateError("Preview this World before creating the template.");
+    return;
+  }
+  if (!state.templateCreatePreview.can_create) {
+    setTemplateCreateError("This World cannot be captured until the preview issues are resolved.");
+    return;
+  }
+  setTemplateCreateError("");
+  setTemplateCreateBusy(true, "create");
+  try {
+    const result = await requestTemplateCapture("/api/v1/templates", payload);
+    const createdKey = result.content_hash
+      ? `${result.template_id}@${result.version}#${result.content_hash}`
+      : `${result.template_id}@${result.version}`;
+    await loadDomainSnapshot("templates", { quiet: true });
+    nativeState().domainSelections.templates = { templateKey: createdKey };
+    closeTemplateCreateDialog({ restoreFocus: false, force: true });
+    if (state.webView === "templates") renderDomainView();
+    announce(`${result.display_name} created.`);
+  } catch (error) {
+    if (error?.name !== "AbortError") setTemplateCreateError(templateCreateRequestError(error, "create"));
+  } finally {
+    if (!elements.templateCreateBackdrop.hidden) setTemplateCreateBusy(false);
+  }
+}
+
+function openTemplateCreateDialog({ worldID = null, trigger = null } = {}) {
+  if (!guardWebAction()) return;
+  closeActiveSurface({ restoreFocus: false });
+  closeActionSheet({ restoreFocus: false });
+  state.templateCreateReturnFocus = trigger || (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+  state.templateCreatePreview = null;
+  state.templateCreatePreviewSignature = null;
+  state.templateCreateWorldID = worldID || state.snapshot?.selectedWorldID || state.currentWorldID || null;
+  if (elements.templateCreateID) elements.templateCreateID.value = "my-template";
+  if (elements.templateCreateVersion) elements.templateCreateVersion.value = "1.0.0";
+  if (elements.templateCreateName) elements.templateCreateName.value = "";
+  if (elements.templateCreateSummary) elements.templateCreateSummary.value = "";
+  renderTemplateCreateWorldChoices();
+  clearTemplateCreatePreview();
+  setTemplateCreateError("");
+  setTemplateCreateBusy(false);
+  elements.templateCreateBackdrop.hidden = false;
+  window.requestAnimationFrame(() => elements.templateCreateWorldTrigger?.focus({ preventScroll: true }));
+}
+
+function closeTemplateCreateDialog({ restoreFocus = true, force = false } = {}) {
+  if (elements.templateCreateBackdrop.hidden || (state.templateCreateInFlight && !force)) return;
+  state.templateCreateRequest?.abort?.();
+  state.templateCreateRequest = null;
+  state.templateCreateInFlight = false;
+  elements.templateCreateBackdrop.hidden = true;
+  state.templateCreatePreview = null;
+  state.templateCreatePreviewSignature = null;
+  const returnFocus = state.templateCreateReturnFocus;
+  state.templateCreateReturnFocus = null;
+  if (restoreFocus && returnFocus?.isConnected) returnFocus.focus({ preventScroll: true });
+}
+
 function setWorldCreateBusy(busy) {
   state.worldCreateInFlight = busy;
   elements.worldCreateDialog.setAttribute("aria-busy", busy ? "true" : "false");
   elements.worldNameInput.disabled = busy;
+  if (elements.worldTemplateChoiceTrigger) elements.worldTemplateChoiceTrigger.disabled = busy;
   elements.worldCreateCancel.disabled = busy;
   setWebActionBusy(elements.worldCreateSubmit, busy);
   elements.worldCreateSubmitLabel.textContent = busy ? "Creating…" : "Create";
@@ -2795,7 +3779,10 @@ async function submitWorldCreation(event) {
   setWorldCreateBusy(true);
   let created = null;
   try {
-    created = await requestWorldCreation(name);
+    created = await requestWorldCreation(
+      name,
+      state.worldCreateTemplateSelection || state.worldCreateTemplateID || "default-khoros",
+    );
     state.knownWorlds = [
       ...state.knownWorlds.filter((world) => world.id !== created.id),
       { id: created.id, name: created.name, isCurrent: true },
@@ -2808,6 +3795,7 @@ async function submitWorldCreation(event) {
     });
     setWorldCreateBusy(false);
     elements.worldNameInput.value = "world";
+    setWorldCreateTemplate("default-khoros");
     closeWorldCreateDialog({ restoreFocus: false, force: true });
     const opened = await restoreHumanViewForWorld(created.id, { historyMode: "replace" });
     elements.worldTrigger.focus({ preventScroll: true });
@@ -3297,15 +4285,186 @@ function renderInventory(snapshot) {
   elements.inventoryShortcut.setAttribute("aria-label", `Inventory, ${countLabel}`);
 }
 
+function renderWorldObjectIndexSummary(snapshot) {
+  const button = elements.worldObjectIndexButton;
+  const countElement = elements.worldObjectIndexCount;
+  if (!button || !countElement) return;
+  const worldID = snapshot?.selectedWorldID;
+  const available = snapshot?.state === "available" && isExactID(worldID);
+  button.hidden = !available;
+  if (!available) {
+    countElement.textContent = "";
+    button.setAttribute("aria-label", "World objects");
+    state.worldObjectIndexPage = null;
+    return;
+  }
+  const count = Number.isSafeInteger(snapshot.concreteObjectCount)
+    ? snapshot.concreteObjectCount
+    : Array.isArray(snapshot.objectIndex) ? snapshot.objectIndex.length : 0;
+  const label = `${count} concrete object${count === 1 ? "" : "s"}`;
+  countElement.textContent = label;
+  button.setAttribute("aria-label", `World objects, ${label}`);
+}
+
+function objectIndexLocationLabel(object) {
+  const kind = formatKey(String(object?.locationKind || "location"));
+  const path = typeof object?.path === "string" && object.path ? object.path : "Unavailable";
+  return `${kind} · ${path}`;
+}
+
+function renderWorldObjectIndexDialog() {
+  const page = state.worldObjectIndexPage;
+  resetDialogFrame(
+    "World objects",
+    "Every exact object in this World, including placed, nested, held, and attached instances.",
+  );
+  if (!page || page.state !== "available") {
+    elements.operationDetail.append(
+      node("p", "inline-status is-error", page?.message || "World objects are unavailable."),
+      resetDialogCancel(),
+    );
+    return;
+  }
+  const count = Number.isSafeInteger(page.concreteObjectCount) ? page.concreteObjectCount : page.objects.length;
+  elements.operationDetail.append(
+    node("p", "native-detail-copy", `${count} concrete object${count === 1 ? "" : "s"}. Select an exact object to open its Overview and Using surfaces.`),
+  );
+  if (page.availability?.state === "degraded") {
+    elements.operationDetail.append(
+      node("p", "native-notice native-notice-warning", "Some object details are unavailable. The exact object list remains bounded."),
+    );
+  }
+  const list = node("div", "object-index-list");
+  for (const object of page.objects) {
+    const name = humanObjectName(object);
+    const row = node("button", "object-index-row");
+    row.type = "button";
+    markWebAction(row);
+    row.setAttribute("aria-label", `Open ${name}, ${objectIndexLocationLabel(object)}`);
+    row.append(domainIconMark(object.visual, "native-chip-symbol"));
+    const copy = node("span", "object-index-row-copy");
+    copy.append(node("span", "object-index-row-title", name));
+    copy.append(node("code", "object-index-row-meta", object.id));
+    row.append(copy);
+    row.append(node("span", "object-index-more", formatKey(object.locationKind || "Object")));
+    row.append(node("span", "object-index-row-path", object.path || "Unavailable"));
+    row.addEventListener("click", () => {
+      closeActionSheet({ restoreFocus: false });
+      void openObject(object.id, elements.worldObjectIndexButton);
+    });
+    list.append(row);
+  }
+  if (!page.objects.length) {
+    list.append(node("p", "object-workspace-empty", "No concrete objects are currently materialized in this World."));
+  }
+  elements.operationDetail.append(list);
+  const actions = node("div", "object-index-actions");
+  if (page.nextCursor) {
+    const more = node("button", "secondary-button", state.worldObjectIndexLoading ? "Loading…" : "Load more objects");
+    more.type = "button";
+    more.disabled = state.worldObjectIndexLoading;
+    markWebAction(more, { available: !state.worldObjectIndexLoading });
+    more.addEventListener("click", () => void loadMoreWorldObjectIndex(more));
+    actions.append(more);
+  }
+  actions.append(resetDialogCancel());
+  elements.operationDetail.append(actions);
+}
+
+async function loadMoreWorldObjectIndex(trigger = null) {
+  const page = state.worldObjectIndexPage;
+  const worldID = page?.worldID;
+  const cursor = page?.nextCursor;
+  if (state.worldObjectIndexLoading || page?.state !== "available" || !isExactID(worldID) || !isExactID(cursor)) return;
+  const generation = state.webLifecycleGeneration;
+  const sequence = state.worldObjectIndexSequence;
+  state.worldObjectIndexLoading = true;
+  if (trigger) setWebActionBusy(trigger, true);
+  try {
+    const next = await requestWorldObjectIndexPage(worldID, { cursor, limit: 128, generation });
+    requireWebGeneration(generation);
+    if (sequence !== state.worldObjectIndexSequence) return;
+    if (next.state !== "available" || next.worldID !== worldID
+      || next.objects.some((object) => object.id <= cursor)) {
+      throw responseInvalidError();
+    }
+    const known = new Set(page.objects.map((object) => object.id));
+    if (next.objects.some((object) => known.has(object.id))) throw responseInvalidError();
+    state.worldObjectIndexPage = {
+      ...next,
+      objects: [...page.objects, ...next.objects],
+      concreteObjectCount: next.concreteObjectCount,
+    };
+    renderWorldObjectIndexDialog();
+  } catch (error) {
+    if (error?.code === "stale" || error?.name === "AbortError") return;
+    if (error?.code === RESPONSE_INVALID_ERROR_CODE) {
+      showToast(RESPONSE_INVALID_MESSAGE);
+    } else {
+      showToast("More World objects could not be loaded.");
+    }
+  } finally {
+    state.worldObjectIndexLoading = false;
+    if (trigger?.isConnected) setWebActionBusy(trigger, false);
+  }
+}
+
+async function openWorldObjectIndex(trigger = elements.worldObjectIndexButton) {
+  if (!guardWebAction({ notify: false })) return;
+  const worldID = state.snapshot?.selectedWorldID;
+  if (!isExactID(worldID) || !trigger) return;
+  const generation = state.webLifecycleGeneration;
+  const sequence = ++state.worldObjectIndexSequence;
+  state.worldObjectIndexLoading = true;
+  state.worldObjectIndexPage = null;
+  if (!openManagementDialog({
+    title: "World objects",
+    summary: "Every exact object in this World, including placed, nested, held, and attached instances.",
+    trigger,
+  })) {
+    state.worldObjectIndexLoading = false;
+    return;
+  }
+  resetDialogFrame("World objects", "Reading every exact object in this World…");
+  const loading = node("p", "inline-status", "Loading placed, nested, held, and attached objects…");
+  loading.setAttribute("role", "status");
+  loading.setAttribute("aria-live", "polite");
+  elements.operationDetail.append(loading, resetDialogCancel());
+  try {
+    const page = await requestWorldObjectIndexPage(worldID, { limit: 128, generation });
+    requireWebGeneration(generation);
+    if (sequence !== state.worldObjectIndexSequence || state.snapshot?.selectedWorldID !== worldID) return;
+    state.worldObjectIndexPage = page;
+    renderWorldObjectIndexDialog();
+  } catch (error) {
+    if (error?.code === "stale" || error?.name === "AbortError") return;
+    if (sequence !== state.worldObjectIndexSequence) return;
+    state.worldObjectIndexPage = {
+      state: "unavailable",
+      message: error?.code === RESPONSE_INVALID_ERROR_CODE
+        ? RESPONSE_INVALID_MESSAGE
+        : "World objects are unavailable.",
+      worldID,
+      objects: [],
+      concreteObjectCount: 0,
+      nextCursor: null,
+      availability: { state: "degraded", issues: [] },
+    };
+    renderWorldObjectIndexDialog();
+  } finally {
+    if (sequence === state.worldObjectIndexSequence) state.worldObjectIndexLoading = false;
+  }
+}
+
 async function renderPins() {
   const generation = state.webLifecycleGeneration;
   const snapshotAtStart = state.snapshot;
   const worldID = snapshotAtStart?.selectedWorldID;
-  const ids = pinnedIDs(worldID);
+  const ids = pinnedIDs(worldID, snapshotAtStart);
   elements.pinnedObjects.replaceChildren();
   if (!ids.length || !isExactID(worldID)) return;
 
-  const direct = new Map(worldUsingObjects(snapshotAtStart).map((object) => [object.id, object]));
+  const direct = new Map(worldSelectableObjects(snapshotAtStart).map((object) => [object.id, object]));
   let results;
   try {
     results = await Promise.all(
@@ -3345,14 +4504,16 @@ async function renderPins() {
     applySymbol(symbol, result.object?.visual);
     row.append(symbol);
     const copy = node("span", "row-copy");
-    copy.append(node("span", "row-title", result.object?.name || "Unavailable object"));
+    copy.append(node("span", "row-title", result.object ? humanObjectName(result.object) : "Unavailable"));
     copy.append(node("code", "row-subtitle", result.objectID));
     row.append(copy);
     if (result.object) {
-      row.setAttribute("aria-label", `Pinned object: ${result.object.name}`);
+      row.setAttribute("aria-label", `Pinned object: ${humanObjectName(result.object)}`);
       row.addEventListener("click", () => openObject(result.objectID, row));
     } else {
-      row.setAttribute("aria-label", "Unavailable pinned object. Activate to unpin.");
+      row.append(node("span", "menu-meta", "Unpin"));
+      row.setAttribute("aria-label", "Unavailable pinned object. Unpin.");
+      row.title = "Unpin unavailable object";
       row.addEventListener("click", () => {
         if (!guardWebAction()) return;
         setPinned(worldID, result.objectID, false);
@@ -3580,7 +4741,7 @@ function worldCell(coordinate, occupants) {
       applySymbol(symbol, object.visual);
       control.append(symbol);
     }
-    if (object) control.append(node("span", "entity-label", object.name));
+    if (object) control.append(node("span", "entity-label", humanObjectName(object)));
     if (occupants.agents.length > 1) {
       control.append(node("span", "cell-occupant-count", String(occupants.agents.length)));
     }
@@ -3609,7 +4770,7 @@ function worldCell(coordinate, occupants) {
 
 function descriptionForOccupants(occupants) {
   const names = [
-    ...occupants.objects.map((value) => `${value.name}, object`),
+    ...occupants.objects.map((value) => `${humanObjectName(value)}, object`),
     ...occupants.agents.map((value) => {
       const holding = value.primaryHeldObject ? ", holding an object" : "";
       return `${value.name}, agent${holding}`;
@@ -3650,16 +4811,510 @@ function handleCellClick(coordinate, occupants, trigger) {
   }
 }
 
-function quickMenuRow(iconName, label, action, meta = null) {
+function quickMenuRow(iconName, label, action, meta = null, { available = true } = {}) {
   const row = node("button", "menu-row");
   row.type = "button";
-  markWebAction(row);
+  markWebAction(row, { available });
   row.setAttribute("role", "menuitem");
+  if (!available) row.setAttribute("aria-disabled", "true");
   row.append(icon(iconName));
   row.append(node("span", "row-title", label));
   if (meta) row.append(node("span", "menu-meta", meta));
   row.addEventListener("click", action);
   return row;
+}
+
+function canDeleteWorldObject(object) {
+  return !isFixedBackpackAttachment(object)
+    && object?.deleteEligible !== false
+    && object?.canDelete !== false
+    // The canonical delete capability scopes the request by Inventory source
+    // as well as the exact concrete object. Do not open a form that can only
+    // fail because a legacy/partial projection omitted that lineage.
+    && isExactID(worldObjectSourceID(object));
+}
+
+function isBackpackForbiddenAction(action, source) {
+  if (!isFixedBackpackAttachment(source)) return false;
+  const description = [action?.id, action?.label, action?.summary, action?.title]
+    .filter((value) => typeof value === "string")
+    .join(" ")
+    .toLocaleLowerCase();
+  return /\b(drop|delete|remove|move|world)\b/.test(description)
+    || description.includes("inventorycopiesdelete")
+    || description.includes("worldobjectmove");
+}
+
+function worldObjectSourceID(object) {
+  const candidates = [
+    object?.sourceID,
+    object?.sourceId,
+    object?.inventoryObjectID,
+    object?.inventoryObjectId,
+    object?.inventorySourceID,
+    object?.inventorySourceId,
+    object?.sourceObjectID,
+    object?.lineage?.inventoryObjectID,
+    object?.lineage?.inventoryObjectId,
+    object?.lineage?.inventorySourceID,
+    object?.lineage?.inventorySourceId,
+    object?.lineage?.sourceID,
+    object?.lineage?.sourceId,
+  ];
+  return candidates.find(isExactID) || null;
+}
+
+function worldObjectSourceOptions(worldID) {
+  const snapshot = domainSnapshotFor("inventory");
+  const sources = Array.isArray(snapshot?.sources) ? snapshot.sources : [];
+  const unique = new Map();
+  for (const source of sources) {
+    if (!isExactID(source?.id) || unique.has(source.id)) continue;
+    const binding = source.worldBindingID || source.worldID;
+    if (binding && binding !== worldID) continue;
+    unique.set(source.id, source);
+  }
+  return Array.from(unique.values()).sort((left, right) => {
+    // Match the application service contract: sources already installed in
+    // this World are the first choices; reusable General sources follow.
+    // Keeping this ordering in the shared projection avoids a Web-only
+    // preference that would diverge from CLI completion.
+    const leftWorld = inventorySourceGroupID(left) === "general" ? 1 : 0;
+    const rightWorld = inventorySourceGroupID(right) === "general" ? 1 : 0;
+    return leftWorld - rightWorld
+      || String(left.name || left.id).localeCompare(String(right.name || right.id))
+      || left.id.localeCompare(right.id);
+  });
+}
+
+function renderWorldObjectSourceMenu(menu, sources, selectedID, onSelect) {
+  menu.replaceChildren();
+  for (const source of sources) {
+    const row = node("button", "menu-row");
+    row.type = "button";
+    markWebAction(row);
+    row.setAttribute("role", "menuitemradio");
+    row.dataset.sourceID = source.id;
+    const copy = node("span", "row-copy");
+    copy.append(node("strong", "row-title", source.name || source.id));
+    row.append(domainIconMark(source.visual, "menu-icon"), copy);
+    const origin = source.scope === "general" || inventorySourceGroupID(source) === "general"
+      ? "General"
+      : "World source";
+    row.append(node("span", "menu-meta", origin));
+    row.setAttribute("aria-checked", source.id === selectedID ? "true" : "false");
+    row.classList.toggle("is-selected", source.id === selectedID);
+    row.addEventListener("click", () => {
+      onSelect(source);
+      closeActiveSurface({ restoreFocus: false });
+    });
+    menu.append(row);
+  }
+}
+
+function cancelWorldCellMutationToken(token) {
+  if (typeof token !== "string" || !token) return;
+  void requestWorldCellMutation("cancel", { token }).catch(() => {});
+}
+
+function cancelWorldCellMutationChallenge() {
+  const token = state.worldCellMutationToken;
+  state.worldCellMutationToken = null;
+  window.clearInterval(state.worldCellMutationTimer);
+  state.worldCellMutationTimer = null;
+  cancelWorldCellMutationToken(token);
+}
+
+async function refreshAfterWorldCellMutation() {
+  const route = currentRoute();
+  await Promise.all([
+    loadWorld({ route, mode: "preserve-camera", quiet: true, suppressUnavailable: true }),
+    loadDomainSnapshot("inventory", { quiet: true }).catch(() => null),
+  ]);
+}
+
+async function openWorldObjectAddDialog(coordinate, trigger) {
+  if (!guardWebAction() || state.worldObjectMutationInFlight) return;
+  const worldID = state.snapshot?.selectedWorldID;
+  if (!isExactID(worldID)) return;
+  cancelWorldCellMutationChallenge();
+  const sequence = ++state.worldCellMutationSequence;
+  if (!openManagementDialog({
+    title: `Add object at (${coordinate.x},${coordinate.y})`,
+    summary: "Choose an existing World source or a reusable General source.",
+    trigger,
+  })) return;
+  resetDialogFrame(
+    `Add object at (${coordinate.x},${coordinate.y})`,
+    "Loading the authoritative object sources for this World…",
+  );
+  const loading = resetDialogStatus();
+  loading.textContent = "Loading object sources…";
+  elements.operationDetail.append(loading);
+  state.worldObjectMutationInFlight = true;
+  try {
+    const response = await requestWorldCellMutation("source_options", { worldID });
+    if (sequence !== state.worldCellMutationSequence || elements.actionBackdrop.hidden) return;
+    const sources = Array.isArray(response?.sources)
+      ? response.sources.filter((source) => (
+        isExactID(source?.id)
+        && typeof source?.name === "string"
+        && (source.scope === "general" || source.scope === "world")
+      ))
+      : [];
+    if (response?.state !== "source_options" || response?.world_id !== worldID) {
+      throw responseInvalidError();
+    }
+    if (!sources.length) {
+      resetDialogFrame(
+        `Add object at (${coordinate.x},${coordinate.y})`,
+        "No Inventory sources are available for this World.",
+      );
+      elements.operationDetail.append(resetDialogCancel());
+      return;
+    }
+    resetDialogFrame(
+      `Add object at (${coordinate.x},${coordinate.y})`,
+      "Choose an existing World source or a reusable General source.",
+    );
+    const form = node("form", "operation-form world-object-add-form");
+    form.noValidate = true;
+    const wrap = node("div", "generated-field");
+    const header = node("span", "generated-field-header");
+    header.append(node("span", "field-label", "Object source"), node("span", "field-cardinality", "Required"));
+    const anchor = node("div", "menu-anchor form-menu-anchor");
+    const choice = node("button", "text-field select-field");
+    choice.type = "button";
+    choice.setAttribute("aria-haspopup", "menu");
+    choice.setAttribute("aria-expanded", "false");
+    const value = node("span", "control-label");
+    const menu = node("div", "floating-menu form-select-menu");
+    menu.hidden = true;
+    menu.setAttribute("role", "menu");
+    menu.setAttribute("aria-label", "Object source");
+    let selected = sources[0];
+    const information = node("div", "native-notice");
+    information.append(icon("info", "native-notice-icon"), node("p"));
+    const update = (source) => {
+      selected = source;
+      value.textContent = source.name || source.id;
+      choice.setAttribute("aria-label", `Object source: ${source.name || source.id}`);
+      renderWorldObjectSourceMenu(menu, sources, selected.id, update);
+      information.querySelector("p").textContent = source.scope === "general"
+        ? "This General source will be added to this World when you continue."
+        : "This source is already available in this World and will be reused.";
+    };
+    update(selected);
+    choice.append(value, icon("caret-down", "control-icon"));
+    choice.addEventListener("click", () => openSurface(choice, menu));
+    menu.addEventListener("keydown", menuKeyboard);
+    anchor.append(choice, menu);
+    wrap.append(header, anchor, node("span", "field-hint", "General sources are installed or reused for this World automatically."));
+    form.append(wrap, information);
+    const location = node("dl", "native-detail-grid");
+    location.append(valueLine("World", state.snapshot.worldName || worldID), valueLine("Cell", `(${coordinate.x}, ${coordinate.y})`, { mono: true }));
+    form.append(contentSection("Placement", location));
+    const status = resetDialogStatus();
+    const actions = node("div", "operation-actions");
+    const add = node("button", "action-button", "Continue");
+    add.type = "submit";
+    markWebAction(add);
+    actions.append(add, resetDialogCancel());
+    form.append(status, actions);
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (!selected || state.worldObjectMutationInFlight) return;
+      state.worldObjectMutationInFlight = true;
+      setWebActionBusy(add, true);
+      status.classList.remove("is-error");
+      status.textContent = "Adding object…";
+      try {
+        const result = await requestWorldCellMutation("add", {
+          sourceID: selected.id,
+          worldID,
+          x: coordinate.x,
+          y: coordinate.y,
+          autoAdapt: false,
+        });
+        if (sequence !== state.worldCellMutationSequence) return;
+        if (result?.state !== "added" || !isExactID(result?.object_id)) {
+          throw responseInvalidError();
+        }
+        closeActionSheet({ restoreFocus: false });
+        showToast(`${selected.name || "Object"} added.`);
+        await refreshAfterWorldCellMutation();
+      } catch (error) {
+        if (sequence !== state.worldCellMutationSequence) return;
+        status.textContent = error?.message || "The object could not be added.";
+        status.classList.add("is-error");
+        setWebActionBusy(add, false);
+      } finally {
+        state.worldObjectMutationInFlight = false;
+      }
+    });
+    elements.operationDetail.append(form);
+    choice.focus({ preventScroll: true });
+  } catch (error) {
+    if (sequence !== state.worldCellMutationSequence || elements.actionBackdrop.hidden) return;
+    resetDialogFrame(
+      `Add object at (${coordinate.x},${coordinate.y})`,
+      "The object sources could not be loaded.",
+    );
+    const status = resetDialogStatus();
+    status.classList.add("is-error");
+    status.textContent = error?.message || "The object sources could not be loaded.";
+    elements.operationDetail.append(status, resetDialogCancel());
+  } finally {
+    state.worldObjectMutationInFlight = false;
+  }
+}
+
+function worldCellDeletionDetails(payload, object, coordinate) {
+  const detail = node("dl", "native-detail-grid");
+  detail.append(
+    valueLine("Object", object?.name || "Object"),
+    valueLine("Object ID", payload?.object_id || object?.id || "—", { mono: true }),
+    valueLine("Cell", `(${coordinate.x}, ${coordinate.y})`, { mono: true }),
+    valueLine("Objects affected", String(Math.max(0, Number(payload?.affected_object_count) || 0))),
+  );
+  const custody = Math.max(0, Number(payload?.custody_object_count) || 0);
+  const agentBindings = Math.max(0, Number(payload?.agent_binding_count) || 0);
+  if (custody) detail.append(valueLine("Custody objects", String(custody)));
+  if (agentBindings) detail.append(valueLine("Agent bindings", String(agentBindings)));
+  if (isExactID(payload?.inventory_source_id)) {
+    detail.append(valueLine("Inventory source", payload.inventory_source_id, { mono: true }));
+  }
+  return contentSection("Exact impact", detail);
+}
+
+async function completeWorldCellDeletion(result, object, sequence) {
+  if (sequence !== state.worldCellMutationSequence) return;
+  if (result?.state !== "completed") throw responseInvalidError();
+  state.worldCellMutationToken = null;
+  window.clearInterval(state.worldCellMutationTimer);
+  state.worldCellMutationTimer = null;
+  closeActionSheet({ restoreFocus: false });
+  closeInspector();
+  showToast(`${object ? humanObjectName(object) : "Object"} deleted.`);
+  await refreshAfterWorldCellMutation();
+}
+
+function renderWorldCellDeleteSecondConfirmation(challenge, object, coordinate, sequence) {
+  if (sequence !== state.worldCellMutationSequence || elements.actionBackdrop.hidden) return;
+  window.clearInterval(state.worldCellMutationTimer);
+  state.worldCellMutationTimer = null;
+  resetDialogFrame(
+    `Delete ${humanObjectName(object)}`,
+    "The first confirmation is recorded. The final button unlocks after the safety countdown.",
+  );
+  elements.operationDetail.append(worldCellDeletionDetails(challenge, object, coordinate));
+  const form = node("form", "operation-form world-cell-delete-form");
+  form.noValidate = true;
+  const status = resetDialogStatus();
+  const actions = node("div", "operation-actions");
+  const confirm = node("button", "action-button", "Confirm and delete");
+  confirm.type = "submit";
+  markWebAction(confirm, { available: false });
+  actions.append(confirm, resetDialogCancel());
+  form.append(status, actions);
+  elements.operationDetail.append(form);
+  const initialRemaining = Math.max(0, Number(challenge?.seconds_until_unlock) || 0);
+  const parsedUnlock = Date.parse(challenge?.unlocks_at || "");
+  const unlockAt = Number.isFinite(parsedUnlock)
+    ? parsedUnlock
+    : Date.now() + initialRemaining * 1_000;
+  const updateCountdown = () => {
+    if (sequence !== state.worldCellMutationSequence) return;
+    const remaining = Math.max(0, Math.ceil((unlockAt - Date.now()) / 1_000));
+    if (remaining > 0) {
+      status.textContent = `Final confirmation unlocks in ${remaining} second${remaining === 1 ? "" : "s"}.`;
+      markWebAction(confirm, { available: false });
+    } else {
+      status.textContent = "The final confirmation is ready.";
+      markWebAction(confirm, { available: true });
+      window.clearInterval(state.worldCellMutationTimer);
+      state.worldCellMutationTimer = null;
+    }
+  };
+  updateCountdown();
+  if (unlockAt > Date.now()) state.worldCellMutationTimer = window.setInterval(updateCountdown, 250);
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (sequence !== state.worldCellMutationSequence || confirm.disabled || !state.worldCellMutationToken) return;
+    state.worldObjectMutationInFlight = true;
+    setWebActionBusy(confirm, true);
+    status.classList.remove("is-error");
+    status.textContent = "Deleting object…";
+    try {
+      const result = await requestWorldCellMutation("confirm_second", {
+        token: state.worldCellMutationToken,
+      });
+      await completeWorldCellDeletion(result, object, sequence);
+    } catch (error) {
+      if (sequence !== state.worldCellMutationSequence) return;
+      status.textContent = error?.message || "The object could not be deleted.";
+      status.classList.add("is-error");
+      setWebActionBusy(confirm, false);
+    } finally {
+      state.worldObjectMutationInFlight = false;
+    }
+  });
+  confirm.focus({ preventScroll: true });
+}
+
+function renderWorldCellDeleteFirstConfirmation(challenge, object, coordinate, sequence) {
+  if (sequence !== state.worldCellMutationSequence || elements.actionBackdrop.hidden) return;
+  resetDialogFrame(
+    `Delete ${humanObjectName(object)}`,
+    "Confirm once to start the safety countdown.",
+  );
+  elements.operationDetail.append(worldCellDeletionDetails(challenge, object, coordinate));
+  const warning = node("div", "native-notice native-notice-warning");
+  warning.append(
+    icon("warning-circle", "native-notice-icon"),
+    node("p", "", "This object has a subtree, custody, or agent bindings. The host requires two confirmations."),
+  );
+  elements.operationDetail.append(warning);
+  const form = node("form", "operation-form world-cell-delete-form");
+  form.noValidate = true;
+  const status = resetDialogStatus();
+  status.textContent = "This is the first confirmation.";
+  const actions = node("div", "operation-actions");
+  const confirm = node("button", "action-button", "Confirm first");
+  confirm.type = "submit";
+  markWebAction(confirm);
+  actions.append(confirm, resetDialogCancel());
+  form.append(status, actions);
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (sequence !== state.worldCellMutationSequence || !state.worldCellMutationToken) return;
+    state.worldObjectMutationInFlight = true;
+    setWebActionBusy(confirm, true);
+    status.classList.remove("is-error");
+    status.textContent = "Recording the first confirmation…";
+    try {
+      const waiting = await requestWorldCellMutation("confirm_first", {
+        token: state.worldCellMutationToken,
+      });
+      if (sequence !== state.worldCellMutationSequence || elements.actionBackdrop.hidden) {
+        cancelWorldCellMutationToken(waiting?.token || state.worldCellMutationToken);
+        return;
+      }
+      if (waiting?.state !== "waiting_for_second_confirmation" || !waiting?.token) {
+        throw responseInvalidError();
+      }
+      state.worldCellMutationToken = waiting.token;
+      renderWorldCellDeleteSecondConfirmation(waiting, object, coordinate, sequence);
+    } catch (error) {
+      if (sequence !== state.worldCellMutationSequence) return;
+      status.textContent = error?.message || "The first confirmation could not be recorded.";
+      status.classList.add("is-error");
+      setWebActionBusy(confirm, false);
+    } finally {
+      state.worldObjectMutationInFlight = false;
+    }
+  });
+  elements.operationDetail.append(form);
+  confirm.focus({ preventScroll: true });
+}
+
+async function openWorldObjectDeleteDialog(object, coordinate, trigger) {
+  if (!guardWebAction() || !canDeleteWorldObject(object) || state.worldObjectMutationInFlight) return;
+  const worldID = state.snapshot?.selectedWorldID;
+  if (!isExactID(worldID) || !isExactID(object?.id)) return;
+  cancelWorldCellMutationChallenge();
+  const sequence = ++state.worldCellMutationSequence;
+  if (!openManagementDialog({
+    title: `Delete ${humanObjectName(object)}`,
+    summary: "Reading the exact object impact from the authoritative World…",
+    trigger,
+  })) return;
+  resetDialogFrame(
+    `Delete ${humanObjectName(object)}`,
+    "Reading the exact object impact from the authoritative World…",
+  );
+  const loading = resetDialogStatus();
+  loading.textContent = "Loading deletion impact…";
+  elements.operationDetail.append(loading);
+  state.worldObjectMutationInFlight = true;
+  try {
+    const preview = await requestWorldCellMutation("delete_preview", {
+      worldID,
+      objectID: object.id,
+    });
+    if (sequence !== state.worldCellMutationSequence || elements.actionBackdrop.hidden) return;
+    if (preview?.state !== "delete_preview" || preview?.object_id !== object.id) {
+      throw responseInvalidError();
+    }
+    resetDialogFrame(
+      `Delete ${humanObjectName(object)}`,
+      preview.requires_two_confirmations
+        ? "Review the exact impact before beginning the two-step confirmation."
+        : "Review this exact leaf object before deleting it.",
+    );
+    elements.operationDetail.append(worldCellDeletionDetails(preview, object, coordinate));
+    const form = node("form", "operation-form world-cell-delete-form");
+    form.noValidate = true;
+    const status = resetDialogStatus();
+    const actions = node("div", "operation-actions");
+    const remove = node(
+      "button",
+      "action-button",
+      preview.requires_two_confirmations ? "Continue to first confirmation" : "Delete object",
+    );
+    remove.type = "submit";
+    markWebAction(remove);
+    actions.append(remove, resetDialogCancel());
+    form.append(status, actions);
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (sequence !== state.worldCellMutationSequence || state.worldObjectMutationInFlight) return;
+      state.worldObjectMutationInFlight = true;
+      setWebActionBusy(remove, true);
+      status.classList.remove("is-error");
+      status.textContent = preview.requires_two_confirmations
+        ? "Preparing the first confirmation…"
+        : "Deleting object…";
+      try {
+        if (!preview.requires_two_confirmations) {
+          const result = await requestWorldCellMutation("delete", { worldID, objectID: object.id });
+          await completeWorldCellDeletion(result, object, sequence);
+          return;
+        }
+        const challenge = await requestWorldCellMutation("begin", { worldID, objectID: object.id });
+        if (sequence !== state.worldCellMutationSequence || elements.actionBackdrop.hidden) {
+          cancelWorldCellMutationToken(challenge?.token);
+          return;
+        }
+        if (challenge?.state !== "awaiting_first_confirmation" || !challenge?.token) {
+          throw responseInvalidError();
+        }
+        state.worldCellMutationToken = challenge.token;
+        renderWorldCellDeleteFirstConfirmation(challenge, object, coordinate, sequence);
+      } catch (error) {
+        if (sequence !== state.worldCellMutationSequence) return;
+        status.textContent = error?.message || "The object could not be deleted.";
+        status.classList.add("is-error");
+        setWebActionBusy(remove, false);
+      } finally {
+        state.worldObjectMutationInFlight = false;
+      }
+    });
+    elements.operationDetail.append(form);
+    remove.focus({ preventScroll: true });
+  } catch (error) {
+    if (sequence !== state.worldCellMutationSequence || elements.actionBackdrop.hidden) return;
+    resetDialogFrame(
+      `Delete ${humanObjectName(object)}`,
+      "This object cannot be deleted from the current World state.",
+    );
+    const status = resetDialogStatus();
+    status.classList.add("is-error");
+    status.textContent = error?.message || "The deletion impact could not be loaded.";
+    elements.operationDetail.append(status, resetDialogCancel());
+  } finally {
+    state.worldObjectMutationInFlight = false;
+  }
 }
 
 function cellMenuHeading(coordinate, title, visual = null) {
@@ -3686,7 +5341,7 @@ function openCellQuickMenu(coordinate, occupants, trigger) {
   const worldID = state.snapshot?.selectedWorldID;
   const object = occupants.objects.length === 1 ? occupants.objects[0] : null;
   if (object) {
-    elements.cellQuickMenu.append(cellMenuHeading(coordinate, object.name, object.visual));
+    elements.cellQuickMenu.append(cellMenuHeading(coordinate, humanObjectName(object), object.visual));
     elements.cellQuickMenu.append(
       quickMenuRow("arrow-square-out", "Open interface", () => {
         closeActiveSurface({ restoreFocus: false });
@@ -3701,27 +5356,43 @@ function openCellQuickMenu(coordinate, occupants, trigger) {
         }),
       );
     }
-    if (isWorldUsingObjectID(object.id)) {
+    if (isObjectPinEligible(object)) {
       const isPinned = pinnedIDs(worldID).includes(object.id);
       elements.cellQuickMenu.append(
         quickMenuRow("push-pin", isPinned ? "Unpin object" : "Pin object", () => {
           setPinned(worldID, object.id, !isPinned);
           closeActiveSurface({ restoreFocus: false });
           renderPins();
-          announce(`${object.name} ${isPinned ? "unpinned" : "pinned"}.`);
+          announce(`${humanObjectName(object)} ${isPinned ? "unpinned" : "pinned"}.`);
           trigger.focus({ preventScroll: true });
         }),
+      );
+    }
+    if (canDeleteWorldObject(object)) {
+      elements.cellQuickMenu.append(
+        quickMenuRow("trash", "Delete object", () => {
+          closeActiveSurface({ restoreFocus: false });
+          openWorldObjectDeleteDialog(object, coordinate, trigger);
+        }, "Exact object"),
       );
     }
   } else if (occupants.objects.length) {
     elements.cellQuickMenu.append(cellMenuHeading(coordinate, "Occupied position"));
     for (const placedObject of occupants.objects) {
       elements.cellQuickMenu.append(
-        quickMenuRow("arrow-square-out", placedObject.name, () => {
+        quickMenuRow("arrow-square-out", humanObjectName(placedObject), () => {
           closeActiveSurface({ restoreFocus: false });
           openObject(placedObject.id, trigger);
         }, "Object"),
       );
+      if (canDeleteWorldObject(placedObject)) {
+        elements.cellQuickMenu.append(
+          quickMenuRow("trash", `Delete ${humanObjectName(placedObject)}`, () => {
+            closeActiveSurface({ restoreFocus: false });
+            openWorldObjectDeleteDialog(placedObject, coordinate, trigger);
+          }, "Exact object"),
+        );
+      }
     }
   } else {
     const title = occupants.agents.length ? "Occupied position" : "Empty position";
@@ -3737,6 +5408,12 @@ function openCellQuickMenu(coordinate, occupants, trigger) {
     );
   }
   if (!occupants.objects.length && !occupants.agents.length) {
+    elements.cellQuickMenu.append(
+      quickMenuRow("plus", "Add object…", () => {
+        closeActiveSurface({ restoreFocus: false });
+        openWorldObjectAddDialog(coordinate, trigger);
+      }, "From Inventory"),
+    );
     elements.cellQuickMenu.append(
       quickMenuRow("crosshair", "Center view here", () => {
         closeActiveSurface({ restoreFocus: false });
@@ -3839,6 +5516,9 @@ async function openObject(objectID, returnFocus) {
       showToast("That exact object is no longer available.");
       return;
     }
+    state.objectPresentationGeneration += 1;
+    state.objectPresentationValues = {};
+    state.objectPresentationSelections.clear();
     state.selectedObject = response;
     renderInspector(response);
     elements.inspectorBackdrop.hidden = false;
@@ -3854,8 +5534,8 @@ async function openObject(objectID, returnFocus) {
 
 function renderInspector(response) {
   const object = response.object;
-  elements.inspectorTitle.textContent = object.name || "Object";
-  elements.inspectorType.textContent = object.type || "object";
+  elements.inspectorTitle.textContent = humanObjectName(object);
+  elements.inspectorType.textContent = humanObjectType(object.type);
   applySymbol(elements.inspectorSymbol, object.visual);
   elements.inspectorIdentity.replaceChildren();
   elements.inspectorIdentity.append(node("p", "identity-summary", object.summary || "No object summary."));
@@ -3863,7 +5543,7 @@ function renderInspector(response) {
   if (object.path) elements.inspectorIdentity.append(node("code", "identity-code", object.path));
 
   const worldID = response.worldID || state.snapshot?.selectedWorldID;
-  const pinEligible = isWorldUsingObjectID(object.id);
+  const pinEligible = isObjectPinEligible(object, state.snapshot);
   const isPinned = pinEligible && pinnedIDs(worldID).includes(object.id);
   const pinLabel = isPinned ? "Unpin object" : "Pin object";
   elements.pinObjectLabel.textContent = pinLabel;
@@ -3877,7 +5557,7 @@ function renderInspector(response) {
   const interfaceValue = response.interface && typeof response.interface === "object"
     ? response.interface
     : {};
-  const sections = [{ id: "details", label: "Details", value: interfaceValue.base || object }];
+  const workspace = interfaceValue.workspace || interfaceValue.base?.workspace || object.workspace;
   const declared = interfaceValue.object && typeof interfaceValue.object === "object"
     ? { ...interfaceValue.object }
     : {};
@@ -3888,19 +5568,21 @@ function renderInspector(response) {
     declared.notifications = declared.reports;
     delete declared.reports;
   }
-  const sectionRank = new Map(INTERFACE_SECTION_ORDER.map((key, index) => [key, index]));
-  const declaredSections = Object.entries(declared).sort(([left], [right]) => {
-    const leftRank = sectionRank.get(left) ?? INTERFACE_SECTION_ORDER.length;
-    const rightRank = sectionRank.get(right) ?? INTERFACE_SECTION_ORDER.length;
-    if (leftRank !== rightRank) return leftRank - rightRank;
-    return left < right ? -1 : left > right ? 1 : 0;
-  });
-  for (const [key, value] of declaredSections) {
-    sections.push({ id: key, label: formatKey(key), value });
-  }
-  if (sections.length === 1 && !interfaceValue.base) {
-    sections[0].value = object;
-  }
+  // Config belongs to an Inventory source.  An exact World object therefore
+  // has only two human pages: its runtime Overview and its World-local Using
+  // surface. Actions, views, notifications, and an optional rich
+  // presentation are all rendered inside Using; they are not separate tabs.
+  const sections = [
+    { id: "overview", label: "Overview", value: interfaceValue.base || object },
+    {
+      id: "using",
+      label: "Using",
+      value: {
+        management: declared,
+        workspace: workspace && validObjectWorkspace(workspace) ? workspace : null,
+      },
+    },
+  ];
 
   const remembered = rememberedInspectorPage(worldID, object.id);
   const selectedSection = sections.find((section) => section.id === remembered) || sections[0];
@@ -3917,7 +5599,7 @@ function renderInspector(response) {
     button.setAttribute("aria-selected", selected ? "true" : "false");
     button.tabIndex = selected ? 0 : -1;
     if (selected) button.classList.add("is-selected");
-    button.append(icon(index === 0 ? "info" : "file-text"));
+    button.append(icon(index === 0 ? "info" : "cursor-click"));
     button.append(node("span", "", section.label));
     button.addEventListener("click", () => {
       selectInspectorSection(section, button, worldID, object.id);
@@ -3953,6 +5635,386 @@ function selectInspectorSection(section, button, worldID, objectID) {
   renderInterfaceSection(section, button);
 }
 
+function workspaceItemLabel(item, fallback = "Item") {
+  if (item === null || item === undefined) return fallback;
+  if (typeof item !== "object") return String(item);
+  return item.label || item.name || item.title || item.subject || item.text || item.body || item.id || fallback;
+}
+
+function workspaceItemDetail(item) {
+  if (item === null || item === undefined || typeof item !== "object") return "";
+  return item.summary || item.preview || item.description || item.authorName || item.author || item.role || "";
+}
+
+function renderObjectWorkspace(workspace, { source = null, worldID = null, management = null } = {}) {
+  const root = node("section", "object-workspace-grid");
+  root.setAttribute("aria-label", workspace.title || "Object workspace");
+  const regions = Array.isArray(workspace?.regions) ? workspace.regions : [];
+  const declaredActions = new Map(
+    (Array.isArray(management?.actions) ? management.actions : [])
+      .filter((action) => action && typeof action.id === "string")
+      .map((action) => [action.id, action]),
+  );
+  const regionEntries = regions.slice(0, 8);
+  for (const region of regionEntries) {
+    const kind = String(region.kind || region.id || "context").toLocaleLowerCase();
+    const card = node("article", `object-workspace-region workspace-region-${kind.replace(/[^a-z0-9_-]/g, "-")}`);
+    card.dataset.regionID = region.id;
+    const heading = node("header", "object-workspace-region-header");
+    heading.append(node("h3", "", region.label));
+    if (region.summary) heading.append(node("p", "", region.summary));
+    card.append(heading);
+    const list = node("div", "object-workspace-items");
+    const items = Array.isArray(region.items) ? region.items : [];
+    const selectedItemID = region.selectedItemID || null;
+    for (const item of items.slice(0, 256)) {
+      const itemID = item && typeof item === "object" && typeof item.id === "string" ? item.id : null;
+      const isMessage = /message|chat|inbox|body/.test(kind);
+      const itemNode = itemID && !isMessage ? node("button", "object-workspace-item") : node("article", `object-workspace-item${isMessage ? " workspace-message" : ""}`);
+      if (itemNode instanceof HTMLButtonElement) {
+        itemNode.type = "button";
+        itemNode.setAttribute("aria-pressed", itemID === selectedItemID ? "true" : "false");
+        itemNode.classList.toggle("is-selected", itemID === selectedItemID);
+        itemNode.addEventListener("click", () => {
+          for (const sibling of list.querySelectorAll("button.object-workspace-item")) {
+            sibling.classList.toggle("is-selected", sibling === itemNode);
+            sibling.setAttribute("aria-pressed", sibling === itemNode ? "true" : "false");
+          }
+          announce(`${workspaceItemLabel(item)} selected.`);
+        });
+      }
+      const title = node("strong", "object-workspace-item-title", workspaceItemLabel(item));
+      itemNode.append(title);
+      const detail = workspaceItemDetail(item);
+      if (detail && detail !== workspaceItemLabel(item)) itemNode.append(node("span", "object-workspace-item-detail", detail));
+      if (item?.timestamp) itemNode.append(node("time", "object-workspace-item-time", relativeTime(item.timestamp)));
+      list.append(itemNode);
+    }
+    if (!items.length) list.append(node("p", "object-workspace-empty", "Nothing here yet."));
+    card.append(list);
+    if (Array.isArray(region.actions) && region.actions.length) {
+      const actions = node("div", "object-workspace-region-actions");
+      for (const action of region.actions.slice(0, 8)) {
+        const label = workspaceItemLabel(action, "Action");
+        const button = node("button", "secondary-button", label);
+        button.type = "button";
+        // A workspace can expose generic action metadata. When the action is
+        // declared by the exact ObjectSDK interface, open the same typed form
+        // used by the Actions tab; otherwise keep an honest inert affordance
+        // instead of inventing an object-name-specific endpoint.
+        const actionID = typeof action === "string"
+          ? action
+          : action?.actionID || action?.actionId || action?.id || action?.operationID || null;
+        const declaredAction = declaredActions.get(actionID);
+        if (declaredAction && source && isExactID(source.id)) {
+          markWebAction(button);
+          button.addEventListener("click", () => openManagementActionForm({
+            scope: "world",
+            source,
+            worldID,
+            action: declaredAction,
+            trigger: button,
+          }));
+        } else {
+          button.disabled = true;
+          button.title = "This workspace action is not declared by the exact object interface.";
+        }
+        actions.append(button);
+      }
+      card.append(actions);
+    }
+    root.append(card);
+  }
+  return root;
+}
+
+function presentationResolvedValues(item) {
+  const values = item && typeof item === "object" && !Array.isArray(item)
+    ? item.resolved_values
+    : null;
+  if (!strictWebObject(values) || !strictWebJSON(values)) return {};
+  return { ...values };
+}
+
+function presentationItems(payload, region) {
+  if (Array.isArray(payload)) return payload.slice(0, 256);
+  if (!payload || typeof payload !== "object") return [];
+  if (Array.isArray(payload[region.id])) return payload[region.id].slice(0, 256);
+  const firstArray = Object.values(payload).find(Array.isArray);
+  return Array.isArray(firstArray) ? firstArray.slice(0, 256) : [payload];
+}
+
+function parseManagementViewOutput(result) {
+  if (result?.accepted === false) throw new Error("The declared object view was not available.");
+  const source = String(result?.standardOutput || "").trim();
+  if (!source) return {};
+  let value;
+  try {
+    value = JSON.parse(source);
+  } catch {
+    throw new Error("The declared object view returned an invalid structured result.");
+  }
+  if (!strictWebJSON(value)) throw new Error("The declared object view returned an invalid structured result.");
+  return value;
+}
+
+function presentationInputAssignments(values) {
+  return Object.entries(values || {}).map(([key, value]) => (
+    `${key}=${typeof value === "string" ? value : JSON.stringify(value)}`
+  ));
+}
+
+function rebuildPresentationValues(regions, throughIndex = regions.length - 1) {
+  const values = {};
+  for (const region of regions.slice(0, throughIndex + 1)) {
+    Object.assign(values, state.objectPresentationSelections.get(region.id) || {});
+  }
+  state.objectPresentationValues = values;
+}
+
+function presentationItemNode(item, { region, regions, index, list, rerender }) {
+  const resolved = presentationResolvedValues(item);
+  const selectable = Object.keys(resolved).length > 0;
+  const itemID = item && typeof item === "object" && typeof item.id === "string"
+    ? item.id
+    : null;
+  const itemNode = selectable
+    ? node("button", "object-workspace-item")
+    : node("article", `object-workspace-item${region.role === "detail" ? " workspace-message" : ""}`);
+  if (selectable) {
+    itemNode.type = "button";
+    // A region becomes visible as soon as its own view resolves, while the
+    // remaining declared views are still loading through the single bounded
+    // Web command channel. Keep selection disabled until the complete
+    // presentation is ready so a fast click cannot race the next view and
+    // replace valid content with a transient `busy` result.
+    itemNode.disabled = true;
+    const selectedValues = state.objectPresentationSelections.get(region.id) || {};
+    const selected = JSON.stringify(selectedValues) === JSON.stringify(resolved);
+    itemNode.setAttribute("aria-pressed", selected ? "true" : "false");
+    itemNode.classList.toggle("is-selected", selected);
+    itemNode.addEventListener("click", () => {
+      for (const downstream of regions.slice(index + 1)) {
+        state.objectPresentationSelections.delete(downstream.id);
+      }
+      state.objectPresentationSelections.set(region.id, resolved);
+      rebuildPresentationValues(regions, index);
+      for (const sibling of list.querySelectorAll("button.object-workspace-item")) {
+        sibling.classList.toggle("is-selected", sibling === itemNode);
+        sibling.setAttribute("aria-pressed", sibling === itemNode ? "true" : "false");
+      }
+      announce(`${workspaceItemLabel(item)} selected.`);
+      rerender();
+    });
+  }
+  itemNode.append(node("strong", "object-workspace-item-title", workspaceItemLabel(item)));
+  const detail = workspaceItemDetail(item);
+  if (detail && detail !== workspaceItemLabel(item)) {
+    itemNode.append(node("span", "object-workspace-item-detail", detail));
+  }
+  if (item?.timestamp) itemNode.append(node("time", "object-workspace-item-time", relativeTime(item.timestamp)));
+  if (itemID) itemNode.dataset.itemID = itemID;
+  return itemNode;
+}
+
+function appendPresentationComposer(card, {
+  action,
+  source,
+  worldID,
+  descriptor,
+  rerender,
+}) {
+  if (!action || !descriptor || !isExactID(source?.id)) return;
+  const form = node("form", "object-workspace-composer management-operation-form");
+  form.noValidate = true;
+  form.dataset.managementObjectID = source.id;
+  form.dataset.managementActionID = action.id;
+  if (isExactID(worldID)) form.dataset.managementWorldID = worldID;
+  const controls = new Map();
+  for (const field of managementActionFields(action)) {
+    if (Object.prototype.hasOwnProperty.call(state.objectPresentationValues, field.id)) {
+      const input = node("input");
+      input.type = "hidden";
+      input.name = field.id;
+      input.value = managementValueText(state.objectPresentationValues[field.id]);
+      form.append(input);
+      controls.set(field.id, input);
+      continue;
+    }
+    controls.set(field.id, appendManagementFieldControl(form, field, {
+      required: field.required === true,
+      descriptor,
+    }));
+  }
+  const status = node("p", "inline-status");
+  status.setAttribute("role", "status");
+  status.setAttribute("aria-live", "polite");
+  const actions = node("div", "object-workspace-region-actions");
+  const run = node("button", "action-button", action.summary || formatKey(action.id));
+  run.type = "submit";
+  markWebAction(run);
+  actions.append(run);
+  form.append(status, actions);
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (!form.reportValidity()) return;
+    setWebActionBusy(run, true);
+    status.classList.remove("is-error");
+    status.textContent = action.mutating ? "Sending…" : "Running…";
+    const inputs = [];
+    for (const parameter of Array.isArray(action.parameters) ? action.parameters : []) {
+      const control = controls.get(parameter);
+      if (!control) continue;
+      const value = control.type === "checkbox" ? String(control.checked) : String(control.value);
+      inputs.push(`${parameter}=${value}`);
+    }
+    try {
+      const fields = managedCapabilityFields(descriptor, {
+        scope: "world",
+        sourceID: source.id,
+        operationID: action.id,
+        inputs,
+      });
+      const result = await runManagedCapability(descriptor, { fields, worldID });
+      if (result.accepted === false) throw new Error("The declared object action was not accepted.");
+      status.textContent = "Sent.";
+      const longText = form.querySelector("textarea");
+      if (longText) longText.value = "";
+      rerender();
+    } catch (error) {
+      status.textContent = error?.message || webErrorMessage(0);
+      status.classList.add("is-error");
+    } finally {
+      setWebActionBusy(run, false);
+    }
+  });
+  card.append(form);
+}
+
+async function populateManagementPresentation(root, {
+  management,
+  presentation,
+  source,
+  worldID,
+}) {
+  const generation = ++state.objectPresentationGeneration;
+  root.replaceChildren();
+  root.setAttribute("aria-busy", "true");
+  const regions = Array.isArray(presentation?.regions) ? presentation.regions : [];
+  const views = new Map((management.views || []).map((view) => [view.id, view]));
+  const actions = new Map((management.actions || []).map((action) => [action.id, action]));
+  const viewDescriptor = capabilityFor(NATIVE_ACTION_CANDIDATES.worldObjectView);
+  const actionDescriptor = capabilityFor(NATIVE_ACTION_CANDIDATES.worldObjectAction);
+  const rerender = () => populateManagementPresentation(root, {
+    management, presentation, source, worldID,
+  });
+  for (const [index, region] of regions.entries()) {
+    if (generation !== state.objectPresentationGeneration) return;
+    const card = node("article", `object-workspace-region workspace-region-${region.role}`);
+    card.dataset.regionID = region.id;
+    const heading = node("header", "object-workspace-region-header");
+    const declaredView = region.view_id ? views.get(region.view_id) : null;
+    const declaredAction = region.action_id ? actions.get(region.action_id) : null;
+    heading.append(node("h3", "", formatKey(region.id)));
+    const summary = declaredView?.summary || declaredAction?.summary;
+    if (summary) heading.append(node("p", "", summary));
+    card.append(heading);
+    if (declaredView) {
+      const list = node("div", "object-workspace-items");
+      list.append(node("p", "object-workspace-empty", "Loading…"));
+      card.append(list);
+      root.append(card);
+      if (!viewDescriptor) {
+        list.replaceChildren(node("p", "object-workspace-empty", "This declared view is unavailable in this host."));
+      } else {
+        try {
+          const fields = managedCapabilityFields(viewDescriptor, {
+            scope: "world",
+            sourceID: source.id,
+            operationID: declaredView.id,
+            inputs: presentationInputAssignments(state.objectPresentationValues),
+          });
+          const result = await runManagedCapability(viewDescriptor, { fields, worldID });
+          if (generation !== state.objectPresentationGeneration) return;
+          const payload = parseManagementViewOutput(result);
+          const items = presentationItems(payload, region);
+          list.replaceChildren();
+          for (const item of items) {
+            list.append(presentationItemNode(item, {
+              region, regions, index, list, rerender,
+            }));
+          }
+          if (!items.length) list.append(node("p", "object-workspace-empty", "Nothing here yet."));
+        } catch (error) {
+          if (generation !== state.objectPresentationGeneration) return;
+          list.replaceChildren(node("p", "object-workspace-empty", error?.message || "This view could not be opened."));
+        }
+      }
+    } else {
+      root.append(card);
+    }
+    if (declaredAction) {
+      appendPresentationComposer(card, {
+        action: declaredAction,
+        source,
+        worldID,
+        descriptor: actionDescriptor,
+        rerender,
+      });
+    }
+  }
+  if (generation === state.objectPresentationGeneration) {
+    root.setAttribute("aria-busy", "false");
+    for (const item of root.querySelectorAll("button.object-workspace-item")) {
+      item.disabled = false;
+    }
+  }
+}
+
+function renderUsingSurface({ management, workspace }, { source, worldID }) {
+  const root = node("section", "object-using-surface");
+  const presentation = management?.presentation;
+  if (presentation && Array.isArray(presentation.regions) && presentation.regions.length) {
+    const grid = node("div", "object-workspace-grid");
+    root.append(grid);
+    void populateManagementPresentation(grid, {
+      management,
+      presentation,
+      source,
+      worldID,
+    });
+    return root;
+  }
+  if (workspace && validObjectWorkspace(workspace)) {
+    root.append(renderObjectWorkspace(workspace, { source, worldID, management }));
+    return root;
+  }
+  const appendSection = (label, value) => {
+    const section = node("section", "object-interface-inline");
+    section.append(node("h3", "", label), value);
+    root.append(section);
+  };
+  if (Array.isArray(management?.actions) && management.actions.length) {
+    appendSection("Actions", renderManagementActions({
+      scope: "world", source, worldID, entries: management.actions,
+      hostPathRestricted: managementContractUsesHostPaths(management),
+    }));
+  }
+  if (Array.isArray(management?.views) && management.views.length) {
+    appendSection("Views", renderManagementViews({
+      scope: "world", source, worldID, entries: management.views,
+      hostPathRestricted: managementContractUsesHostPaths(management),
+    }));
+  }
+  if (Array.isArray(management?.notifications) && management.notifications.length) {
+    appendSection("Notifications", renderManagementReports(management.notifications));
+  }
+  if (!root.childElementCount) {
+    root.append(node("div", "empty-interface", "This object declares no World-local Using interface."));
+  }
+  return root;
+}
+
 function renderInterfaceSection(section, tab = null) {
   elements.inspectorContent.replaceChildren();
   elements.inspectorContent.setAttribute("role", "tabpanel");
@@ -3965,17 +6027,15 @@ function renderInterfaceSection(section, tab = null) {
     node(
       "p",
       "",
-      section.id === "details"
-        ? "Runtime-owned identity, location, lineage, and available management contract."
-        : "Declared by this exact object’s structured human-management interface.",
+      section.id === "overview"
+        ? "Runtime-owned identity, current location, and exact source and definition lineage."
+        : "World-local use of this exact object, rendered from its Object SDK contract.",
     ),
   );
   heading.append(copy);
   const exactObject = state.selectedObject?.object;
   const exactWorldID = state.selectedObject?.worldID || state.snapshot?.selectedWorldID;
-  const exactManagement = state.selectedObject?.interface?.object || {};
-  const hostPathRestricted = managementContractUsesHostPaths(exactManagement);
-  if (section.id === "details" && isExactID(exactObject?.id) && exactObject.canMove === true) {
+  if (section.id === "overview" && isExactID(exactObject?.id) && exactObject.canMove === true && !isFixedBackpackAttachment(exactObject)) {
     const move = node("button", "native-button");
     move.type = "button";
     markWebAction(move);
@@ -3986,15 +6046,17 @@ function renderInterfaceSection(section, tab = null) {
     ));
     heading.append(move);
   } else {
-    const labels = {
-      fields: "Declared fields",
-      actions: "Object actions",
-      views: "Object views",
-      notifications: "Notifications",
-    };
-    heading.append(node("span", "read-only-badge", labels[section.id] || "Object interface"));
+    heading.append(node("span", "read-only-badge", section.id === "using" ? "World-local" : "Exact object"));
   }
   elements.inspectorContent.append(heading);
+
+  if (section.id === "using") {
+    elements.inspectorContent.append(renderUsingSurface(section.value, {
+      source: exactObject,
+      worldID: exactWorldID,
+    }));
+    return;
+  }
 
   if (
     section.value === null
@@ -4005,38 +6067,6 @@ function renderInterfaceSection(section, tab = null) {
     elements.inspectorContent.append(
       node("div", "empty-interface", "This object declares no entries for this section."),
     );
-    return;
-  }
-  if (section.id === "fields") {
-    elements.inspectorContent.append(renderManagementFields({
-      scope: "world",
-      source: exactObject,
-      entries: section.value,
-    }));
-    return;
-  }
-  if (section.id === "actions") {
-    elements.inspectorContent.append(renderManagementActions({
-      scope: "world",
-      source: exactObject,
-      worldID: exactWorldID,
-      entries: section.value,
-      hostPathRestricted,
-    }));
-    return;
-  }
-  if (section.id === "views") {
-    elements.inspectorContent.append(renderManagementViews({
-      scope: "world",
-      source: exactObject,
-      worldID: exactWorldID,
-      entries: section.value,
-      hostPathRestricted,
-    }));
-    return;
-  }
-  if (section.id === "notifications") {
-    elements.inspectorContent.append(renderManagementReports(section.value));
     return;
   }
   elements.inspectorContent.append(renderData(section.value, section.id));
@@ -4070,6 +6100,9 @@ function renderData(value, key = "value", depth = 0) {
   const primitive = node("span");
   if (value === null) primitive.textContent = "Unavailable";
   else if (typeof value === "boolean") primitive.textContent = value ? "Yes" : "No";
+  else if (String(key).toLocaleLowerCase() === "type" && typeof value === "string") {
+    primitive.textContent = humanObjectType(value);
+  }
   else primitive.textContent = String(value);
   return primitive;
 }
@@ -4089,6 +6122,9 @@ function isCodeValue(key, value) {
 function closeInspector() {
   if (elements.inspectorBackdrop.hidden) return;
   elements.inspectorBackdrop.hidden = true;
+  state.objectPresentationGeneration += 1;
+  state.objectPresentationValues = {};
+  state.objectPresentationSelections.clear();
   state.selectedObject = null;
   const returnFocus = state.inspectorReturnFocus;
   state.inspectorReturnFocus = null;
@@ -4100,15 +6136,15 @@ function toggleSelectedPin() {
   const response = state.selectedObject;
   const object = response?.object;
   const worldID = response?.worldID || state.snapshot?.selectedWorldID;
-  if (!isExactID(worldID) || !isExactID(object?.id) || !isWorldUsingObjectID(object.id)) return;
+  if (!isExactID(worldID) || !isExactID(object?.id) || !isObjectPinEligible(object, state.snapshot)) return;
   const shouldPin = elements.pinObjectButton.dataset.pinned !== "true";
-  setPinned(worldID, object.id, shouldPin);
+  setPinned(worldID, object.id, shouldPin, state.snapshot, object);
   elements.pinObjectButton.dataset.pinned = shouldPin ? "true" : "false";
   const pinLabel = shouldPin ? "Unpin object" : "Pin object";
   elements.pinObjectLabel.textContent = pinLabel;
   elements.pinObjectButton.setAttribute("aria-label", pinLabel);
   renderPins();
-  announce(`${object.name} ${shouldPin ? "pinned" : "unpinned"}.`);
+  announce(`${humanObjectName(object)} ${shouldPin ? "pinned" : "unpinned"}.`);
 }
 
 async function openSelectedContainer() {
@@ -4134,7 +6170,7 @@ async function openContainerObject(object) {
   if (!webGenerationCurrent(generation)) return false;
   if (opened) {
     saveHumanView();
-    announce(`Opened ${object.name}.`);
+    announce(`Opened ${humanObjectName(object)}.`);
   }
   return opened;
 }
@@ -4316,6 +6352,11 @@ function fieldInitialValue(field) {
   return String(value);
 }
 
+function keepCurrentValueLabel(value) {
+  const text = String(value ?? "");
+  return text ? `Keep current value (${text})` : "Keep current value (empty)";
+}
+
 function inputKind(field, descriptor) {
   // Control kind is part of the typed capability contract.  Never infer it
   // from labels or identifiers: words such as "endpoint" and "profile name"
@@ -4363,14 +6404,18 @@ function existingWebFields(form) {
     if (!control.name || control.type === "password" || control.type === "file") continue;
     let values = [];
     if (control.type === "checkbox") {
-      if (control.checked) values = ["true"];
+      // False is a real typed value, not an omitted field.  Sending both
+      // states keeps dynamic option resolution from treating an unchecked
+      // toggle as "not entered".
+      values = [control.checked ? "true" : "false"];
     } else if (control.dataset.repeated === "true") {
       values = String(control.value || "").split(/\r?\n/).map((value) => value.trim()).filter(Boolean);
+      if (!values.length && control.dataset.managementDirty === "true") values = [];
     } else {
       const value = String(control.value || "").trim();
-      if (value) values = [value];
+      if (value || control.dataset.managementDirty === "true") values = [value];
     }
-    if (values.length) fields[control.name] = values;
+    if (values.length || control.dataset.managementDirty === "true") fields[control.name] = values;
   }
   return fields;
 }
@@ -4391,6 +6436,7 @@ function hydrateManagementField(form, fieldID, value) {
   const control = form.querySelector(`[data-management-field="${escaped}"]`)
     || form.elements.namedItem(fieldID);
   if (!control) return;
+  control.dataset.managementHydrating = "true";
   if (control.type === "checkbox") {
     control.checked = value === true || ["true", "yes", "1"].includes(String(value).toLocaleLowerCase());
   } else if (Array.isArray(value) || control.dataset.repeated === "true") {
@@ -4400,6 +6446,7 @@ function hydrateManagementField(form, fieldID, value) {
   }
   WEB_COMBOBOX_UPDATERS.get(control)?.(String(control.value || ""));
   control.dispatchEvent(new Event("change", { bubbles: true }));
+  delete control.dataset.managementHydrating;
 }
 
 function webAutocompleteControl(form, descriptor, field) {
@@ -4428,6 +6475,7 @@ function webAutocompleteControl(form, descriptor, field) {
     ? completion.minimumCharacters
     : 0;
   const caseSensitive = completion.caseSensitive === true;
+  const currentValue = fieldInitialValue(field);
 
   const choose = (option, item = null) => {
     input.value = option.dataset.completionValue || "";
@@ -4444,7 +6492,22 @@ function webAutocompleteControl(form, descriptor, field) {
 
   const render = (values) => {
     menu.replaceChildren();
-    for (const item of values.slice(0, 64)) {
+    const source = String(input.value || "");
+    let visibleValues = values;
+    if (currentValue !== "" && (source === "" || source === currentValue)) {
+      const currentIndex = values.findIndex((item) => item && item.value === currentValue);
+      const current = currentIndex >= 0 ? values[currentIndex] : { value: currentValue };
+      visibleValues = [
+        {
+          ...current,
+          label: keepCurrentValueLabel(current.label || currentValue),
+          title: keepCurrentValueLabel(current.label || currentValue),
+          current: true,
+        },
+        ...values.filter((item, index) => index !== currentIndex),
+      ];
+    }
+    for (const item of visibleValues.slice(0, 64)) {
       if (!item || typeof item.value !== "string") continue;
       const option = node("button", "menu-row menu-row-text-only web-autocomplete-option");
       option.type = "button";
@@ -4561,7 +6624,10 @@ function webAutocompleteControl(form, descriptor, field) {
     }
   });
   root.append(input, menu);
-  return { root, input };
+  // Management controls consume the generic `{ root, control }` contract,
+  // while generated command forms use the historical `input` name. Expose
+  // both references so a dynamic ObjectSDK field works in either surface.
+  return { root, input, control: input };
 }
 
 function isWorldFieldID(value) {
@@ -4579,10 +6645,40 @@ function closeWebCombobox({ restoreFocus = false } = {}) {
 
 function webChoiceControl({ name, choices, value = "", placeholder = "Choose an option", label }) {
   const root = node("div", "web-combobox");
+  // Preserve an authoritative stored value even when a refreshed choice list
+  // no longer includes it. The user must see what is saved rather than have
+  // the form silently substitute the first/default choice.
+  const effectiveChoices = Array.isArray(choices) ? choices.slice() : [];
+  if (value !== "") {
+    const currentIndex = effectiveChoices.findIndex((choice) => choice.value === value);
+    if (currentIndex > 0) {
+      const [current] = effectiveChoices.splice(currentIndex, 1);
+      effectiveChoices.unshift({
+        ...current,
+        current: true,
+        label: keepCurrentValueLabel(current.label || value),
+        title: keepCurrentValueLabel(current.label || value),
+      });
+    } else if (currentIndex === 0) {
+      effectiveChoices[0] = {
+        ...effectiveChoices[0],
+        current: true,
+        label: keepCurrentValueLabel(effectiveChoices[0].label || value),
+        title: keepCurrentValueLabel(effectiveChoices[0].label || value),
+      };
+    } else if (currentIndex < 0) {
+      effectiveChoices.unshift({
+        value,
+        label: keepCurrentValueLabel(value),
+        title: keepCurrentValueLabel(value),
+        current: true,
+      });
+    }
+  }
   const input = node("input");
   input.type = "hidden";
   input.name = name;
-  input.value = choices.some((choice) => choice.value === value) ? value : "";
+  input.value = effectiveChoices.some((choice) => choice.value === value) ? value : "";
 
   const trigger = node("button", "web-combobox-trigger");
   trigger.type = "button";
@@ -4599,7 +6695,7 @@ function webChoiceControl({ name, choices, value = "", placeholder = "Choose an 
 
   const update = (nextValue) => {
     input.value = nextValue;
-    const selected = choices.find((choice) => choice.value === nextValue);
+    const selected = effectiveChoices.find((choice) => choice.value === nextValue);
     triggerValue.textContent = selected?.label || placeholder;
     trigger.classList.toggle("is-placeholder", !selected);
     trigger.title = selected?.title || selected?.value || "";
@@ -4612,7 +6708,7 @@ function webChoiceControl({ name, choices, value = "", placeholder = "Choose an 
     input.dispatchEvent(new Event("change", { bubbles: true }));
   };
 
-  for (const choice of choices) {
+  for (const choice of effectiveChoices) {
     const option = node("button", "menu-row menu-row-text-only web-combobox-option");
     option.type = "button";
     option.role = "option";
@@ -4810,6 +6906,16 @@ function appendGeneratedField(form, descriptor, field) {
   control.dataset.fieldId = field.id;
   control.dataset.fieldKind = kind;
   control.dataset.repeated = cardinality.repeated ? "true" : "false";
+  // Keep an explicit edit distinguishable from an untouched optional field.
+  // In particular, an empty repeated value is a valid clear operation and
+  // an unchecked boolean is a valid `false`; neither may be lost merely
+  // because their string representation is empty.
+  control.dataset.webFieldDirty = "false";
+  const markWebFieldDirty = () => {
+    control.dataset.webFieldDirty = "true";
+  };
+  control.addEventListener("input", markWebFieldDirty);
+  control.addEventListener("change", markWebFieldDirty);
   control.required = cardinality.required && kind !== "boolean";
   if (field.help && kind !== "boolean") wrap.append(node("span", "field-hint", field.help));
   form.append(wrap);
@@ -4834,15 +6940,26 @@ function collectWebPayload(form, descriptor) {
       continue;
     }
     let values = [];
+    const info = cardinalityInfo(field);
+    const dirty = control.dataset.webFieldDirty === "true";
+    const hasInitialValue = field.valueSource !== undefined && field.valueSource !== null
+      ? !["absent", "redacted"].includes(field.valueSource)
+      : field.currentValue !== undefined && field.currentValue !== null
+        || field.effectiveValue !== undefined && field.effectiveValue !== null;
     if (kind === "boolean") {
-      if (control.checked) values = ["true"];
+      // `false` is typed data, not the absence of a field.  Include it when
+      // the descriptor has a saved/default value, the field is required, or
+      // the user explicitly touched the toggle.
+      if (control.checked || dirty || info.required || hasInitialValue) {
+        values = [control.checked ? "true" : "false"];
+      }
     } else if (control.dataset.repeated === "true") {
       values = String(control.value).split(/\r?\n/).map((value) => value.trim()).filter(Boolean);
+      if (!values.length && (dirty || hasInitialValue)) values = [];
     } else {
       const value = String(control.value || "").trim();
-      if (value) values = [value];
+      if (value || dirty || hasInitialValue) values = [value];
     }
-    const info = cardinalityInfo(field);
     if (info.required && !values.length) throw new Error(`${field.label} is required.`);
     if (kind === "integer" && values.some((value) => !/^-?\d+$/.test(value))) throw new Error(`${field.label} must be an integer.`);
     if (kind === "url" && values.some((value) => {
@@ -4864,7 +6981,7 @@ function collectWebPayload(form, descriptor) {
       const candidate = values[0] || "";
       if (candidate && !isExactID(candidate)) throw new Error(`${field.label} must be an exact World ID.`);
     }
-    if (values.length) fields[field.id] = values;
+    if (values.length || dirty || hasInitialValue) fields[field.id] = values;
   }
   return { operationID: descriptor.id, ...(worldID ? { worldID } : {}), fields, secret };
 }
@@ -5070,8 +7187,13 @@ function closeHelp({ restoreFocus = true } = {}) {
 function setupBaseInteractions() {
   wireSurface(elements.appViewTrigger, elements.appViewMenu);
   wireSurface(elements.worldTrigger, elements.worldMenu);
+  markWebAction(elements.worldTemplateChoiceTrigger);
+  wireSurface(elements.worldTemplateChoiceTrigger, elements.worldTemplateChoiceMenu);
   wireSurface(elements.agentChoiceTrigger, elements.agentChoiceMenu);
-  wireSurface(elements.notificationTrigger, elements.notificationPopover, { focusFirst: false });
+  wireSurface(elements.notificationTrigger, elements.notificationPopover, { focusFirst: false, focusPanel: true });
+  elements.worldObjectIndexButton?.addEventListener("click", () => {
+    void openWorldObjectIndex(elements.worldObjectIndexButton);
+  });
   wireSurface(elements.viewTrigger, elements.viewMenu);
   elements.cellQuickMenu.addEventListener("keydown", menuKeyboard);
   elements.worldCreateForm.addEventListener("submit", submitWorldCreation);
@@ -5079,6 +7201,22 @@ function setupBaseInteractions() {
   elements.worldCreateBackdrop.addEventListener("pointerdown", (event) => {
     if (event.target === elements.worldCreateBackdrop) closeWorldCreateDialog();
   });
+  markWebAction(elements.templateCreateWorldTrigger);
+  wireSurface(elements.templateCreateWorldTrigger, elements.templateCreateWorldMenu);
+  elements.templateCreateForm.addEventListener("submit", submitTemplateCreate);
+  elements.templateCreatePreviewButton.addEventListener("click", submitTemplateCreatePreview);
+  elements.templateCreateCancel.addEventListener("click", () => closeTemplateCreateDialog());
+  elements.templateCreateBackdrop.addEventListener("pointerdown", (event) => {
+    if (event.target === elements.templateCreateBackdrop) closeTemplateCreateDialog();
+  });
+  for (const control of [
+    elements.templateCreateID,
+    elements.templateCreateVersion,
+    elements.templateCreateName,
+    elements.templateCreateSummary,
+  ]) {
+    control.addEventListener("input", clearTemplateCreatePreview);
+  }
   elements.addAgentButton.addEventListener("click", openAgentAddDialog);
   elements.agentAddForm.addEventListener("submit", submitAgentAddition);
   elements.agentAddCancel.addEventListener("click", () => closeAgentAddDialog());
@@ -5317,6 +7455,19 @@ function setupBaseInteractions() {
       if (event.key === "Escape") {
         event.preventDefault();
         closeWorldCreateDialog();
+      }
+      return;
+    }
+    if (!elements.templateCreateBackdrop.hidden) {
+      if (event.key === "Escape" && state.activeSurface?.panel === elements.templateCreateWorldMenu) {
+        event.preventDefault();
+        closeActiveSurface();
+        return;
+      }
+      if (event.key === "Tab") trapModalFocus(event, elements.templateCreateDialog);
+      if (event.key === "Escape") {
+        event.preventDefault();
+        closeTemplateCreateDialog();
       }
       return;
     }
@@ -5740,6 +7891,7 @@ const NATIVE_ACTION_LABELS = Object.freeze({
   inventoryCapabilityRevoke: "Revoke capability",
   inventoryFork: "Duplicate to World",
   inventoryDeploy: "Install in World",
+  inventoryCopiesDelete: "Delete object",
   inventoryListenList: "Listeners",
   inventoryReportsList: "Notifications",
   worldNotificationsFollow: "Follow notifications",
@@ -5755,6 +7907,7 @@ const NATIVE_ACTION_LABELS = Object.freeze({
   worldObjectMove: "Move object",
   worldTemplateStatus: "Check status in World",
   worldTemplateApply: "Apply to World",
+  worldTemplateCreate: "Create template",
   worldCreate: "Create World",
   initialize: "Initialize product",
   status: "Product status",
@@ -5786,6 +7939,7 @@ const NATIVE_ACTION_CANDIDATES = Object.freeze({
   revokeCapability: ["inventoryCapabilityRevoke"],
   forkSource: ["inventoryFork"],
   deploySource: ["inventoryDeploy"],
+  deleteWorldObject: ["inventoryCopiesDelete"],
   listenersSource: ["inventoryListenList"],
   reportsSource: ["inventoryReportsList"],
   followReportsSource: ["worldNotificationsFollow"],
@@ -5800,6 +7954,7 @@ const NATIVE_ACTION_CANDIDATES = Object.freeze({
   worldObjectMove: ["worldObjectMove"],
   templateStatus: ["worldTemplateStatus"],
   templateApply: ["worldTemplateApply"],
+  templateCreate: ["worldTemplateCreate"],
   createWorld: ["worldCreate"],
   initializeProduct: ["initialize"],
   productStatus: ["status"],
@@ -5966,8 +8121,10 @@ function domainSelectionFromRoute(view, snapshot) {
   if (view === "templates") {
     const templates = Array.isArray(snapshot?.templates) ? snapshot.templates : [];
     const key = route.template || known.templateKey;
-    const selected = templates.find((item) => `${item.id}@${item.version}` === key || item.id === key) || templates[0] || null;
-    return { templateKey: selected ? `${selected.id}@${selected.version}` : null };
+    const selected = templates.find((item) => templateSelectionKey(item) === key
+      || `${item.id}@${item.version}` === key
+      || item.id === key) || templates[0] || null;
+    return { templateKey: selected ? templateSelectionKey(selected) : null };
   }
   if (view === "settings") {
     const groups = settingsSections(snapshot);
@@ -6236,6 +8393,42 @@ function normalizedDomainSnapshot(view, value) {
     )
     && !(management.notifications !== undefined && management.reports !== undefined)
   );
+  const validInventoryComposition = (composition) => {
+    // Composition is optional for a legacy/partially available source, but a
+    // present value is a bounded definition graph, not arbitrary package
+    // metadata. Keep owned children inside their source and require one
+    // explicit root so the browser cannot manufacture extra Inventory cards.
+    if (composition === undefined || composition === null) return true;
+    if (!Array.isArray(composition) || composition.length === 0 || composition.length > 256) return false;
+    const nodeIDs = new Set();
+    let sourceCount = 0;
+    for (const entry of composition) {
+      if (!strictWebObject(entry)) return false;
+      const allowed = new Set(["nodeKey", "title", "summary", "parentNodeKey", "kind"]);
+      if (Object.keys(entry).some((key) => !allowed.has(key))) return false;
+      if (!strictWebString(entry.nodeKey, 128)
+        || !strictWebString(entry.title, 256)
+        || !strictWebString(entry.summary, 1_024, { empty: true })
+        || !["source", "owned"].includes(entry.kind)
+        || (entry.parentNodeKey !== undefined && entry.parentNodeKey !== null
+          && !strictWebString(entry.parentNodeKey, 128))
+        || nodeIDs.has(entry.nodeKey)) return false;
+      nodeIDs.add(entry.nodeKey);
+      if (entry.kind === "source") {
+        sourceCount += 1;
+        if (entry.nodeKey !== "root"
+          || (entry.parentNodeKey !== undefined && entry.parentNodeKey !== null)) return false;
+      } else if (entry.parentNodeKey === undefined || entry.parentNodeKey === null) {
+        return false;
+      }
+    }
+    if (sourceCount !== 1 || !nodeIDs.has("root")) return false;
+    return composition.every((entry) => (
+      entry.kind === "source"
+      || nodeIDs.has(entry.parentNodeKey)
+      && entry.parentNodeKey !== entry.nodeKey
+    ));
+  };
   const validManagementSummary = (management) => (
     management
     && typeof management === "object"
@@ -6274,7 +8467,8 @@ function normalizedDomainSnapshot(view, value) {
         presence.lifecycle,
         (item) => item && typeof item === "object" && !Array.isArray(item)
           && boundedString(item.role, 64) && boundedString(item.label, 128)
-          && identifier(item.id) && boundedString(item.name, 128) && visual(item.visual),
+          && identifier(item.id) && boundedString(item.name, 128) && visual(item.visual)
+          && (item.subtitle === undefined || item.subtitle === null || boundedString(item.subtitle, 128)),
         16,
       )
       || !Array.isArray(presence.holdings)
@@ -6348,6 +8542,7 @@ function normalizedDomainSnapshot(view, value) {
       && boundedArray(source.readiness.missingCredentialFieldIDs, (item) => boundedString(item, 128))
       && boundedArray(source.readiness.missingCapabilityIDs, (item) => boundedString(item, 256))
       && validManagementContract(source.management)
+      && validInventoryComposition(source.composition)
       && (source.scope === undefined || ["general", "world"].includes(source.scope))
       && (source.origin === undefined || ["general", "world_direct", "forked_from_general"].includes(source.origin))
       && optionalIdentifier(source.worldID)
@@ -6388,7 +8583,17 @@ function normalizedDomainSnapshot(view, value) {
       && boundedString(template.displayName, 512)
       && boundedText(template.summary, 2048)
       && boundedString(template.contentHash, 512)
-      && typeof template.trusted === "boolean"
+      // `trusted` was the original template projection flag.  Newer
+      // projections may call the same user-facing distinction `isBuiltIn`
+      // (or `builtIn`/`origin`) while retaining the rest of this shape.  The
+      // renderer already normalizes all of those spellings through
+      // templateIsBuiltIn; keep the transport validator equally compatible
+      // instead of rejecting a valid canonical snapshot before rendering it.
+      && (template.trusted === undefined || template.trusted === null || typeof template.trusted === "boolean")
+      && (template.isBuiltIn === undefined || template.isBuiltIn === null || typeof template.isBuiltIn === "boolean")
+      && (template.builtIn === undefined || template.builtIn === null || typeof template.builtIn === "boolean")
+      && (template.origin === undefined || template.origin === null || boundedString(template.origin, 64))
+      && (template.scope === undefined || template.scope === null || boundedString(template.scope, 64))
       && boundedArray(template.components, (item) => (
         item && typeof item === "object" && !Array.isArray(item)
         && boundedString(item.key, 512)
@@ -6892,7 +9097,7 @@ function renderDomainSidebar(view, snapshot) {
       row.append(icon(group.id === "general" ? "archive" : "globe", "domain-row-icon"));
       const copy = node("span", "domain-row-copy");
       copy.append(node("span", "domain-row-label", group.name));
-      copy.append(node("span", "domain-row-meta", `${group.sources.length} object${group.sources.length === 1 ? "" : "s"}`));
+      copy.append(node("span", "domain-row-meta", `${group.sources.length} source${group.sources.length === 1 ? "" : "s"}`));
       row.append(copy);
       row.addEventListener("click", () => selectDomainEntity("inventory", {
         group: group.id,
@@ -6906,19 +9111,31 @@ function renderDomainSidebar(view, snapshot) {
   }
   if (view === "templates") {
     const templates = filterDomainItems(snapshot.templates, ["displayName", "id", "version"]);
-    elements.domainSidebarContent.append(sectionHeading("Trusted templates"));
-    const list = node("div", "domain-entity-list");
-    for (const template of templates) {
-      const key = `${template.id}@${template.version}`;
-      const row = domainButton(template.displayName || template.id, "file-text", () => selectDomainEntity("templates", { templateKey: key }), {
-        selected: selected.templateKey === key,
-        title: key,
-      });
-      row.append(node("code", "domain-row-meta", template.version));
-      list.append(row);
-    }
-    if (!templates.length) list.append(node("p", "domain-sidebar-empty", "No trusted templates are installed."));
-    elements.domainSidebarContent.append(list);
+    const builtIns = templates.filter(templateIsBuiltIn);
+    const personal = templates.filter((template) => !templateIsBuiltIn(template));
+    const appendTemplateGroup = (label, values, emptyCopy) => {
+      elements.domainSidebarContent.append(sectionHeading(label));
+      const list = node("div", "domain-entity-list template-domain-list");
+      for (const template of values) {
+        const key = templateSelectionKey(template);
+        const row = domainButton(template.displayName || template.id, templateIsBuiltIn(template) ? "shield" : "file-text", () => selectDomainEntity("templates", { templateKey: key }), {
+          selected: selected.templateKey === key,
+          title: key,
+        });
+        row.append(node("code", "domain-row-meta", template.version));
+        list.append(row);
+      }
+      if (!values.length) list.append(node("p", "domain-sidebar-empty", emptyCopy));
+      elements.domainSidebarContent.append(list);
+    };
+    appendTemplateGroup("Built-in", builtIns, "No built-in templates are installed.");
+    appendTemplateGroup("My templates", personal, "No personal templates yet.");
+    const create = node("button", "domain-entity-row template-create-row");
+    create.type = "button";
+    markWebAction(create);
+    create.append(icon("plus", "domain-row-icon"), node("span", "domain-row-label", "Create new template"));
+    create.addEventListener("click", () => openTemplateCreateDialog({ trigger: create }));
+    elements.domainSidebarContent.append(create);
     return;
   }
   if (view === "settings") {
@@ -7220,7 +9437,7 @@ function renderAgentManager(snapshot) {
       }
       if (item.visual) card.append(domainIconMark(item.visual, "native-chip-symbol"));
       card.append(node("h3", "", item.label || item.role || "Equipment"));
-      if (item.name) card.append(node("p", "", item.name));
+      if (item.name) card.append(node("p", "", objectSubtitle(item)));
       list.append(card);
     }
     elements.workspaceContent.append(contentSection("Agent equipment", list));
@@ -7246,14 +9463,15 @@ function renderInventorySourceGrid(sources, selectedID = null) {
     const card = node("button", "native-linked-card inventory-object-card");
     card.type = "button";
     card.classList.toggle("is-selected", source.id === selectedID);
-    card.setAttribute("aria-label", `Configure ${source.name}`);
-    if (source.id === selectedID) card.setAttribute("aria-current", "page");
-    card.append(domainIconMark(source.visual, "native-chip-symbol"));
-    card.append(node("strong", "inventory-object-name", source.name));
     const origin = source.origin === "forked_from_general"
       ? "Duplicate from General"
       : source.scope === "world" ? "Direct in World" : "General";
-    card.append(node("span", "inventory-object-origin", source.inheritsFromGeneral ? `${origin} · Uses General values` : origin));
+    card.setAttribute("aria-label", `Configure ${source.name}, ${objectSubtitle(source)}, ${origin}`);
+    card.title = `${source.name} · ${origin}`;
+    if (source.id === selectedID) card.setAttribute("aria-current", "page");
+    card.append(domainIconMark(source.visual, "native-chip-symbol"));
+    card.append(node("strong", "inventory-object-name", source.name));
+    card.append(node("span", "inventory-object-subtitle", objectSubtitle(source)));
     card.addEventListener("click", () => selectDomainEntity("inventory", {
       source: source.id,
       group: inventorySourceGroupID(source),
@@ -7294,17 +9512,17 @@ function renderDomainInventory(snapshot) {
       subtitle: group.id === "general"
         ? "Reusable object sources and their saved configuration."
         : "Objects installed in this World, including duplicates from General.",
-      meta: [`${group.sources.length} object${group.sources.length === 1 ? "" : "s"}`],
+      meta: [`${group.sources.length} source${group.sources.length === 1 ? "" : "s"}`],
     }));
     const grid = renderInventorySourceGrid(group.sources);
     if (grid) {
       elements.workspaceContent.append(contentSection(
-        group.id === "general" ? "General objects" : "World objects",
+        group.id === "general" ? "General sources" : "World sources",
         grid,
       ));
     } else {
       elements.workspaceContent.append(noContent(
-        group.id === "general" ? "No General objects" : "No objects installed in this World",
+        group.id === "general" ? "No General sources" : "No sources in this World",
         group.id === "general"
           ? "Add an object source, then configure it before duplicating it into a World."
           : "Install an object from General, or install a World-specific duplicate.",
@@ -7366,7 +9584,7 @@ function renderDomainInventory(snapshot) {
   const sourceGrid = renderInventorySourceGrid(groupSources, source.id);
   if (sourceGrid) {
     elements.workspaceContent.append(contentSection(
-      sourceGroupID === "general" ? "General objects" : "World objects",
+      sourceGroupID === "general" ? "General sources" : "World sources",
       sourceGrid,
     ));
   }
@@ -7393,6 +9611,8 @@ function renderDomainInventory(snapshot) {
     valueLine("Updated", compactDate(source.updatedAt)),
   );
   elements.workspaceContent.append(contentSection("Source", summary));
+  const composition = renderInventoryComposition(source.composition);
+  if (composition) elements.workspaceContent.append(composition);
   const sourceContract = exactMetadataGrid([
     ["Requested capabilities", source.requestedCapabilityIDs, { empty: "No requested capabilities", label: "capability" }],
     ["Granted capabilities", source.grantedCapabilityIDs, { empty: "No granted capabilities", label: "capability" }],
@@ -7431,6 +9651,34 @@ function renderDomainInventory(snapshot) {
 
   const objectInterface = renderObjectInterface(source, inventoryManagement);
   if (objectInterface) elements.workspaceContent.append(objectInterface);
+}
+
+function renderInventoryComposition(entries) {
+  const values = Array.isArray(entries) ? entries.slice(0, 256) : [];
+  if (!values.length) return null;
+  const list = node("div", "native-list-card inventory-composition-list");
+  for (const entry of values) {
+    if (!entry || typeof entry !== "object") continue;
+    const row = node("article", "native-list-row inventory-composition-row");
+    row.append(icon(entry.kind === "source" ? "archive" : "cube"));
+    const copy = node("span", "row-copy");
+    copy.append(node("strong", "row-title", entry.title || formatKey(entry.nodeKey || "Object")));
+    const parent = entry.parentNodeKey ? `Inside ${formatKey(entry.parentNodeKey)}` : "Root source";
+    copy.append(node("span", "row-subtitle", `${parent} · ${entry.nodeKey || "root"}`));
+    if (entry.summary) copy.append(node("span", "native-list-row-summary", entry.summary));
+    row.append(copy);
+    list.append(row);
+  }
+  if (!list.children.length) return null;
+  const section = contentSection("Definition composition", list);
+  section.append(
+    node(
+      "p",
+      "native-detail-copy",
+      "Owned child objects remain part of this source and are not separate Inventory cards.",
+    ),
+  );
+  return section;
 }
 
 function renderObjectInterface(source, management) {
@@ -7695,7 +9943,10 @@ function renderManagementFields({ scope, source, entries }) {
 
 function renderManagementActions({ scope, source, worldID = null, entries, hostPathRestricted = false }) {
   const list = node("div", "management-contract-list");
-  for (const action of (Array.isArray(entries) ? entries : []).filter((entry) => managementScopeAccepts(entry, scope))) {
+  const visibleEntries = (Array.isArray(entries) ? entries : [])
+    .filter((entry) => managementScopeAccepts(entry, scope))
+    .filter((entry) => !isBackpackForbiddenAction(entry, source));
+  for (const action of visibleEntries) {
     const card = node("article", "management-contract-card");
     const copy = node("div", "management-contract-copy");
     copy.append(node("h3", "", action.summary || formatKey(action.id || "Action")));
@@ -7739,6 +9990,9 @@ function renderManagementActions({ scope, source, worldID = null, entries, hostP
       card.append(copy, button);
     }
     list.append(card);
+  }
+  if (!visibleEntries.length && isFixedBackpackAttachment(source)) {
+    list.append(node("p", "empty-interface", "Backpack attachment actions are managed by the agent lifecycle."));
   }
   return list;
 }
@@ -7835,7 +10089,7 @@ function managementControl(field, { form = null, descriptor = null } = {}) {
     const choice = webChoiceControl({
       name: field.id,
       choices: choices.map((value) => ({ value: String(value), label: String(value), title: String(value) })),
-      value: choices.map(String).includes(defaultText) ? defaultText : String(choices[0]),
+      value: defaultText || String(choices[0]),
       placeholder: `Choose ${field.label || formatKey(field.id)}`,
       label: `Choose ${field.label || formatKey(field.id)}`,
     });
@@ -7881,6 +10135,14 @@ function appendManagementFieldControl(form, field, { required = false, descripto
   const rendered = managementControl(field, { form, descriptor });
   rendered.control.required = required && rendered.control.type !== "checkbox";
   rendered.control.dataset.managementField = field.id;
+  rendered.control.dataset.managementDirty = "false";
+  const markDirty = () => {
+    if (rendered.control.dataset.managementHydrating !== "true") {
+      rendered.control.dataset.managementDirty = "true";
+    }
+  };
+  rendered.control.addEventListener("input", markDirty);
+  rendered.control.addEventListener("change", markDirty);
   wrap.append(rendered.root);
   if (field.summary && field.kind !== "boolean") wrap.append(node("span", "field-hint", field.summary));
   form.append(wrap);
@@ -8233,24 +10495,79 @@ function templateHelpQuery() {
   return "world template";
 }
 
+function templateIsBuiltIn(template) {
+  return template?.isBuiltIn === true
+    || template?.builtIn === true
+    || template?.trusted === true
+    || [template?.origin, template?.scope]
+      .some((value) => ["built_in", "built-in", "builtin"].includes(
+        String(value || "").toLocaleLowerCase(),
+      ));
+}
+
+function templateSelectionKey(template) {
+  if (!template || typeof template !== "object") return "";
+  const id = String(template.id || "");
+  const version = String(template.version || "");
+  const hash = typeof template.contentHash === "string" && template.contentHash
+    ? `#${template.contentHash}`
+    : "";
+  return `${id}@${version}${hash}`;
+}
+
+function templateCreateActions() {
+  return [
+    directTemplateCreateButton("Create new template", { primary: true }),
+    directWorldCreateButton("Create World…"),
+  ];
+}
+
+function directWorldCreateButton(label, { templateSelection = null, primary = false } = {}) {
+  const button = node("button", primary ? "native-button native-button-primary glass-control" : "native-button");
+  button.type = "button";
+  markWebAction(button);
+  button.append(icon("globe", "control-icon"), node("span", "", label));
+  button.addEventListener("click", () => {
+    openWorldCreateDialog(templateSelection, { returnFocus: button });
+  });
+  return button;
+}
+
+function directTemplateCreateButton(label, { primary = false } = {}) {
+  const button = node("button", primary ? "native-button native-button-primary glass-control" : "native-button");
+  button.type = "button";
+  markWebAction(button);
+  button.append(icon("plus", "control-icon"), node("span", "", label));
+  button.addEventListener("click", () => openTemplateCreateDialog({ trigger: button }));
+  return button;
+}
+
 function renderTemplates(snapshot) {
   const key = nativeState().domainSelections.templates?.templateKey;
-  const template = snapshot.templates.find((item) => `${item.id}@${item.version}` === key) || snapshot.templates[0];
+  const template = snapshot.templates.find((item) => templateSelectionKey(item) === key
+    || `${item.id}@${item.version}` === key) || snapshot.templates[0];
+  elements.webCapabilityContextActions.append(...templateCreateActions());
   if (!template) {
-    elements.workspaceContent.append(noContent("No templates", "Trusted template definitions appear here when installed.", "file-text"));
+    elements.workspaceContent.append(
+      noContent("No templates", "Create a template or install a built-in template to make it available when you create a World.", "file-text"),
+    );
     return;
   }
-  const prefill = { templateID: template.id, template: template.id, version: template.version };
+  const prefill = {
+    templateID: template.id,
+    template: template.id,
+    version: template.version,
+    contentHash: template.contentHash,
+  };
   elements.webCapabilityContextActions.append(
     nativeActionButton("Check status in World…", "globe", NATIVE_ACTION_CANDIDATES.templateStatus, prefill),
     nativeActionButton("Apply to World…", "play", NATIVE_ACTION_CANDIDATES.templateApply, prefill, { primary: true }),
     compactOverflowControl({
       label: "More template actions",
       actions: [{
-        label: "Create World…",
+        label: "Create World with this template…",
         icon: "plus",
-        candidates: NATIVE_ACTION_CANDIDATES.createWorld,
-        prefill,
+        onSelect: ({ trigger }) => openWorldCreateDialog(template, { returnFocus: trigger }),
       }, {
         label: "Template help",
         icon: "info",
@@ -8264,9 +10581,10 @@ function renderTemplates(snapshot) {
   const head = node("div", "template-component-row template-component-head");
   head.setAttribute("role", "row");
   const objectHead = node("span", "", "Object");
+  const definitionHead = node("span", "", "Definition");
   const placementHead = node("span", "", "Placement");
-  for (const cell of [objectHead, placementHead]) cell.setAttribute("role", "columnheader");
-  head.append(objectHead, placementHead);
+  for (const cell of [objectHead, definitionHead, placementHead]) cell.setAttribute("role", "columnheader");
+  head.append(objectHead, definitionHead, placementHead);
   table.append(head);
   const placements = Array.isArray(template.placements) ? template.placements : [];
   const components = new Map((template.components || []).map((component) => [component.key, component]));
@@ -8280,11 +10598,11 @@ function renderTemplates(snapshot) {
   const componentCount = components.size;
   elements.workspaceContent.append(renderDetailHeader({
     title: template.displayName || template.id,
-    subtitle: template.summary || "Trusted host template",
+    subtitle: template.summary || (templateIsBuiltIn(template) ? "Built-in World template" : "Personal World template"),
     meta: [
       `${template.id}@${template.version}`,
       `${objectCount} object${objectCount === 1 ? "" : "s"}`,
-      template.trusted ? "Trusted" : "Local",
+      templateIsBuiltIn(template) ? "Built-in" : "My template",
     ],
   }));
   const placementByLocalID = new Map(rows.map((placement) => [
@@ -8293,19 +10611,31 @@ function renderTemplates(snapshot) {
   ]));
   for (const placement of rows) {
     const component = components.get(placement.componentKey);
+    const objectLabel = humanTemplateObjectLabel(
+      placement.displayName || component?.inventoryName || placement.componentKey,
+    );
     const row = node("div", "template-component-row");
     row.setAttribute("role", "row");
     const object = node("span", "template-object-name");
     object.setAttribute("role", "cell");
     object.append(
       icon("cube", "template-object-icon"),
-      node("span", "", placement.displayName || component?.inventoryName || placement.componentKey),
+      node("span", "", objectLabel),
     );
+    // Package identity is retained in the bounded backend DTO for artifact
+    // verification, but it is not a human-facing template-definition label.
+    // Use the sanitized definition/object name so the detail view stays in
+    // the same object vocabulary as Inventory and World.
+    const definitionLabel = objectLabel;
+    const definitionCell = node("span", "", definitionLabel);
+    definitionCell.setAttribute("role", "cell");
     let parentSpace = "world";
     if (placement.kind === "owned") {
       parentSpace = placement.parentID && placement.parentID !== "root"
-        ? placementByLocalID.get(`${placement.componentKey}:${placement.parentID}`)?.displayName || placement.parentID
-        : component?.inventoryName || placement.componentKey;
+        ? humanTemplateObjectLabel(
+          placementByLocalID.get(`${placement.componentKey}:${placement.parentID}`)?.displayName || placement.parentID,
+        )
+        : humanTemplateObjectLabel(component?.inventoryName || placement.componentKey);
     }
     const coordinate = placement.requestedCoordinate
       ? `(${placement.requestedCoordinate.x}, ${placement.requestedCoordinate.y})`
@@ -8313,7 +10643,7 @@ function renderTemplates(snapshot) {
     const placementCell = node("code", "", `${parentSpace} · ${coordinate}`);
     placementCell.title = `${parentSpace} ${coordinate}`;
     placementCell.setAttribute("role", "cell");
-    row.append(object, placementCell);
+    row.append(object, definitionCell, placementCell);
     table.append(row);
   }
   elements.workspaceContent.append(contentSection("Objects", table));
@@ -9096,6 +11426,13 @@ function closeActionSheet({ restoreFocus = true } = {}) {
   state.inventoryScopeMoveTimer = null;
   cancelInventoryScopeMoveChallenge();
   state.inventoryScopeMoveSequence += 1;
+  window.clearInterval(state.worldCellMutationTimer);
+  state.worldCellMutationTimer = null;
+  cancelWorldCellMutationChallenge();
+  state.worldCellMutationSequence += 1;
+  state.worldObjectIndexSequence += 1;
+  state.worldObjectIndexLoading = false;
+  state.worldObjectIndexPage = null;
   cancelWebActivity();
   clearSensitiveFields();
   elements.actionBackdrop.hidden = true;
@@ -9294,6 +11631,7 @@ function switchWebView(view, { historyMode = "push", focusMain = false } = {}) {
   closeActiveSurface({ restoreFocus: false });
   closeHelp({ restoreFocus: false });
   closeActionSheet({ restoreFocus: false });
+  closeTemplateCreateDialog({ restoreFocus: false, force: true });
   cancelWebActivity();
   clearSensitiveFields();
   state.webView = view;

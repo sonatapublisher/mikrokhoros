@@ -82,6 +82,35 @@ final class WorldUsingObjectTests: XCTestCase {
     XCTAssertTrue(try fixture.runtime.exactWorldObject("Eye") === agent.primaryHeldObject)
   }
 
+  func testPinsResolveEveryConcreteObjectAcrossCustodyNotOnlyUsingRoots() throws {
+    let runtime = try testWorldRuntime()
+    let agent = try runtime.createAgent(name: "operator")
+    _ = try runtime.addAgent(agent)
+
+    let backpack = agent.backpack
+    let eye = try XCTUnwrap(agent.primaryHeldObject)
+    let messenger = try runtime.harness.messenger(for: agent)
+
+    // Human Using roots remain intentionally narrow: the fixed lifecycle
+    // equipment is not an independently installed World app. Pinning is the
+    // exact-object surface, however, so the authoritative location index
+    // must retain all three identities despite attachment, holding, and
+    // nesting.
+    let usingIDs = Set(runtime.worldUsingObjects().map(\.hash))
+    XCTAssertFalse(usingIDs.contains(backpack.hash))
+    XCTAssertFalse(usingIDs.contains(eye.hash))
+    XCTAssertFalse(usingIDs.contains(messenger.hash))
+
+    let pinnableIDs = Set(runtime.pinnableWorldUsingObjects().map(\.hash))
+    XCTAssertTrue(pinnableIDs.contains(backpack.hash))
+    XCTAssertTrue(pinnableIDs.contains(eye.hash))
+    XCTAssertTrue(pinnableIDs.contains(messenger.hash))
+    XCTAssertTrue(runtime.isPinnableWorldUsingObject(backpack))
+    XCTAssertTrue(runtime.isPinnableWorldUsingObject(eye))
+    XCTAssertTrue(runtime.isPinnableWorldUsingObject(messenger))
+    XCTAssertTrue(try runtime.exactPinnableWorldUsingObject(messenger.hash) === messenger)
+  }
+
   private func makeFixture() throws -> (
     root: URL,
     inventory: InventoryStore,

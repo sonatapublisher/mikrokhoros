@@ -50,6 +50,7 @@ final class WebCapabilityGatewayTests: XCTestCase {
       CommandKind.inventoryCopiesShow.rawValue,
       CommandKind.worldObjectShow.rawValue,
       CommandKind.inventoryMove.rawValue,
+      CommandKind.worldTemplateCreate.rawValue,
     ]
     XCTAssertEqual(
       Set(descriptors.filter { !$0.enabled }.map(\.id)),
@@ -744,8 +745,12 @@ final class WebCapabilityGatewayTests: XCTestCase {
         data: JSONEncoder().encode(pathFreeManagementTestManifest())
       ).inventoryObject
     )
+    // Product bootstrap seeds every public built-in source before runtime
+    // commands execute.  Resolve the existing General source rather than
+    // attempting a second package install (which would violate the exact-once
+    // bootstrap invariant).
     let paper = try XCTUnwrap(
-      inventory.install(data: FirstPartyPackageCatalog.data(named: "paper")).inventoryObject
+      inventory.generalObjects().first(where: { $0.packageID == FirstPartyPackageID.paper })
     )
     let gateway = CLIWebCapabilityGateway()
     let session = String(repeating: "c", count: 64)
@@ -836,6 +841,11 @@ final class WebCapabilityGatewayTests: XCTestCase {
       in: context
     )
     XCTAssertTrue(worldView.accepted, worldView.standardError)
+    let structuredWorldView = try XCTUnwrap(
+      JSONSerialization.jsonObject(with: Data(worldView.standardOutput.utf8))
+        as? [String: Any]
+    )
+    XCTAssertEqual(structuredWorldView["content"] as? String, "browser-safe")
   }
 
   func testNotificationStreamConcurrencyIsBounded() async throws {
@@ -951,7 +961,7 @@ final class WebCapabilityGatewayTests: XCTestCase {
     }
   }
 
-  func testGatewayInstallsAnExactBuiltInBrowserPackageSource() async throws {
+  func testGatewayDoesNotDuplicateBootstrappedBuiltInBrowserPackageSource() async throws {
     let root = temporaryRoot("package-built-in-source")
     let layout = ProductLayout(canonicalRoot: root)
     let gateway = CLIWebCapabilityGateway()
@@ -968,17 +978,26 @@ final class WebCapabilityGatewayTests: XCTestCase {
       in: context
     )
 
-    XCTAssertTrue(result.accepted, result.standardError)
+    XCTAssertFalse(result.accepted, result.standardError)
+    XCTAssertTrue(
+      result.standardError.contains("object_package.already_installed"),
+      result.standardError
+    )
     let inventory = try InventoryStore(
       url: layout.inventoryURL,
       packageDirectory: layout.packagesDirectoryURL,
       credentialStore: FileCredentialStore(directory: layout.credentialsDirectoryURL),
       runtimeRegistry: .installedCLI()
     )
-    XCTAssertTrue(
-      inventory.document.packages.contains(where: {
+    XCTAssertEqual(
+      inventory.document.packages.filter {
         $0.manifest.id == FirstPartyPackageID.paper && $0.visible
-      })
+      }.count,
+      1
+    )
+    XCTAssertEqual(
+      inventory.generalObjects().filter { $0.packageID == FirstPartyPackageID.paper }.count,
+      1
     )
   }
 
@@ -1320,14 +1339,14 @@ final class WebCapabilityGatewayTests: XCTestCase {
         ])
       )
     )
-    XCTAssertEqual(failed.statusCode, 200)
+    XCTAssertEqual(failed.statusCode, 503)
     XCTAssertEqual(failed.headers["content-type"], "application/json")
     XCTAssertNil(failed.headers["content-disposition"])
     let failedJSON = try XCTUnwrap(
       try JSONSerialization.jsonObject(with: failed.body) as? [String: Any]
     )
-    XCTAssertEqual(failedJSON["accepted"] as? Bool, false)
-    XCTAssertFalse((failedJSON["standardError"] as? String ?? "").isEmpty)
+    XCTAssertEqual(failedJSON["error"] as? String, "capability_unavailable")
+    XCTAssertNotNil(failedJSON["request_id"] as? String)
   }
 
   func testWebTransportHonorsCapabilityAndSecretBodyLimits() async throws {

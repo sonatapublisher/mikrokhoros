@@ -381,6 +381,11 @@ public struct WorldTemplatePlan: Equatable, Sendable {
   public let packagesToReactivate: [String]
   public let foldersToCreate: [String]
   public let sourcesToCreate: [String]
+  /// General source IDs that must be duplicated into the destination World
+  /// before a current template component can be materialized. This is kept
+  /// separate from the historical `sourcesToCreate` template-source repair
+  /// path, which remains authoritative for exact legacy applications.
+  public let worldForksToCreate: [String]
   public let components: [WorldTemplatePlannedComponent]
   public let inventoryFingerprint: String
   public let worldFingerprint: String
@@ -390,10 +395,39 @@ public struct WorldTemplatePlan: Equatable, Sendable {
   /// to expose the current management surface without duplicating a facility.
   public let migration: WorldTemplateMigration?
 
+  public init(
+    definition: WorldTemplateDefinition,
+    worldID: String,
+    applicationID: String,
+    packagesToInstall: [String],
+    packagesToReactivate: [String],
+    foldersToCreate: [String],
+    sourcesToCreate: [String],
+    worldForksToCreate: [String] = [],
+    components: [WorldTemplatePlannedComponent],
+    inventoryFingerprint: String,
+    worldFingerprint: String,
+    migration: WorldTemplateMigration? = nil
+  ) {
+    self.definition = definition
+    self.worldID = worldID
+    self.applicationID = applicationID
+    self.packagesToInstall = packagesToInstall
+    self.packagesToReactivate = packagesToReactivate
+    self.foldersToCreate = foldersToCreate
+    self.sourcesToCreate = sourcesToCreate
+    self.worldForksToCreate = worldForksToCreate
+    self.components = components
+    self.inventoryFingerprint = inventoryFingerprint
+    self.worldFingerprint = worldFingerprint
+    self.migration = migration
+  }
+
   public var confirmationRequired: Bool {
     (migration?.strategy != .canonicalManagementOverlay)
       || !packagesToInstall.isEmpty || !packagesToReactivate.isEmpty
       || !foldersToCreate.isEmpty || !sourcesToCreate.isEmpty
+      || !worldForksToCreate.isEmpty
   }
 
   public var collisions: [WorldTemplatePlannedComponent] {
@@ -647,66 +681,137 @@ public final class WorldTemplateService: @unchecked Sendable {
       }
     }
 
+    // Current default-khoros is a composition of the public General sources.
+    // A fresh product therefore creates ordinary World-bound duplicates and
+    // never manufactures hidden `/Templates` source cards.  The old
+    // template-source path below remains available when a legacy fixture or
+    // persisted 1.0 application has no corresponding General source.
+    let currentDefaultDefinition = WorldTemplateDefinition.defaultKhoros
+    let candidateGeneralSources: [String: InventoryObjectRecord] =
+      definition == currentDefaultDefinition && migration == nil
+      ? Dictionary(
+        uniqueKeysWithValues: definition.components.compactMap { component in
+          let source = inventory.allInventoryObjects().first {
+            !$0.deleted
+              && $0.origin == .general
+              && $0.packageID == component.packageID
+              && $0.packageVersion == component.packageVersion
+              && $0.templateSource == nil
+          }
+          return source.map { (component.key, $0) }
+        }
+      )
+      : [:]
+    let usesGeneralSources = candidateGeneralSources.count == definition.components.count
+
     var foldersToCreate: [String] = []
-    if (try? inventory.resolveFolder("/Templates")) == nil {
-      foldersToCreate.append("/Templates")
-      foldersToCreate.append("/Templates/default-khoros")
-    } else if (try? inventory.resolveFolder("/Templates/default-khoros")) == nil {
-      foldersToCreate.append("/Templates/default-khoros")
+    if !usesGeneralSources {
+      if (try? inventory.resolveFolder("/Templates")) == nil {
+        foldersToCreate.append("/Templates")
+        foldersToCreate.append("/Templates/default-khoros")
+      } else if (try? inventory.resolveFolder("/Templates/default-khoros")) == nil {
+        foldersToCreate.append("/Templates/default-khoros")
+      }
     }
 
     var sourcesByComponent: [String: InventoryObjectRecord] = [:]
     var sourcesToCreate: [String] = []
-    for component in definition.components {
-      if let source = try inventory.templateSource(
-        templateID: definition.id,
-        templateVersion: definition.version,
-        componentKey: component.key
-      ) {
-        guard source.packageID == component.packageID,
-          source.packageVersion == component.packageVersion
-        else {
+    var worldForksToCreate: [String] = []
+    if usesGeneralSources {
+      for component in definition.components {
+        guard let generalSource = candidateGeneralSources[component.key] else {
           throw MikroKhorosError.runtime(
-            "world_template.component_invalid",
-            "a canonical template source has the wrong internal source identity",
+            "world_template.source_missing",
+            "a current template component has no General Inventory source",
             details: ["component": component.key]
           )
         }
-        let expectedPackageHash: String
-        if let trustedLegacyHash = migration?.trustedPackageContentHashes[component.packageID] {
-          expectedPackageHash = trustedLegacyHash
-        } else {
-          let currentBytes = try FirstPartyPackageCatalog.data(
-            named: String(component.packageSource.dropFirst("builtin:".count))
-          )
-          expectedPackageHash = SHA256Digest.hex(currentBytes)
-        }
-        guard source.packageHash == expectedPackageHash else {
-          throw MikroKhorosError.runtime(
-            "world_template.component_invalid",
-            "a canonical template source has package content different from the trusted source",
-            details: [
-              "component": component.key,
-              "expected_hash": expectedPackageHash,
-              "actual_hash": source.packageHash,
-            ]
-          )
-        }
-        let readiness = try inventory.readiness(of: source)
+        let readiness = try inventory.readiness(of: generalSource)
         guard readiness.ready else {
           throw MikroKhorosError.runtime(
             "world_template.source_unready",
-            "a canonical template source is not ready to deploy",
+            "a General Inventory source is not ready to deploy",
             details: [
               "component": component.key,
-              "inventory_object": source.id,
+              "inventory_object": generalSource.id,
             ],
-            suggestions: ["inspect and complete the canonical Inventory source"]
+            suggestions: ["inspect and complete the General Inventory source"]
           )
         }
-        sourcesByComponent[component.key] = source
-      } else {
-        sourcesToCreate.append(component.inventoryName)
+        let forks = try inventory.forks(
+          of: generalSource.id,
+          in: runtime.harness.world.hash,
+          includeDeleted: true
+        )
+        let activeForks = forks.filter { !$0.deleted }
+        guard activeForks.count <= 1 else {
+          throw MikroKhorosError.runtime(
+            "world_template.duplicate_source",
+            "the World contains more than one active duplicate of a template source",
+            details: ["component": component.key]
+          )
+        }
+        if let activeFork = activeForks.first {
+          sourcesByComponent[component.key] = activeFork
+        } else {
+          // The source ID is used until apply creates the deferred fork; a
+          // refreshed preflight immediately replaces it with the fork ID.
+          sourcesByComponent[component.key] = generalSource
+          worldForksToCreate.append(generalSource.id)
+        }
+      }
+    } else {
+      for component in definition.components {
+        if let source = try inventory.templateSource(
+          templateID: definition.id,
+          templateVersion: definition.version,
+          componentKey: component.key
+        ) {
+          guard source.packageID == component.packageID,
+            source.packageVersion == component.packageVersion
+          else {
+            throw MikroKhorosError.runtime(
+              "world_template.component_invalid",
+              "a canonical template source has the wrong internal source identity",
+              details: ["component": component.key]
+            )
+          }
+          let expectedPackageHash: String
+          if let trustedLegacyHash = migration?.trustedPackageContentHashes[component.packageID] {
+            expectedPackageHash = trustedLegacyHash
+          } else {
+            let currentBytes = try FirstPartyPackageCatalog.data(
+              named: String(component.packageSource.dropFirst("builtin:".count))
+            )
+            expectedPackageHash = SHA256Digest.hex(currentBytes)
+          }
+          guard source.packageHash == expectedPackageHash else {
+            throw MikroKhorosError.runtime(
+              "world_template.component_invalid",
+              "a canonical template source has package content different from the trusted source",
+              details: [
+                "component": component.key,
+                "expected_hash": expectedPackageHash,
+                "actual_hash": source.packageHash,
+              ]
+            )
+          }
+          let readiness = try inventory.readiness(of: source)
+          guard readiness.ready else {
+            throw MikroKhorosError.runtime(
+              "world_template.source_unready",
+              "a canonical template source is not ready to deploy",
+              details: [
+                "component": component.key,
+                "inventory_object": source.id,
+              ],
+              suggestions: ["inspect and complete the canonical Inventory source"]
+            )
+          }
+          sourcesByComponent[component.key] = source
+        } else {
+          sourcesToCreate.append(component.inventoryName)
+        }
       }
     }
 
@@ -757,23 +862,60 @@ public final class WorldTemplateService: @unchecked Sendable {
         )
       }
       let recordedSource = inventory.allInventoryObjects(includeDeleted: true).first {
-        guard let source = $0.templateSource else { return false }
-        return $0.id == recorded.inventoryObjectID
+        $0.id == recorded.inventoryObjectID
+      }
+      let hasCanonicalSourceAuthority: Bool
+      if let recordedSource, usesGeneralSources,
+        let generalSource = candidateGeneralSources[componentKey],
+        let provenance = recordedSource.forkProvenance
+      {
+        // Current default-khoros materializes from the same ordinary World
+        // duplicate that the human sees in Inventory.  Authenticate both the
+        // destination binding and its exact General parent; do not fall back
+        // to package identity alone.
+        hasCanonicalSourceAuthority =
+          !recordedSource.deleted
+          && recordedSource.templateSource == nil
+          && recordedSource.worldBinding?.worldID == runtime.harness.world.hash
+          && provenance.parentInventoryObjectID == generalSource.id
+          && recordedSource.packageID == componentDefinition.packageID
+          && recordedSource.packageVersion == componentDefinition.packageVersion
+          && recordedSource.packageHash == generalSource.packageHash
+      } else if let recordedSource, let source = recordedSource.templateSource {
+        // Exact trusted legacy applications retain their canonical hidden
+        // template-source lineage and bytes.
+        hasCanonicalSourceAuthority =
+          !usesGeneralSources
           && source.templateID == definition.id
           && source.templateVersion == definition.version
           && source.componentKey == componentKey
+      } else {
+        hasCanonicalSourceAuthority = false
       }
-      guard let recordedSource,
+      guard let recordedSource, hasCanonicalSourceAuthority,
         recorded.rootObjectID == object.hash,
         object.lineage?.packageID == componentDefinition.packageID,
         object.lineage?.packageVersion == componentDefinition.packageVersion,
         object.lineage?.inventoryObjectID == recordedSource.id,
         object.lockInfo?.reason == componentDefinition.pickupLockReason,
         Set(recorded.ownedObjectIDs).count == recorded.ownedObjectIDs.count,
+        Set(
+          recorded.ownedObjectIDs.compactMap {
+            runtime.harness.findObject($0)?.lineage?.definitionNodeKey
+          }
+        ) == Set(componentDefinition.ownedObjectKeys),
         recorded.ownedObjectIDs.allSatisfy({ childID in
-          guard let child = runtime.harness.findObject(childID) else { return false }
+          guard let child = runtime.harness.findObject(childID),
+            let rootLineage = object.lineage,
+            let childLineage = child.lineage,
+            componentDefinition.ownedObjectKeys.contains(childLineage.definitionNodeKey)
+          else { return false }
           return child.parentSpace === object.container
-            && child.lineage == object.lineage
+            && child.lineage
+              == Self.lineageForDefinitionNode(
+                rootLineage,
+                nodeKey: childLineage.definitionNodeKey
+              )
             && child.lockInfo != nil
         })
       else {
@@ -833,6 +975,7 @@ public final class WorldTemplateService: @unchecked Sendable {
       packagesToReactivate: packagesToReactivate,
       foldersToCreate: foldersToCreate,
       sourcesToCreate: sourcesToCreate,
+      worldForksToCreate: Array(Set(worldForksToCreate)).sorted(),
       components: planned,
       inventoryFingerprint: try fingerprint(inventory.document),
       worldFingerprint: try fingerprint(runtime.document),
@@ -869,6 +1012,8 @@ public final class WorldTemplateService: @unchecked Sendable {
     }
 
     let priorInventory = inventory.document
+    let priorWorld = runtime.document
+    let priorCredit = runtime.creditService.snapshot()
     var installed: [String] = []
     var reactivated: [String] = []
     var createdFolders: [String] = []
@@ -894,31 +1039,42 @@ public final class WorldTemplateService: @unchecked Sendable {
         _ = try inventory.createFolder(path: path)
         createdFolders.append(path)
       }
-      let folder = try inventory.resolveFolder("/Templates/default-khoros")
-      for component in plan.definition.components {
-        guard
-          try inventory.templateSource(
-            templateID: plan.definition.id,
-            templateVersion: plan.definition.version,
-            componentKey: component.key
-          ) == nil
-        else { continue }
-        let source = try inventory.createTemplateSource(
-          packageID: component.packageID,
-          version: component.packageVersion,
-          name: component.inventoryName,
-          folderID: folder.id,
-          provenance: InventoryTemplateSourceProvenance(
-            templateID: plan.definition.id,
-            templateVersion: plan.definition.version,
-            componentKey: component.key
-          ),
-          expectedPackageHash: plan.migration?.trustedPackageContentHashes[
-            component.packageID
-          ],
-          includeHiddenPackage: plan.migration != nil
-        )
-        createdSources.append(source.id)
+      if !plan.worldForksToCreate.isEmpty {
+        for generalSourceID in plan.worldForksToCreate {
+          let fork = try inventory.fork(
+            id: generalSourceID,
+            worldID: plan.worldID,
+            persist: false
+          )
+          createdSources.append(fork.id)
+        }
+      } else if !plan.sourcesToCreate.isEmpty {
+        let folder = try inventory.resolveFolder("/Templates/default-khoros")
+        for component in plan.definition.components {
+          guard
+            try inventory.templateSource(
+              templateID: plan.definition.id,
+              templateVersion: plan.definition.version,
+              componentKey: component.key
+            ) == nil
+          else { continue }
+          let source = try inventory.createTemplateSource(
+            packageID: component.packageID,
+            version: component.packageVersion,
+            name: component.inventoryName,
+            folderID: folder.id,
+            provenance: InventoryTemplateSourceProvenance(
+              templateID: plan.definition.id,
+              templateVersion: plan.definition.version,
+              componentKey: component.key
+            ),
+            expectedPackageHash: plan.migration?.trustedPackageContentHashes[
+              component.packageID
+            ],
+            includeHiddenPackage: plan.migration != nil
+          )
+          createdSources.append(source.id)
+        }
       }
       let refreshed = try preflight(
         templateID: plan.definition.id,
@@ -934,6 +1090,7 @@ public final class WorldTemplateService: @unchecked Sendable {
         packagesToReactivate: [],
         foldersToCreate: [],
         sourcesToCreate: [],
+        worldForksToCreate: [],
         components: refreshed.components,
         inventoryFingerprint: refreshed.inventoryFingerprint,
         worldFingerprint: refreshed.worldFingerprint,
@@ -948,9 +1105,35 @@ public final class WorldTemplateService: @unchecked Sendable {
         createdInventoryObjectIDs: createdSources,
         runtime: runtimeResult
       )
-    } catch {
-      try? inventory.restoreDocument(priorInventory)
-      throw error
+    } catch let operationError {
+      var recoveryFailures: [String] = []
+      do {
+        try inventory.restoreDocument(priorInventory)
+      } catch {
+        recoveryFailures.append("inventory: \(error)")
+      }
+      do {
+        try runtime.restoreRuntimeState(
+          from: priorWorld,
+          creditSnapshot: priorCredit
+        )
+      } catch {
+        recoveryFailures.append("world_runtime: \(error)")
+      }
+      guard recoveryFailures.isEmpty else {
+        throw MikroKhorosError.runtime(
+          "product.transaction_recovery_required",
+          "the failed world-template operation could not restore every in-memory product state",
+          details: [
+            "operation_error": String(describing: operationError),
+            "failed_restores": recoveryFailures.joined(separator: ","),
+          ],
+          suggestions: [
+            "stop writing product state and run `khoros doctor` before retrying"
+          ]
+        )
+      }
+      throw operationError
     }
   }
 
@@ -959,6 +1142,27 @@ public final class WorldTemplateService: @unchecked Sendable {
     encoder.outputFormatting = [.sortedKeys]
     encoder.dateEncodingStrategy = .iso8601
     return SHA256Digest.hex(try encoder.encode(value))
+  }
+
+  private static func lineageForDefinitionNode(
+    _ root: ObjectLineage,
+    nodeKey: String
+  ) -> ObjectLineage {
+    ObjectLineage(
+      packageID: root.packageID,
+      packageVersion: root.packageVersion,
+      packageHash: root.packageHash,
+      inventoryObjectID: root.inventoryObjectID,
+      inventoryRevision: root.inventoryRevision,
+      deploymentID: root.deploymentID,
+      restockRuleID: root.restockRuleID,
+      worldTemplate: root.worldTemplate,
+      definitionID: root.definitionID,
+      definitionNodeKey: nodeKey,
+      materializationOperationID: root.materializationOperationID,
+      materializationReason: root.materializationReason,
+      provisioning: root.provisioning
+    )
   }
 
   private func nearestFreeCoordinate(

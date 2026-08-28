@@ -51,6 +51,75 @@ final class WebCurrentValueTests: XCTestCase {
     XCTAssertEqual(projected.valueSource, "stored")
   }
 
+  func testManagementProjectionCarriesGenericPresentationAndRoundTrips() throws {
+    let manifest = try FirstPartyPackageCatalog.manifest(named: "messenger")
+    let service = WebProjectionService(
+      layout: ProductLayout(canonicalRoot: FileManager.default.temporaryDirectory)
+    )
+
+    let projected = service.managementContract(for: manifest.management)
+    let presentation = try XCTUnwrap(projected.presentation)
+    XCTAssertEqual(
+      presentation.regions.map(\.id),
+      ["agents", "threads", "conversation"]
+    )
+    XCTAssertEqual(
+      presentation.regions.map(\.role),
+      [.context, .navigation, .detail]
+    )
+    XCTAssertEqual(presentation.regions[2].viewID, "conversation")
+    XCTAssertEqual(presentation.regions[2].actionID, "send")
+
+    let encoded = try JSONEncoder().encode(projected)
+    let roundTrip = try JSONDecoder().decode(
+      NativeManagementContract.self,
+      from: encoded
+    )
+    XCTAssertEqual(roundTrip, projected)
+
+    let json = try XCTUnwrap(
+      try JSONSerialization.jsonObject(with: encoded) as? [String: Any]
+    )
+    let encodedPresentation = try XCTUnwrap(json["presentation"] as? [String: Any])
+    let encodedRegions = try XCTUnwrap(
+      encodedPresentation["regions"] as? [[String: Any]]
+    )
+    XCTAssertEqual(encodedRegions[0]["role"] as? String, "context")
+    XCTAssertEqual(encodedRegions[1]["view_id"] as? String, "threads")
+    XCTAssertEqual(encodedRegions[2]["action_id"] as? String, "send")
+  }
+
+  func testManagementPresentationProjectionRejectsUnboundedOrInvalidRegions() throws {
+    let tooMany = try (0..<9).map { index in
+      try NativeManagementRegion(
+        id: "region-" + String(index),
+        role: .context,
+        viewID: "view-" + String(index)
+      )
+    }
+    XCTAssertThrowsError(try NativeManagementPresentation(regions: tooMany))
+
+    let duplicateRoles = [
+      try NativeManagementRegion(id: "first", role: .context, viewID: "one"),
+      try NativeManagementRegion(id: "second", role: .context, viewID: "two"),
+    ]
+    XCTAssertThrowsError(try NativeManagementPresentation(regions: duplicateRoles))
+
+    let noBinding = Data(
+      #"{"regions":[{"id":"unbound","role":"detail"}]}"#.utf8
+    )
+    XCTAssertThrowsError(
+      try JSONDecoder().decode(NativeManagementPresentation.self, from: noBinding)
+    )
+
+    let unknownKey = Data(
+      #"{"regions":[],"unexpected":"must-not-cross-boundary"}"#.utf8
+    )
+    XCTAssertThrowsError(
+      try JSONDecoder().decode(NativeManagementPresentation.self, from: unknownKey)
+    )
+  }
+
   func testManagementProjectionRedactsOnlySecretContents() throws {
     let secret = try ManagementField(
       id: "api-key",
@@ -72,7 +141,7 @@ final class WebCurrentValueTests: XCTestCase {
         "api-key": .string("raw-secret"),
         "working-directory": .string("/private/workspace"),
       ],
-      credentialHandles: ["api-key": "credential-handle"]
+      credentialHandles: [secret.id: "credential-handle"]
     ).fields
 
     let projectedSecret = try XCTUnwrap(fields.first { $0.id == "api-key" })
@@ -100,7 +169,7 @@ final class WebCurrentValueTests: XCTestCase {
     let inherited = try XCTUnwrap(
       service.managementContract(
         for: interface,
-        credentialHandles: ["api-key": "opaque-handle"],
+        credentialHandles: [secret.id: "opaque-handle"],
         credentialSources: ["api-key": "general"]
       ).fields.first
     )
@@ -112,7 +181,7 @@ final class WebCurrentValueTests: XCTestCase {
     let local = try XCTUnwrap(
       service.managementContract(
         for: interface,
-        credentialHandles: ["api-key": "opaque-handle"],
+        credentialHandles: [secret.id: "opaque-handle"],
         credentialSources: ["api-key": "local"]
       ).fields.first
     )
@@ -531,7 +600,7 @@ final class WebCurrentValueTests: XCTestCase {
     let asset = try XCTUnwrap(WebAssetStore().asset(for: "/app.js"))
     let script = try XCTUnwrap(String(data: asset.data, encoding: .utf8))
     XCTAssertTrue(script.contains("inventory-group-list"))
-    XCTAssertTrue(script.contains("General objects"))
+    XCTAssertTrue(script.contains("General sources"))
     XCTAssertTrue(
       script.contains("Install an object from General, or install a World-specific duplicate."))
     XCTAssertTrue(script.contains("Install in World"))
@@ -545,5 +614,81 @@ final class WebCurrentValueTests: XCTestCase {
     XCTAssertFalse(script.contains("nativeActionButton(\"New folder\""))
     XCTAssertFalse(script.contains("nativeActionButton(\"Deploy…\""))
     XCTAssertFalse(script.contains("function renderPackages"))
+  }
+
+  func testWorldInspectorUsesOverviewAndGenericUsingPresentation() throws {
+    let asset = try XCTUnwrap(WebAssetStore().asset(for: "/app.js"))
+    let script = try XCTUnwrap(String(data: asset.data, encoding: .utf8))
+
+    XCTAssertTrue(script.contains("{ id: \"overview\", label: \"Overview\""))
+    XCTAssertTrue(script.contains("id: \"using\""))
+    XCTAssertTrue(script.contains("strictWebManagementPresentation"))
+    XCTAssertTrue(script.contains("populateManagementPresentation"))
+    XCTAssertTrue(script.contains("presentationResolvedValues"))
+    XCTAssertTrue(
+      script.contains("return { root, input, control: input }"),
+      "dynamic ObjectSDK fields must satisfy the shared management-control contract"
+    )
+    XCTAssertTrue(script.contains("itemNode.disabled = true"))
+    XCTAssertTrue(script.contains("item.disabled = false"))
+    XCTAssertTrue(script.contains("region.view_id"))
+    XCTAssertTrue(script.contains("region.action_id"))
+    XCTAssertFalse(script.contains("MessengerLayout"))
+    XCTAssertFalse(script.contains("MarketplaceForm"))
+  }
+
+  func testWorldCellMenusUseDedicatedTransactionalAddDeleteFlow() throws {
+    let asset = try XCTUnwrap(WebAssetStore().asset(for: "/app.js"))
+    let script = try XCTUnwrap(String(data: asset.data, encoding: .utf8))
+
+    XCTAssertTrue(script.contains("/api/v1/world/cell"))
+    XCTAssertTrue(script.contains("requestWorldCellMutation(\"source_options\""))
+    XCTAssertTrue(script.contains("requestWorldCellMutation(\"add\""))
+    XCTAssertTrue(script.contains("requestWorldCellMutation(\"delete_preview\""))
+    XCTAssertTrue(script.contains("requestWorldCellMutation(\"begin\""))
+    XCTAssertTrue(script.contains("requestWorldCellMutation(\"confirm_first\""))
+    XCTAssertTrue(script.contains("requestWorldCellMutation(\"confirm_second\""))
+    XCTAssertTrue(script.contains("This General source will be added to this World"))
+    XCTAssertTrue(script.contains("Final confirmation unlocks in"))
+    XCTAssertTrue(script.contains("cancelWorldCellMutationChallenge"))
+    XCTAssertTrue(script.contains("Add object…"))
+  }
+
+  func testWorldObjectIndexUsesBoundedPagingAndKeepsDeletedPinsAvailableToUnpin() throws {
+    let asset = try XCTUnwrap(WebAssetStore().asset(for: "/app.js"))
+    let script = try XCTUnwrap(String(data: asset.data, encoding: .utf8))
+
+    XCTAssertTrue(script.contains("/api/v1/world-objects"))
+    XCTAssertTrue(script.contains("concreteObjectCount"))
+    XCTAssertTrue(script.contains("Load more objects"))
+    XCTAssertTrue(script.contains("Unavailable pinned object. Unpin."))
+    XCTAssertTrue(script.contains("Keep current value ("))
+    XCTAssertTrue(script.contains("managementDirty"))
+  }
+
+  func testGenericWebPayloadPreservesFalseAndExplicitEmptyRepeatedValues() throws {
+    let asset = try XCTUnwrap(WebAssetStore().asset(for: "/app.js"))
+    let script = try XCTUnwrap(String(data: asset.data, encoding: .utf8))
+
+    XCTAssertTrue(script.contains("control.dataset.webFieldDirty = \"false\""))
+    XCTAssertTrue(script.contains("const dirty = control.dataset.webFieldDirty === \"true\""))
+    XCTAssertTrue(script.contains("values = [control.checked ? \"true\" : \"false\"]"))
+    XCTAssertTrue(script.contains("if (!values.length && (dirty || hasInitialValue)) values = []"))
+    XCTAssertTrue(
+      script.contains("if (values.length || dirty || hasInitialValue) fields[field.id] = values"))
+  }
+
+  func testInventorySourceCompositionKeepsOwnedChildrenInsideTheSourceCard() throws {
+    let asset = try XCTUnwrap(WebAssetStore().asset(for: "/app.js"))
+    let script = try XCTUnwrap(String(data: asset.data, encoding: .utf8))
+
+    XCTAssertTrue(script.contains("validInventoryComposition"))
+    XCTAssertTrue(script.contains("Definition composition"))
+    XCTAssertTrue(
+      script.contains(
+        "Owned child objects remain part of this source and are not separate Inventory cards.")
+    )
+    XCTAssertTrue(script.contains("parentNodeKey"))
+    XCTAssertTrue(script.contains("kind === \"owned\""))
   }
 }

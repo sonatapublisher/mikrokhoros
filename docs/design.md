@@ -31,41 +31,133 @@ are separate interfaces:
 ## 2. Canonical object layers
 
 ```text
-mikrokhoros Object SDK
-  one typed schema: fields, controls, actions, views, Using, and results
-                          ↓ developer implementation detail
-Validated object implementation
-  manifest/runtime artifact retained by the host, not a human navigation area
-                          ↓ inventory install
-Inventory General
-  reusable object sources and shared Config
-       ├─────────────── duplicate/install into World A
-       └─────────────── duplicate/install into World B
-World Using
-  world-local use of one installed root object
-                          ↓ runtime deployment
-Concrete world instance
-  exact object an agent can observe and use
+ObjectDefinition
+  immutable graph, capabilities, Config/Using schema, and presentation contract
+                          ↓ source registration
+InventorySource
+  human-managed General/World source and Config state
+                          ↓ materialization operation
+ObjectInstance
+  exact concrete root/child node with captured source and definition lineage
+                          ↓ current graph resolution
+ObjectLocation
+  WorldSpace, container space, holding, or fixed agent attachment
+                          ↘ World-local Using state
 ```
 
-The SDK is a development kit. It has no coordinate, object identity, possession
-state, durability, or agent-visible surface. Its object schema is shared by the CLI
-interactive console and mikrokhoros Web; they do not define separate UI contracts.
-Implementation packages, package IDs, versions, and content hashes remain host
-metadata needed for validation and replay, not the canonical human object model.
+The Object SDK is the developer contract. It declares one typed schema for Config,
+Using, fields, controls, actions, views, navigation, notifications, and results;
+the CLI and Web render that same schema. It does not create concrete instances or
+write a store. An `ObjectDefinition` is an immutable, content-addressed definition
+graph. Root and owned-child nodes have stable node keys. A child such as Merchant
+belongs to its Marketplace definition composition unless it is independently
+installed as a source; it is never an accidental second General card.
 
-An implementation record is retained at product scope. A concrete world object and
-its Using state are world-local. Inventory General configuration is reusable, while
-World duplicates carry only the fields explicitly overridden in that World and otherwise
-continue to follow the latest General value.
+An `InventorySource` is the human-managed source/configuration record in General or
+one exact World. A World source may be moved from General, duplicated from General,
+or created directly in that World; a direct World source has no General inheritance.
+A materialization operation resolves a source snapshot plus a
+verified definition artifact and creates fresh concrete IDs for every graph node.
+An `ObjectInstance` is not a user-ownership claim: it is World state with its own
+lineage, private state, revision, and current location. An `ObjectLocation` is
+mutable state, not identity; pickup, drop, stow, attachment, and relocation update
+it while preserving the instance ID and lineage. `WorldSpace` is the host space,
+not a fake `world.object` instance. A container is an ordinary object that may own
+a local space. An agent is an actor with custody and equipment references, not a
+separate object ontology.
+
+Using state belongs to the exact World instance. It is never Inventory Config. A
+World object index includes every concrete instance—placed, nested, held, attached,
+and owned children—while Inventory projections list sources. Every visible instance
+must resolve to all of the following: source ID/revision, immutable definition and
+content hash, definition node key, materialization operation/reason, and one current
+location. Implementation package IDs, versions, and hashes remain host metadata
+needed for verification and replay, not the human information architecture.
+
 These identities remain distinct:
 
 - package ID and semantic version;
 - package content hash;
 - Inventory object ID and revision;
+- ObjectDefinition ID and node key;
+- materialization operation ID;
 - deployment ID;
 - concrete world-object ID; and
+- current ObjectLocation; and
 - invocation ID.
+
+### 2.1 Module dependency boundary
+
+The implementation is split so object definitions, sources, instances, and
+presentation cannot become mutually recursive stores. An arrow means the module
+on the left may depend on the module on the right:
+
+```mermaid
+flowchart TD
+    Domain[MikroKhorosDomain]
+    SDK[MikroKhorosObjectSDK]
+    Artifacts[MikroKhorosArtifacts]
+    Inventory[MikroKhorosInventory]
+    World[MikroKhorosWorld]
+    Templates[MikroKhorosTemplates]
+    Application[MikroKhorosApplication]
+    Persistence[MikroKhorosPersistence]
+    Presentation[MikroKhorosPresentation]
+    CLI[MikroKhorosCLIKit]
+    Web[MikroKhorosWeb]
+    Facade[mikrokhoros compatibility facade]
+
+    SDK --> Domain
+    Artifacts --> SDK
+    Artifacts --> Domain
+    Inventory --> SDK
+    Inventory --> Domain
+    World --> SDK
+    World --> Domain
+    Templates --> SDK
+    Templates --> Domain
+    Application --> Inventory
+    Application --> World
+    Application --> Templates
+    Application --> Artifacts
+    Application --> SDK
+    Application --> Domain
+    Persistence --> Inventory
+    Persistence --> World
+    Persistence --> Templates
+    Persistence --> Artifacts
+    Persistence --> Domain
+    Presentation --> Application
+    Presentation --> SDK
+    Presentation --> Domain
+    CLI --> Presentation
+    CLI --> Application
+    Web --> Presentation
+    Web --> Application
+    Facade --> Application
+    Facade --> Inventory
+    Facade --> World
+    Facade --> SDK
+```
+
+`Domain` owns IDs, coordinates, exact values, references, locations, locks, and
+errors without I/O. `ObjectSDK` owns declarative definitions and the shared human
+contract. `Artifacts` owns content-addressed definitions and adapter registration.
+`Inventory` owns General/World sources, Config, inheritance, credentials, revisions,
+and duplicate provenance. `World` owns the WorldSpace graph, ObjectInstances,
+locations, custody, reducers, events, and World-local Using, but never loads or
+saves Inventory. `Templates` owns template definitions and sanitization. `Application`
+is the only product use-case layer allowed to coordinate Inventory and World.
+`Persistence` supplies repositories, codecs, migrations, locks, and recoverable
+transactions. `Presentation` builds bounded/redacted read models. CLIKit and Web
+only adapt the shared application/presentation contracts. The compatibility facade
+is a migration shell, not a place for new domain logic.
+
+For a cross-store mutation, Application resolves a source and verified artifact into
+an immutable materialization input, asks World to prepare typed events, and asks
+Persistence to commit every affected document under one product lock/transaction.
+World never imports Inventory, and neither CLI nor Web may call a low-level store
+mutation directly.
 
 ## 3. Installed-product state
 
@@ -98,14 +190,16 @@ commands resolve the agent’s exact assignment first and reject a conflicting w
 selection. Runtime authorization, lineage, and retention records contain exact world
 IDs rather than file paths.
 
-Inventory schema 4 stores the permanent folder hierarchy, source folder membership,
-fork provenance, optional exact-world binding, canonical template-source provenance,
-and artifact retention keyed by exact world ID. World schema 8 stores the display
-name, template applications and repairs, runtime-adapter identity/state, concrete
-instance revisions, instance movement and management mutations, projected topology,
-four-slot holdings, world-local credit snapshots, signed credit records, operation
-envelopes, bounded nested-invocation receipts, bounded external-effect receipts,
-model histories, and native provider continuations keyed by exact agent ID.
+Inventory schema 5 stores the source/definition identity, General/World scope,
+field-level inheritance and duplicate provenance, credentials, canonical
+template-source provenance, and artifact retention keyed by exact World ID. World
+schema 9 stores the WorldSpace graph, exact ObjectInstance locations and lineage,
+template applications and repairs, runtime-adapter identity/state, instance
+revisions, instance movement and management mutations, projected topology,
+four-slot holdings, fixed agent attachments, World-local Using, credit snapshots,
+signed credit records, operation envelopes, bounded nested-invocation receipts,
+bounded external-effect receipts, model histories, and native provider
+continuations keyed by exact agent ID.
 The AgentStore is schema 3 and the administrative world snapshot is schema 2. The
 world catalog schema stores exact IDs, names, timestamps, and the current selection.
 
@@ -117,13 +211,15 @@ committed state before the next command loads files. Each journal records the ex
 affected world IDs; credential collection is deferred until a world-deletion
 transaction commits, so rollback can restore every retained artifact.
 
-World schema 7 is upgraded under the product lock and recoverable transaction to
-schema 8 by adding an empty continuation map while preserving agents, history,
-journal, credit, and operation state. Coin/single-hand world formats and world
-schemas older than 7, AgentStore schemas other than 3, and administrative snapshots
-other than 2 are rejected. No other legacy import or automatic conversion is part of
-the product contract. The retired `--workspace` spelling is rejected before product
-mutation.
+Inventory schema 4 and World schema 8 are upgraded under the product lock and a
+recoverable product transaction to schemas 5 and 9. Migration adds compatibility
+source/definition/node/location/materialization lineage to legacy concrete objects,
+preserves exact object, agent, custody, private-state, Using, and event IDs, and
+does not create replacement equipment or duplicate facilities. Schema 7 receives
+the earlier continuation-map migration as part of the World path. Coin/single-hand
+formats and schemas older than those registered compatibility versions, AgentStore
+schemas other than 3, and administrative snapshots other than 2 are rejected. The
+retired `--workspace` spelling is rejected before product mutation.
 
 ### 3.1 Human command architecture
 
@@ -226,11 +322,12 @@ defaults not entered by the user, global context, and queue state are absent.
 
 ## 4. Unified Object SDK schema
 
-`ObjectPackageManifest` is the validated internal implementation format produced by
-the Object SDK. It is not a second human-facing object model. Unknown fields fail
-decoding. The same SDK declarations feed the Inventory Config form, the World Using
-form, the CLI interactive console, and mikrokhoros Web; clients do not copy or
-reinterpret the object contract. A manifest contains:
+`ObjectDefinition` is the immutable definition graph produced and validated from
+the Object SDK. `ObjectPackageManifest` remains the compatibility wire/storage
+encoding for that definition; it is not a second human-facing object model.
+Unknown fields fail decoding. The same SDK declarations feed the Inventory Config
+form, the exact World Using form, the CLI interactive console, and mikrokhoros Web;
+clients do not copy or reinterpret the object contract. A definition contains:
 
 - schema version;
 - stable package ID and `major.minor.patch` version;
@@ -239,8 +336,8 @@ reinterpret the object contract. A manifest contains:
 - package-selected installation behavior;
 - initial object type, name, summary, public data, private state, durability,
   containment capability, invocation access, and functions;
-- an optional validated flat owned-object graph with local parent IDs and
-  container-local coordinates;
+- a validated root and owned-object graph with stable node keys, local parent IDs,
+  and container-local coordinates;
 - typed human configuration fields;
 - typed management actions and result contracts;
 - management views and optional listened-world-object scope; and
@@ -317,15 +414,16 @@ not itself authorize a deposit.
 
 ## 5. Inventory objects
 
-An `InventoryObjectRecord` is a human-managed object source outside all worlds. It
-stores the source configuration and lineage used to create or install a concrete
-object; it is not the concrete World instance an agent uses. It stores:
+An `InventoryObjectRecord` is a human-managed object source in the Inventory
+document. Its scope is either General or one exact World. It stores the source
+configuration and lineage used to create or install concrete objects; it is not the
+concrete World instance an agent uses. It stores:
 
 - runtime-issued source ID and user-facing name;
 - package ID, version, and content hash;
 - monotonically increasing revision;
-- validated non-secret configuration;
-- opaque immutable credential-version handles;
+- validated non-secret configuration and field-level inheritance/override state;
+- opaque immutable credential-version handles and secret inheritance modes;
 - requested and granted capabilities;
 - object-defined management state;
 - timestamps; and
@@ -345,8 +443,8 @@ interactive console and local mikrokhoros Web:
   mutating/read-only behavior, closed action, and structured result declaration;
 - `ManagementView`: stable ID, structured source, result declaration, and optional
   listened-world-object scope; and
-- `ObjectReportDefinition` (compatibility name): stable notification type and
-  bounded title, body, and typed payload contract.
+- `HumanNotificationDefinition` (legacy `ObjectReportDefinition` encoding): stable
+  notification type and bounded title, body, and typed payload contract.
 
 The runtime adds the standard human base interface: identity, implementation
 provenance, readiness, missing fields/credentials/grants, revision, selected-world
@@ -402,14 +500,15 @@ overridden for compatibility.
 
 General and each World are shown as separate Inventory navigation scopes. General
 lists reusable sources. A World scope lists only sources installed or moved into
-that World; it has no Using tab. A World source may be a source moved from General
-or a duplicate made from General. A source can be moved between General and a World,
+that World; it has no Using tab. A World source may be a source moved from General,
+a duplicate made from General, or one created directly in that World. A source can
+be moved between General and a World,
 preserving its identity. If other World duplicates depend on a General source, the
 move requires the product’s explicit double confirmation and removes those dependent
 duplicates and their World installations as one product-level cleanup.
 
 World Using is deliberately outside Inventory. It is the world-local configuration
-of an installed root object: for example, Marketplace stock entries, prices,
+of an exact installed object: for example, Marketplace stock entries, prices,
 targets, and caps. A product host operation may select a General source, create or
 reuse its one World duplicate, install it into the selected World, and create its
 Using record in the same product transaction. If that transaction fails, both the
@@ -489,9 +588,13 @@ successful function completion.
 `khoros inventory deploy` resolves one ready Inventory source and one destination.
 Destinations are:
 
-- root world;
-- a container object’s local space; or
-- an agent’s backpack.
+- the WorldSpace; or
+- an ordinary container object’s local space, including the local space inside an
+  agent’s fixed Backpack.
+
+The Backpack instance itself is never a deployment destination for relocation: it
+is a fixed agent attachment and cannot be dropped, moved, or deleted. Only an
+ordinary object may be materialized into or relocated within its local space.
 
 Root-world `(0,0)` is the default. Exact occupancy returns
 `placement.occupied`. Explicit `--auto-adapt` uses deterministic diamond-order
@@ -501,8 +604,9 @@ Every deployment generates:
 
 - one deployment ID;
 - one concrete root object ID and one concrete ID for every owned object; and
-- `ObjectLineage` containing package ID/version/hash, Inventory ID/revision,
-  deployment ID, and optional restock-rule ID.
+- `ObjectLineage` containing source ID/revision, immutable definition ID/content
+  hash, stable definition node key, materialization operation/reason, package
+  ID/version/hash, deployment ID, and optional restock-rule ID.
 
 `ObjectDeploymentSnapshot` stores the package manifest, deployable configuration,
 credential handles, root and owned-object private state, current and maximum
@@ -514,8 +618,19 @@ Existing world objects remain unchanged across source configuration, credential,
 grant, and management updates; package catalog changes; package version installs;
 package removal from the visible catalog; and Inventory-source deletion.
 
-`freshCopy()` remains a low-level native-object factory. Inventory deployment and
-restocking use deployment snapshots and lineage.
+All normal production materialization—agent equipment, ordinary World install,
+explicit Duplicate, restock, template application, and generated owned children—
+goes through one verified materializer. The materializer validates the exact
+definition artifact, captures effective Config and credentials, reserves the full
+batch of locations, assigns lineage to every root/child node, emits deterministic
+events, and rolls back the batch if any node fails. `freshCopy()` is an internal
+adapter primitive only; it is not a public authority path and cannot bypass the
+source, definition, reason, or product transaction.
+
+The General Backpack source is reserved for agent lifecycle provisioning. A human
+World install, explicit Duplicate, restock rule, or template application cannot
+materialize a Backpack as an ordinary World instance; the fixed attachment is
+created only by the agent-provisioning use case.
 
 Adapter-backed snapshots additionally record runtime-adapter ID/version, source
 adapter state, concrete instance revision, and any captured external-resource
@@ -536,19 +651,33 @@ including children with other lineage. Runtime targets are revalidated immediate
 before commit. The operation removes only the resolved world objects and their exact
 listeners. Stored notifications remain historical records.
 
+The fixed agent Backpack is an explicit deletion boundary: a request targeting the
+Backpack, or treating it as a movable/deletable subtree root, is rejected before
+mutation. Ordinary objects inside its local space are still exact instances and may
+be acted on under their own custody, lock, and subtree rules.
+
 Inventory Config never invokes copy deletion. Inventory-source deletion and
 World Using stock-rule deletion leave existing World objects in place.
 
-Agent-attached lifecycle objects are special. A Wallet is created by the agent
-lifecycle, remains at backpack coordinate `(4,0)`, is not an Inventory deployment,
-cannot be copied or fabricated by a package, and cannot be deleted as a standalone
-object or as part of a subtree containing it. Removing an agent from a world leaves
-the identity, backpack, Wallet, Messenger, holdings, and wallet history available for
-same-world re-entry. Deleting the world removes that world-local concrete state and
-its signed ledger; user-global agent identity and package/Inventory sources remain.
-Any future custody-changing operation must first produce a signed custody record and
-update the canonical location commitment; a raw object move cannot silently transfer
-wallet authority.
+Agent-attached equipment is ordinary `ObjectInstance` state with ordinary source,
+definition-node, materialization, and location lineage. Agent provisioning uses the
+same verified materializer as every other object, so each agent receives independent
+Backpack, Wallet, Eye, Scratchpad, Messenger, and Calculator instances. Their
+agent-specific placement is the difference: Backpack is a fixed attachment, Eye is
+holding slot 1, and the remaining equipment is in Backpack local space. Wallet
+authority still has its separate signed custody checks, and no package may fabricate
+or copy the reserved Wallet type.
+
+The Backpack is never a movable World object. It cannot be human-installed,
+restocked, dropped, relocated, deleted, or captured as a template root.
+`backpack open|close` only navigates the active Backpack space; ordinary contents
+can be picked up, dropped, stowed, or relocated under normal custody rules.
+Removing an agent from a World preserves its identity,
+equipment instances, holdings, and wallet history for same-World re-entry. Deleting
+the World removes that World-local concrete state and its signed ledger; user-global
+agent identity and Inventory sources remain. Any custody-changing operation must
+produce a signed custody record and update the canonical location commitment; a raw
+object move cannot silently transfer wallet authority.
 
 ## 10. Human listeners and notifications
 
@@ -629,8 +758,9 @@ is required.
 
 ## 12. World and containment
 
-`world.object` is the root `MikroObject`. A container is an ordinary object with a
-`Space`. Each space is an infinite sparse map:
+`WorldSpace` is the root host space; it is not a fake `world.object` instance. A
+container is an ordinary object with a `Space`. Each space is an infinite sparse
+map:
 
 ```text
 Coordinate(Int x, Int y) -> zero or one MikroObject
@@ -647,34 +777,44 @@ Structural paths combine coordinates, names, and IDs:
 
 Names are display data. IDs authorize identity-sensitive operations.
 
-The ordinary human `world object list` is a root-level installation surface: it
-lists one entry for each installed World Using root. Package-owned children,
-agent-lifecycle equipment, and Marketplace stock do not appear as additional
-installed objects. Exact concrete children remain runtime state and can be reached
-only through an explicit object/container/deployment filter or the exact generic
-object interface. This keeps the World surface aligned with what is installed and
-used while preserving exact-instance administration for operations that need it.
+The ordinary human `world object list` is the exact World object index, not a
+root-only installation list. It lists every concrete instance in the selected
+World: direct WorldSpace occupants, nested container members, held objects,
+attached equipment, owned definition children, and concrete Marketplace stock.
+Each row carries the exact object ID and derived location/path plus source,
+definition-node, and materialization lineage. Inventory remains the source catalog;
+the index may therefore contain many instances for one source without creating
+extra Inventory cards. A bounded World map can show direct occupants, while exact
+object inspection, pinning, delete, and Using resolve any indexed instance.
 
 ### 12.1 Exact-instance management and live user workspaces
 
 The human can list, inspect, render the management interface for, act on, view, and
-move one exact concrete world object. Actions and views declare Inventory, world, or
-both scope. A mutating world action increments only the selected instance revision.
-An ordinary movable root can change containers or coordinates atomically;
-filesystem-projected descendants return `object.anchored`.
+relocate one exact concrete World object. Actions and views declare Inventory,
+World, or both scope. A mutating World action increments only the selected instance
+revision. An ordinary movable object can change containers or coordinates
+atomically; the fixed agent Backpack returns `object.fixed_agent_attachment` and
+offers only its dedicated `backpack open|close` operation; filesystem-projected
+descendants return `object.anchored`.
 
-The same generic world-object management contract covers native objects as well as
-implementation-backed objects. Inventory exposes Config for a source; World
-exposes Using for the installed root. Its exact-object interface exposes declared
-actions, views, input kinds, scope, mutation status, and structured result shape. Exact trusted
-native generic human-management providers are limited to Wallet, Messenger, and
-Objective Board. Wallet declares `deposit`, `deduct`, and `setMode` actions plus
-`balance`, bounded `statement`, and local-chain `verify` views. Messenger declares
-bounded message/thread management. Objective Board declares the human-only `post`
-and `ack` actions plus objective, attention, and activity views. The CLI uses
-`world object interface`, `world object action list|run`, and
-`world object view list|show` for these operations; it does not maintain a parallel
-coin, message, or objective command vocabulary.
+The same generic World-object management contract covers every verified native or
+implementation-backed object. Inventory exposes Config for a source; World
+exposes Using for the exact installed instance. Its interface exposes declared
+actions, views, navigation, input kinds, scope, mutation status, and structured
+result shape. Wallet may declare `deposit`, `deduct`, and `setMode` plus balance
+and statement views; Messenger declares bounded thread/message navigation and
+composition; Objective Board declares human-only post/ack and objective views.
+These are examples of the shared contract, not special frontend architectures. The
+CLI uses `world object interface`, `world object action list|run`, and
+`world object view list|show`; it does not maintain a parallel coin, message,
+Merchant, or objective command vocabulary.
+
+Messenger’s human Using surface is therefore an ordinary exact-object surface with
+three regions: agent/object context, thread navigation, and chat history plus a
+composer. The CLI renders the same declared views and actions sequentially. There
+is no global Messenger hub or special `messager` command. The exact Messenger
+instance may be pinned and opened after relocation; whether the agent can send is
+derived from that instance’s current custody and authority.
 
 Agent-facing functions are a distinct authority surface. An agent may invoke
 `transfer` only on the exact Wallet it currently owns. Objective Board `view` and
@@ -721,7 +861,7 @@ target type.
 
 Agent identity, world membership, and AI profile attachment are independent. A
 user-level `UserAgentRecord` owns the runtime-issued identity, display name, action
-preference, genesis IDs, AI profile, and optional
+preference, exact equipment references, AI profile, and optional
 `AgentWorldAssignment`. It has no coordinate or concrete possession state.
 
 `agent create` changes only the user-level catalog. `agent add` uses the current
@@ -733,13 +873,15 @@ the same world. `agent add` never creates a new identity. The World browser acti
 does not change focus or follow state and does not run provider processing; provider
 follow-up remains a separate CLI workflow.
 
-Concrete registration creates the infinite backpack, native Wallet, Scratchpad,
-Messenger, and calculator using the catalog’s stable genesis IDs. The Wallet is
-placed in the backpack at `(4,0)` and is registered against the exact agent, world,
-and backpack identities. First world entry puts a genesis `eye.object` in holding 1.
-Later entry preserves the agent’s concrete equipment, all four holdings, Wallet ID,
-and wallet history. World replay uses its concrete snapshot and journal, then applies
-the current user-level profile and action preference.
+Concrete registration resolves the six equipment sources from Inventory General and
+materializes one independent set per agent: Backpack, Wallet, Eye, Scratchpad,
+Messenger, and Calculator. The Backpack is attached to the exact agent and owns a
+local space; Eye starts in holding 1; Wallet, Scratchpad, Messenger, and Calculator
+start in Backpack local coordinates (Wallet at `(4,0)`). Every instance receives
+source, immutable definition/node, materialization, and location lineage. Later
+entry preserves the exact equipment IDs, all four holdings, and wallet history.
+World replay uses the concrete snapshots and journal; it never creates a second
+equipment set or resolves lineage from a type/name heuristic.
 
 Profile mutation for an assigned agent follows its exact world assignment. A
 conflicting explicit world selection fails. The runtime updates the user record and concrete agent together, then immediately
@@ -748,11 +890,14 @@ receive a profile in the user catalog before its first world placement.
 
 An agent has exactly four independent holding positions. The primary position is a
 small integer (`1...4`) and selecting it is O(1); the runtime never searches for a
-held object by type, name, or coordinate. `pickup` and `drop` operate on the primary
-position, while the other occupied positions remain carried and participate in
-ownership and broadcast eligibility. The holding roots are nonmaterial: they do not
-block a world coordinate, prevent movement, or turn the bearer/object pair into a
-material occupant. A standing object remains a separate world-space surface.
+held object by type, name, or coordinate. `pickup` and `drop` operate on ordinary
+held objects in the primary position, while the other occupied positions remain
+carried and participate in ownership and broadcast eligibility. Backpack is not a
+holding item: it is a fixed attachment and cannot be dropped, moved, or deleted.
+`backpack open|close` changes the active Backpack space; only ordinary contents
+relocate. Holding roots are nonmaterial: they do not block a World coordinate or
+turn the bearer/object pair into a material occupant. A standing object remains a
+separate WorldSpace surface.
 
 Property rights are universal and recursive. `ObjectLocationIndex` traverses every
 world root, every holding root, and every backpack subtree, including inactive
@@ -883,7 +1028,7 @@ stateless. A recognized resume-not-found response clears the continuation and ma
 exactly one cold retry. Authentication, model, protocol, timeout, and tool failures
 are not retried, and no error ever causes cross-adapter fallback.
 
-World schema 8 stores at most one single-line 512-character opaque continuation per
+World schema 9 stores at most one single-line 512-character opaque continuation per
 real agent. The continuation is written in the same atomic world save as accepted
 model history and the action journal. Profile identity, model/options, or canonical
 working-directory changes; profile clearing; provider/protocol failure; rejected
@@ -905,9 +1050,10 @@ replaceable, but has no request encoder, HTTP client, or execution path and retu
 
 ## 16. Messenger and broadcasts
 
-Each agent’s genesis Messenger has a stable runtime identity. Messages route by
-recipient agent ID and thread ID. Threads use Python-style reads, including negative
-indices and ranges. Reads create receipts.
+Each agent receives one exact Messenger `ObjectInstance` materialized from the
+General Messenger source. Messages route by recipient agent ID and thread ID, while
+the human opens the exact Messenger Using surface by object ID. Threads use
+Python-style reads, including negative indices and ranges. Reads create receipts.
 
 A Broadcastable object has a listener interface. Notification eligibility requires
 the exact source object to be in one of the recipient’s four holdings or recursively
@@ -927,9 +1073,11 @@ any wallet named in a subsequent transfer are resolved to complete runtime IDs.
 
 ### 16.1 Wallet economy, treasury, and custody
 
-The wallet is a bearer capability represented by a native `wallet.object` attached to
-one agent’s backpack at `(4,0)`. Its object data contains no balance and cannot be
-copied through `freshCopy`, package deployment, or a fabricated package manifest.
+The wallet is a bearer capability represented by an exact Wallet instance
+materialized from the General Wallet source and attached to one agent’s fixed
+Backpack at `(4,0)`. Its object data contains no balance and cannot be human-copied
+through ordinary Duplicate, fabricated by a package, or materialized outside the
+agent-provisioning authority.
 Spend authority is valid only when all of these agree:
 
 1. the wallet registration names the exact wallet, agent, world, issuer, and backpack;
@@ -990,10 +1138,13 @@ authority or a package finance API.
 
 ## 17. Bare worlds and `default-khoros`
 
-The root `world.object` is an empty infinite sparse container when created. Core
+The root `WorldSpace` is an empty infinite sparse container when created. Core
 constructors, missing-world reads, `status`, `doctor`, and template discovery do
-not synthesize facilities. `world create` persists a bare world named `world` unless
-the human supplies another name.
+not synthesize facilities. `world create` without a template selection persists a
+bare world named `world` unless the human supplies another name. The Web Create
+World dialog explicitly offers a selector defaulting to `default-khoros@1.1.0`
+plus an `Empty` choice; scripts and APIs that omit the selection retain the
+compatibility Empty behavior.
 
 `WorldCatalogStore` owns the user-global `worlds/index.json` document. World file
 locations are derived only from runtime-issued IDs. The catalog’s current-world ID
@@ -1004,7 +1155,10 @@ the chosen concrete world, clears affected agent assignments and artifact-retent
 references, and leaves user-global sources and identities intact. With one remaining
 world it becomes current; with zero or multiple worlds the pointer is empty.
 
-`WorldTemplateCatalog` exposes trusted host-registered definitions.
+`WorldTemplateCatalog` exposes two human groups: Built-in and My templates. The
+security layer still marks built-in definitions as trusted host-registered
+artifacts, but “Trusted templates” is not a primary human label. The Templates
+view provides **Create new template** for immutable, versioned user definitions.
 `WorldTemplateService` performs read-only preflight and atomic application. The
 installed CLI registers the current definition, `default-khoros@1.1.0`, composed
 from five ordinary first-party object sources. The Marketplace component uses its
@@ -1018,18 +1172,48 @@ from five ordinary first-party object sources. The Marketplace component uses it
 | Warehouse | `(2,2)` | Warehouse Directory at local `(1,0)` |
 | Marketplace | `(0,2)` | Merchant at local `(0,0)` |
 
-Applying the template installs or reactivates only its exact trusted implementation
-artifacts,
-creates `/Templates/default-khoros`, and maintains one active canonical Inventory
-General source per component. Canonical selection uses immutable
-`InventoryTemplateSourceProvenance`; names, folder paths, compatible user sources,
-and package types do not confer a template role. Moving or renaming a source keeps
-its role. Deleting it leaves concrete facilities unchanged and makes the source
-eligible for explicit recreation.
+Applying the current template verifies only its exact trusted implementation
+artifacts, resolves the five active public General sources, and creates or reuses
+one ordinary World duplicate per component in the destination World. It does not
+manufacture a hidden `/Templates/default-khoros` source hierarchy. The retained
+`InventoryTemplateSourceProvenance` path exists only for exact legacy applications
+and repairs whose persisted lineage already names those canonical sources. Names,
+folder paths, compatible user sources, and package types do not confer a legacy
+template role. Moving or renaming a legacy source keeps its role; deleting it leaves
+concrete facilities unchanged and makes that exact compatibility source eligible
+for explicit recreation.
 
 The Marketplace component is installed with an empty Merchant stock. Stock entries,
 prices, target levels, total caps, and exhaustion notifications are World Using data;
 template application does not invent merchandise or a default restock rule.
+
+### 17.1 User templates
+
+The human Templates view has the groups **Built-in** and **My templates**, plus a
+visible **Create new template** action. “Trusted” describes internal artifact
+verification only; it is not a primary human group. A user template is immutable
+and versioned. Editing means creating a new template version or Duplicate, never
+mutating a definition already referenced by a World.
+
+Creating a template takes a deterministic snapshot of the selected WorldSpace and
+its ordinary nested object graph. The snapshot preserves exact definition/source
+references, sanitized non-secret Config, owned-child composition, and relative
+placement; it strips concrete IDs, agent IDs, deployment/event IDs, credentials,
+Using state, wallet balances, messages, listeners, notifications, runtime locks,
+and other live World state. Agent actors, holdings, attachments, and every object
+inside an agent-custodied Backpack are excluded and reported in the preview. The
+Backpack itself is a fixed attachment and can never be human-installed, restocked,
+dropped, moved, deleted, or captured from the WorldSpace. If an ordinary placed
+object lacks a verified source,
+definition node, or materialization evidence, preview fails with its exact object
+ID and reason instead of silently omitting it.
+
+Applying a user template materializes the sanitized graph topologically through the
+same verified materializer and product transaction as an ordinary install. A
+template may intentionally materialize multiple nodes from one source; this is
+explicit template composition, not an ordinary-install duplicate. Missing artifacts,
+placement conflicts, and rollback failures are surfaced before a partial World is
+committed.
 
 The catalog also retains one exact compatibility definition,
 `default-khoros@1.0.0`, whose template content hash is
@@ -1067,17 +1251,24 @@ rolls back an interrupted prepared transaction or completes cleanup of a committ
 transaction before loading product state.
 
 `khoros init` is the no-prompt composition of configuration creation, canonical
-implementation/source setup, a world named `default-khoros`, template application, and one
-unprofiled `agent` at root origin when the world has no registered agent. It makes no
-provider call, never auto-adapts, and is idempotent. The agent’s Eye, backpack,
-native Wallet at `(4,0)`, four holding positions, Scratchpad, Messenger, and
-calculator are created by the agent lifecycle rather than the world template.
+implementation/source setup, idempotent seeding of every public General source,
+a world named `default-khoros`, template application, and one unprofiled `agent`
+at root origin when the world has no registered agent. It makes no provider call,
+never auto-adapts, and is idempotent. The General seed includes human-facing
+equipment sources (Backpack, Wallet, Eye, Scratchpad, Messenger, and Calculator)
+as well as the public facility roots; the agent lifecycle then materializes its own
+independent equipment instances from those sources. Backpack is a fixed attachment,
+not a template or World drop target.
 
-The current line is world schema 8, AgentStore schema 3, and administrative snapshot
-schema 2. Schema 7 worlds receive the single transactional migration described in
-section 3. Coin/single-hand world documents, world schemas older than 7, older agent
+The current line is Inventory schema 5, World schema 9, AgentStore schema 3, and
+administrative snapshot schema 2. Inventory 4 and World 8 receive the transactional
+migrations described in section 3. The migration preserves legacy concrete IDs,
+locations, agent custody, Using state, private state, and event order while adding
+compatibility source/definition/node/materialization lineage. It does not create
+replacement equipment or duplicate facility roots. Coin/single-hand world
+documents, schemas older than registered compatibility versions, older agent
 catalogs, and older administrative snapshots fail closed. No other automatic
-migration, legacy import, or compatibility conversion is part of this runtime.
+migration or compatibility conversion is part of this runtime.
 
 Built-in object families also include portals/keys, summoners, containers,
 merchants, objectives, Library catalogs/documents, and Warehouse directories.
@@ -1114,8 +1305,10 @@ seconds, and requires a second confirmation before deleting the root. The CLI us
 `khoros data reset --delete-data`; non-interactive callers must also provide
 `--confirm-delete-data`. Web Settings uses the same host-owned challenge and
 countdown rather than implementing a second reset mechanism. A successful reset
-recreates the empty first-run state in memory and on disk so the process can
-continue, without silently creating a default World.
+recreates the empty product root, then idempotently seeds every public General
+source exactly once so the process can continue. It does not silently create a
+World; World creation still chooses `default-khoros` or explicit `Empty` through
+the appropriate Create World request.
 
 `khoros doctor` validates runtime configuration, the user-level agent catalog and
 assignments, World replay, implementation-cache hashes and manifests, Inventory
@@ -1166,10 +1359,14 @@ World is the spatial default and the only view with a persistent world picker.
 Choosing a world changes the browser route without mutating the persisted
 current-world pointer; `world use` remains the explicit state-changing operation.
 The picker always ends with `Create new world`, including with an empty catalog or an
-unavailable projection. Creation registers the issued exact bare world as current and
-opens its exact route. Agent Manager and Inventory General remain product-scope
+unavailable projection. Create World offers an explicit template selector whose
+default is `default-khoros@1.1.0` and whose `Empty` option creates a bare World;
+omitting the selection in a script retains the compatibility Empty behavior.
+Creation registers the issued exact world as current and opens its exact route.
+Agent Manager and Inventory General remain product-scope
 catalogs; World inventory scopes and World Using records are local to their exact
-World. Templates remain trusted product definitions. An operation that needs a World
+World. Templates are grouped as Built-in and My templates; trust and content hashes
+remain internal security metadata. An operation that needs a World
 collects or inherits one exact target inside the operation and never acquires a hidden
 persistent World context.
 
@@ -1202,33 +1399,38 @@ mikrokhoros Web is built from five typed domain projections:
   safe defaults and choices, mutability, required capabilities, scope, and a result
   schema. Views carry their source, scope, and result schema; notifications carry
   their type, summary, title/body/payload bounds, and payload schema. Package-
-  declared defaults are omitted for secret and path fields; configured source values
-  remain private. World Using records are not placed in the Inventory projection.
+  declared defaults are omitted for secret and path fields. The selected Inventory
+  source may expose its persisted/effective non-secret current values so Config
+  reopens faithfully; secret fields expose only presence and inherited/local/
+  cleared state. World Using records are not placed in the Inventory projection.
 - Internal implementation metadata may be retained for validation, source readiness,
   and replay, but it is not a primary Web view or canonical human navigation area.
-- World projections supply the selected World’s installed root Using surfaces and
-  their world-local state. Marketplace stock status is read from the Merchant Using
+- World projections supply the selected World’s complete concrete-object index and
+  World-local Using state. The index includes direct occupants, nested objects,
+  held objects, fixed agent attachments, owned definition children, and concrete
+  Marketplace stock. Marketplace stock status is read from the Merchant Using
   record, including source, price, target stock, total cap, saleable count, created
   count, exhaustion, and notification state; it is never inferred from a default
   package value.
-- `GET /api/v1/templates` supplies trusted definitions and every
+- `GET /api/v1/templates` supplies Built-in and My template definitions and every
   requested root and owned-object placement, including the requested parent space
-  and coordinate for every row. Definitions have no runtime object identity, so the
-  browser uses the neutral Phosphor Cube rather than synthesizing an identity
-  silhouette.
+  and coordinate for every row. It exposes the bounded **Create new template**
+  action. Definitions have no runtime object identity, so the browser uses the
+  neutral Phosphor Cube rather than synthesizing an identity silhouette.
 - `GET /api/v1/settings` supplies semantic setting groups, typed
   non-secret values, product counts, a ready/current-world status summary, the
   current-world summary, and adapter declared/detected status.
 
 All projection arrays are bounded and built under the canonical product lock after
 pending-transaction recovery. The projections are read-only, do not parse CLI
-presentation output, and omit credential handles and values, Inventory configuration
-values, profile endpoints/history, private world state, treasury/admin material,
-local executable paths, raw persistence documents, and capability closures. Settings
-is the sole projection that presents current non-secret runtime configuration values.
+presentation output, and omit credential handles and values outside the selected
+Config surface, profile endpoints/history, private world state, treasury/admin
+material, local executable paths, raw persistence documents, and capability
+closures. A selected source’s safe non-secret current values are presentation data,
+not authority; Settings presents only its own current non-secret configuration.
 
 The generic object panel is reached only from one selected exact Inventory source or
-one selected exact World Using root. It consumes the same bounded management
+one selected exact World object from the concrete-object index. It consumes the same bounded management
 contract above, filtering declarations by their exact Inventory, World, or shared
 scope. Host-owned controls render types and choices, enforce declared local bounds,
 resolve persisted current values, collect browser-safe ordered action inputs, and
@@ -1292,12 +1494,14 @@ Named controls in a selected domain view open only a compact contextual action
 surface. Agent Manager covers identity, profile, assignment, and active presence;
 equipment links open the exact object interface, where Wallet, Messenger, and
 object-management interaction lives. Inventory exposes General/World Config and
-duplicate controls. World exposes the generic `ObjectManagementInterface` renderer only
-after a root Using object is selected; its concrete children and stock remain
-runtime details. Templates collect an exact target World within status/application actions
-and never own persistent World chrome. Template composition lists each root and owned
-object by package and requested parent-space coordinate; Create World is a compact
-overflow action, while status and application remain visible action-local forms.
+duplicate controls. World exposes the generic `ObjectManagementInterface` renderer
+for any selected exact object from the complete object index; its concrete children
+and stock are not hidden from the index. Templates collect an exact target World
+within status/application actions and never own persistent World chrome. Template
+composition lists each root and owned object by definition and requested
+parent-space coordinate; **Create new template** is a visible page action, while
+status and application remain visible action-local forms. Create World visibly
+offers `default-khoros` (the default) and `Empty`.
 Each definition row uses the neutral Phosphor Cube until application creates a
 concrete object with canonical identity.
 Settings uses fixed semantic sections.
@@ -1320,11 +1524,13 @@ the local terminal retains the full human-management presentation.
 For each data request the projection service acquires the canonical product lock,
 recovers any pending product transaction, loads configuration, catalog, Inventory,
 and the exact persisted world, then constructs a verify-only `WorldRuntime` with no
-treasury signer or credential store. The bounded projection contains the world
-catalog, selected container and structural path, exact-world active agents in stable
-order, installed root Using surfaces, human-notification summaries, and the global
-Inventory-source count. Concrete children, agent equipment, and Marketplace
-merchandise remain exact runtime state, not additional installed roots. One response
+treasury signer or credential store. The bounded projection contains the World
+catalog, selected container and structural path, exact-World active agents in stable
+order, the complete concrete-object index, World-local Using state,
+human-notification summaries, and the global Inventory source count. Direct
+occupants, nested children, agent equipment, fixed Backpack attachments, and
+Marketplace merchandise are all exact indexed instances, not hidden or collapsed
+into a root-only installation count. One response
 retains at most 128 world-picker entries, 128 other-agent rows, and 256 objects from
 the selected space. Retained notifications form the newest-first prefix that
 fits both the configured count limit and one aggregate 256 KiB encoded budget.
@@ -1362,6 +1568,17 @@ inspector sourced from its exact `WorldRuntime.worldManagementInterface`. Packag
 values are rendered as inert text through host-owned components; package HTML and
 JavaScript are never accepted. Consequential object operations execute only through
 catalog-derived typed forms and ordinary runtime authorization.
+
+Cell context menus preserve exact-object semantics. An empty cell offers
+`Add object…` and `Center view here`; the selector lists existing World sources
+before General sources, and selecting General atomically duplicates/installs the
+source into that World with one informational line rather than a redundant prompt.
+An occupied cell lists each exact instance separately with Open, Pin/Unpin, and
+`Delete object` where the instance’s authority permits it. A Backpack attachment
+never appears with Drop, Move, or Delete: only its dedicated `backpack open|close`
+navigation is available. Deleting an ordinary subtree previews exact descendants,
+custody, Using, listener, and notification impact before the appropriate
+confirmation.
 
 The client may retain bounded presentation preferences for exact-world pins, the
 latest-seen notification ID, My-view container/camera/zoom/keyboard state, and the last
@@ -1447,9 +1664,9 @@ The shared assuming-locked core is also used by the CLI's bare `world create` pa
 It constructs `WorldRuntime` with the canonical treasury authority, then wraps the
 Inventory document, world catalog, and new exact world file in one product
 transaction. It preserves active Inventory artifact references, persists the
-runtime-produced schema-7 world document, registers it as current, and commits. A
+runtime-produced schema-9 world document, registers it as current, and commits. A
 failure restores the prior catalog and Inventory state and rolls back the new world
-target. Template creation remains in the existing trusted-template command path.
+target. Template creation remains in the existing template-service command path.
 
 ### 20.4 Loopback transport
 
@@ -1517,13 +1734,15 @@ The browser agent contract includes:
   It excludes profile details, messages, balances, and private object data.
 - `GET /api/v1/inventory`: returns bounded General and selected World source
   scopes, readiness, field-presence, complete declared management metadata,
-  lineage, and visual data for Inventory. It excludes configuration values,
-  credential handles or values, management state, and World Using records.
+  lineage, and visual data for Inventory. The selected source may return safe
+  persisted/effective non-secret current values for Config reopening; secret
+  fields return only presence and inherited/local/cleared state. It excludes
+  credential handles/values, unrelated management state, and World Using records.
 - Internal implementation metadata needed for validation and replay is bounded and
   not a human navigation surface.
-- `GET /api/v1/templates`: returns bounded trusted template definitions,
+- `GET /api/v1/templates`: returns bounded Built-in and My template definitions,
   components, and root/owned-object placement summaries with requested parent spaces
-  and coordinates.
+  and coordinates, plus the **Create new template** action metadata.
 - `GET /api/v1/settings`: returns bounded semantic setting groups with
   current non-secret runtime values, product counts, ready/current-world status,
   current-world summary, and adapter declared/detected state.
@@ -1552,7 +1771,8 @@ The browser agent contract includes:
 - `POST /api/v1/settings/data-reset`: drives the same exact-root, two-confirmation
   product reset used by the CLI. The first confirmation returns a short-lived
   challenge with an approximately five-second countdown; the second confirmation
-  clears the root and returns the empty first-run state.
+  clears the root, reseeds General with every public built-in source exactly once,
+  and returns the empty-World first-run state.
 
 All Web data POST endpoints enforce exact same-origin checks,
 content type, query/body bounds, recursive duplicate-key rejection, exact top-level

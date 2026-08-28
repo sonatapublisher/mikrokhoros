@@ -372,7 +372,11 @@ final class NativeManagementTests: XCTestCase {
     let agent = try runtime.createAgent(name: "operator")
     _ = try runtime.addAgent(agent)
 
-    let inventoryID = "copy-deletion-test"
+    // The objects below are legacy test fixtures, not source-less production
+    // objects. Give each concrete object valid compatibility materialization
+    // evidence so the test reaches the copy-deletion preflight it is intended
+    // to exercise.
+    let inventoryID = String(repeating: "c", count: 32)
     func lineage(_ deploymentID: String) -> ObjectLineage {
       ObjectLineage(
         packageID: "copy.deletion.test",
@@ -380,20 +384,26 @@ final class NativeManagementTests: XCTestCase {
         packageHash: String(repeating: "a", count: 64),
         inventoryObjectID: inventoryID,
         inventoryRevision: 1,
-        deploymentID: deploymentID
+        deploymentID: deploymentID,
+        definitionID: "copy.deletion.test",
+        definitionNodeKey: "root",
+        materializationOperationID: deploymentID,
+        materializationReason: .legacyMigration
       )
     }
+    let firstDeploymentID = String(repeating: "1", count: 32)
+    let secondDeploymentID = String(repeating: "2", count: 32)
     let first = try MikroObject(
       typeName: "copy.container",
       name: "first copy",
       summary: "first",
-      lineage: lineage("first")
+      lineage: lineage(firstDeploymentID)
     )
     let second = try MikroObject(
       typeName: "copy.container",
       name: "second copy",
       summary: "second",
-      lineage: lineage("second")
+      lineage: lineage(secondDeploymentID)
     )
     try first.addContainerCapability()
     try second.addContainerCapability()
@@ -401,13 +411,13 @@ final class NativeManagementTests: XCTestCase {
       typeName: "copy.item",
       name: "priced item",
       summary: "item",
-      lineage: lineage("first")
+      lineage: lineage(firstDeploymentID)
     )
     let merchant = try MerchantObject(
       shopHash: first.hash,
       prices: [item.hash: Decimal(string: "3.00")!],
       autoRestock: false,
-      lineage: lineage("first")
+      lineage: lineage(firstDeploymentID)
     )
     try first.container!.place(item, at: .origin)
     try first.container!.place(merchant, at: Coordinate(x: 1, y: 0))

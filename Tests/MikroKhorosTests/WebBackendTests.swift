@@ -741,7 +741,11 @@ final class WebBackendTests: XCTestCase {
       limits: configuration.runtime,
       runtimeRegistry: .installedCLI()
     )
-    _ = try inventory.install(data: FirstPartyPackageCatalog.data(named: "printer"))
+    XCTAssertTrue(
+      inventory.allInventoryObjects().contains {
+        $0.packageID == FirstPartyPackageID.printer
+      }
+    )
     let customInstall = try inventory.install(
       data: JSONEncoder().encode(try nativeManagementProjectionFixtureManifest())
     )
@@ -871,6 +875,7 @@ final class WebBackendTests: XCTestCase {
     )
     XCTAssertEqual(backpackPage.state, .available)
     XCTAssertEqual(backpackPage.object?.id, backpackID)
+    XCTAssertEqual(backpackPage.object?.name, "Backpack")
     XCTAssertNil(backpackPage.object?.coordinate)
     XCTAssertEqual(backpackPage.object?.canMove, false)
     XCTAssertEqual(backpackPage.object?.path, "agent:\(source.id):attachment:backpack")
@@ -890,6 +895,7 @@ final class WebBackendTests: XCTestCase {
     )
     XCTAssertEqual(walletPage.state, .available)
     XCTAssertEqual(walletPage.object?.id, walletID)
+    XCTAssertEqual(walletPage.object?.name, "Wallet")
     XCTAssertEqual(walletPage.object?.coordinate, WorldCoordinateSnapshot(x: 4, y: 0))
     let walletPath = try XCTUnwrap(walletPage.object?.path)
     XCTAssertEqual(
@@ -897,6 +903,59 @@ final class WebBackendTests: XCTestCase {
       "agent:\(source.id):attachment:backpack/4,0#\(backpackID)"
     )
     XCTAssertNotNil(walletPage.interface)
+
+    let messengerID = try XCTUnwrap(
+      presence.lifecycle.first(where: { $0.role == "messenger" })?.id
+    )
+    let messengerResponse = endpoint(
+      "/api/v1/object?world=\(worldID)&object=\(messengerID)"
+    )
+    XCTAssertEqual(messengerResponse.statusCode, 200)
+    let messengerPage = try projectionDecoder.decode(
+      WorldObjectPageSnapshot.self,
+      from: messengerResponse.body
+    )
+    XCTAssertEqual(messengerPage.object?.name, "Messenger")
+    XCTAssertEqual(messengerPage.object?.type, "messager.object")
+    XCTAssertNotNil(messengerPage.interface)
+
+    // The World aggregate exposes one bounded exact-object index in addition
+    // to selected-cell occupancy and World Using roots. Held objects, the
+    // fixed Backpack attachment, and nested equipment all remain addressable
+    // by their exact IDs without pretending that Inventory contains one row
+    // per concrete instance.
+    let worldResponse = endpoint("/api/v1/world?world=\(worldID)")
+    XCTAssertEqual(worldResponse.statusCode, 200)
+    let worldPage = try projectionDecoder.decode(
+      WorldPageSnapshot.self,
+      from: worldResponse.body
+    )
+    XCTAssertEqual(
+      worldPage.concreteObjectCount,
+      messageRuntime.harness.objects.count - 1
+    )
+    let exactObjectIDs = Set(worldPage.objectIndex.map(\.id))
+    XCTAssertTrue(exactObjectIDs.contains(heldID))
+    XCTAssertTrue(exactObjectIDs.contains(backpackID))
+    XCTAssertTrue(exactObjectIDs.contains(walletID))
+    XCTAssertTrue(exactObjectIDs.contains(deployedManagementObjectID))
+    let indexedBackpack = try XCTUnwrap(
+      worldPage.objectIndex.first(where: { $0.id == backpackID })
+    )
+    XCTAssertFalse(indexedBackpack.canMove)
+    XCTAssertTrue(indexedBackpack.fixedAttachment)
+    XCTAssertEqual(indexedBackpack.attachmentRole, "backpack")
+    XCTAssertFalse(indexedBackpack.canDrop)
+    XCTAssertFalse(indexedBackpack.canDelete)
+    XCTAssertTrue(indexedBackpack.pinEligible)
+    XCTAssertEqual(indexedBackpack.locationKind, "attachment")
+    let deployedIndexEntry = try XCTUnwrap(
+      worldPage.objectIndex.first(where: { $0.id == deployedManagementObjectID })
+    )
+    XCTAssertEqual(deployedIndexEntry.sourceID, forkedSource.id)
+    XCTAssertEqual(deployedIndexEntry.definitionID, configuredSource.packageID)
+    XCTAssertEqual(deployedIndexEntry.definitionNodeKey, "root")
+    XCTAssertFalse(try XCTUnwrap(deployedIndexEntry.materializationOperationID).isEmpty)
 
     let heldJSON = String(decoding: heldResponse.body, as: UTF8.self)
     let backpackJSON = String(decoding: backpackResponse.body, as: UTF8.self)
@@ -911,6 +970,13 @@ final class WebBackendTests: XCTestCase {
       XCTAssertFalse(heldJSON.contains(privateValue))
       XCTAssertFalse(backpackJSON.contains(privateValue))
       XCTAssertFalse(walletJSON.contains(privateValue))
+    }
+    let messengerJSON = String(decoding: messengerResponse.body, as: UTF8.self)
+    for humanObjectJSON in [heldJSON, backpackJSON, walletJSON, messengerJSON] {
+      XCTAssertFalse(humanObjectJSON.contains("\"package_id\""))
+      XCTAssertFalse(humanObjectJSON.contains("\"package_version\""))
+      XCTAssertTrue(humanObjectJSON.contains("\"definition_id\""))
+      XCTAssertTrue(humanObjectJSON.contains("\"inventory_object_id\""))
     }
 
     // A world copy with a deliberately rich declared interface is projected
@@ -962,7 +1028,10 @@ final class WebBackendTests: XCTestCase {
       NativeInventorySnapshot.self,
       from: inventoryResponse.body
     )
-    XCTAssertEqual(inventorySnapshot.counts.sources, 3)
+    XCTAssertEqual(
+      inventorySnapshot.counts.sources,
+      FirstPartyPackageID.all.count + 2
+    )
     let typedSource = try XCTUnwrap(
       inventorySnapshot.sources.first(where: { $0.id == configuredSource.id })
     )
@@ -2147,7 +2216,7 @@ final class WebBackendTests: XCTestCase {
     XCTAssertTrue(markup.contains("id=\"cellQuickMenu\""))
     XCTAssertFalse(markup.contains("cellTooltip"))
     XCTAssertFalse(markup.contains("humanViewSummary"))
-    XCTAssertFalse(markup.contains("/icons/phosphor/eye.svg"))
+    XCTAssertTrue(markup.contains("/icons/phosphor/eye.svg"))
     let helpLine = try XCTUnwrap(
       markup.split(separator: "\n").first(where: { $0.contains("id=\"helpButton\"") })
     )
@@ -2202,6 +2271,9 @@ final class WebBackendTests: XCTestCase {
     XCTAssertTrue(script.contains("\"Empty position\""))
     XCTAssertTrue(script.contains("event.key === \"Enter\" || event.key === \" \""))
     XCTAssertTrue(script.contains("function structuralPathForSnapshot"))
+    XCTAssertTrue(script.contains("function humanObjectName"))
+    XCTAssertTrue(script.contains("if (type === \"messenger.object\") return \"Messenger\";"))
+    XCTAssertTrue(script.contains("node(\"span\", \"object-index-row-title\", name)"))
     XCTAssertTrue(script.contains("snapshot?.focusedAgentID !== state.followedAgentID"))
     XCTAssertTrue(script.contains("updateStructuralPath();"))
     XCTAssertFalse(script.contains("if (state.following) recenterOnFollow();"))
@@ -2239,7 +2311,9 @@ final class WebBackendTests: XCTestCase {
     XCTAssertFalse(script.contains("elements.worldTrigger.disabled = true;"))
     XCTAssertTrue(
       script.contains("const createRow = node(\"button\", \"menu-row create-world-row\")"))
-    XCTAssertTrue(script.contains("createRow.addEventListener(\"click\", openWorldCreateDialog)"))
+    XCTAssertTrue(
+      script.contains("createRow.addEventListener(\"click\", () => openWorldCreateDialog())")
+    )
     XCTAssertTrue(script.contains("fetchWebMutation(\"/api/v1/worlds\""))
     XCTAssertTrue(script.contains("if (state.worldCreateInFlight) return;"))
     XCTAssertTrue(script.contains("setWorldCreateBusy(true);"))
@@ -2265,7 +2339,7 @@ final class WebBackendTests: XCTestCase {
     XCTAssertTrue(script.contains("function compactOverflowControl"))
     XCTAssertTrue(
       script.contains(
-        "section.id === \"details\" && isExactID(exactObject?.id) && exactObject.canMove === true"
+        "section.id === \"overview\" && isExactID(exactObject?.id) && exactObject.canMove === true"
       )
     )
     XCTAssertTrue(script.contains("const placementByLocalID = new Map"))

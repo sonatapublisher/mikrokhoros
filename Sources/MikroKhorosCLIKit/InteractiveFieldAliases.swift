@@ -176,6 +176,8 @@ public enum InteractiveFieldAliasCatalog {
       return aliases("sender name", "Human-facing sender stored with the Messenger message.")
     case "set":
       return aliases("configuration assignment", "Non-secret field=value assignment to apply.")
+    case "summary":
+      return aliases("summary", "Optional human-facing summary for the new template.")
     case "stdin":
       return flag(
         "secret input source", "Choose whether to read the secret from standard input.",
@@ -183,9 +185,15 @@ public enum InteractiveFieldAliasCatalog {
     case "temperature":
       return aliases("temperature", "Optional sampling temperature for the provider.")
     case "template":
-      return aliases("world template", "Built-in template to apply while creating the world.")
+      return aliases(
+        "world template",
+        "Choose default-khoros, a user template, or Empty while creating the world."
+      )
     case "template-id":
-      return aliases("world template", "Built-in world-template identifier.")
+      return aliases(
+        "world template",
+        "World-template identifier; user templates use the exact id@version#content-hash form."
+      )
     case "thread":
       return aliases("conversation thread", "Messenger thread receiving the message.")
     case "title":
@@ -283,6 +291,12 @@ public enum InteractiveFieldAliasCatalog {
       aliases("world-object scope", "Optional concrete copy used to scope the Inventory view.")
     case (.inventoryCopiesDelete, "object"):
       aliases("copy to delete", "Concrete world-object name, complete ID, or unique prefix.")
+    case (.inventoryDeploy, "to"):
+      aliases(
+        "destination container",
+        "World or container object that receives the installed object.",
+        values: ["world": "World"]
+      )
     case (.inventoryMove, "to"):
       aliases(
         "destination scope",
@@ -301,12 +315,44 @@ public enum InteractiveFieldAliasCatalog {
         "Explicit non-interactive acknowledgement after the required five-second lock.",
         values: ["false": "require second confirmation", "true": "confirm second step"]
       )
+    case (.inventoryCopiesDelete, "confirm-first"):
+      aliases(
+        "first object deletion confirmation",
+        "Explicit non-interactive acknowledgement of the exact World-object deletion preview.",
+        values: ["false": "require first confirmation", "true": "confirm first step"]
+      )
+    case (.inventoryCopiesDelete, "confirm-second"):
+      aliases(
+        "second object deletion confirmation",
+        "Explicit non-interactive acknowledgement after the required five-second lock.",
+        values: ["false": "require second confirmation", "true": "confirm second step"]
+      )
     case (.worldObjectMove, "to"):
       aliases("world destination", "Root world, container, or agent backpack destination.")
+    case (.worldObjectViewShow, "input"):
+      aliases(
+        "view context",
+        "Repeated key=value context passed to the generic world-object view; values may be JSON."
+      )
     case (.libraryFetch, "title"):
       aliases("document title", "Optional title shown for the fetched Library document.")
     case (.worldCreate, "name"):
       aliases("world name", "Optional human-facing name for the new world.")
+    case (.worldCreate, "template"):
+      aliases(
+        "world template",
+        "Choose default-khoros, a user template, or Empty for a bare world.",
+        values: ["default-khoros": "default-khoros", "empty": "Empty"]
+      )
+    case (.worldTemplateCreate, "template-id"):
+      aliases(
+        "template identifier",
+        "New immutable template identifier; it must not be a built-in template name."
+      )
+    case (.worldTemplateCreate, "name"):
+      aliases("template name", "Human-facing name for the immutable template.")
+    case (.worldTemplateCreate, "summary"):
+      aliases("template summary", "Optional human-facing description for the template.")
     default:
       nil
     }

@@ -22,12 +22,41 @@ add_header() {
   file=$1
   marker=$2
   keep_first=$3
-  if sed -n '1,24p' "$file" | grep -Fq "$marker Copyright © 2026 mikrokhoros contributors."; then
+  header=$(sed -n '1,24p' "$file")
+  if printf '%s\n' "$header" | grep -Fq "$marker Copyright © 2026 mikrokhoros contributors." \
+    && printf '%s\n' "$header" | grep -Fq "$marker Licensed under the Apache License, Version 2.0 (the \"License\");" \
+    && printf '%s\n' "$header" | grep -Fq "$marker   https://www.apache.org/licenses/LICENSE-2.0" \
+    && printf '%s\n' "$header" | grep -Fq "$marker limitations under the License."
+  then
     return
   fi
   temporary=$(mktemp "${TMPDIR:-/tmp}/mikrokhoros-license.XXXXXX")
+  body=$(mktemp "${TMPDIR:-/tmp}/mikrokhoros-license-body.XXXXXX")
+  trap 'rm -f "$temporary" "$body"' EXIT HUP INT TERM
+
+  if printf '%s\n' "$header" | grep -Fq "$marker Copyright © 2026 mikrokhoros contributors."; then
+    if [ "$keep_first" = true ]; then
+      sed -n '1p' "$file" >"$body"
+      sed '1d' "$file" | awk -v prefix="$marker" '
+        BEGIN { stripping = 1 }
+        stripping && index($0, prefix) == 1 { next }
+        stripping && length($0) == 0 { next }
+        { stripping = 0; print }
+      ' >>"$body"
+    else
+      awk -v prefix="$marker" '
+        BEGIN { stripping = 1 }
+        stripping && index($0, prefix) == 1 { next }
+        stripping && length($0) == 0 { next }
+        { stripping = 0; print }
+      ' "$file" >"$body"
+    fi
+  else
+    cp "$file" "$body"
+  fi
+
   if [ "$keep_first" = true ]; then
-    sed -n '1p' "$file" >"$temporary"
+    sed -n '1p' "$body" >"$temporary"
   fi
   awk -v prefix="$marker" '{
     if (length($0) == 0) {
@@ -38,11 +67,13 @@ add_header() {
   }' scripts/license-header.txt >>"$temporary"
   printf '\n' >>"$temporary"
   if [ "$keep_first" = true ]; then
-    sed '1d' "$file" | awk 'NR == 1 && length($0) == 0 { next } { print }' >>"$temporary"
+    sed '1d' "$body" | awk 'NR == 1 && length($0) == 0 { next } { print }' >>"$temporary"
   else
-    sed -n '1,$p' "$file" >>"$temporary"
+    sed -n '1,$p' "$body" >>"$temporary"
   fi
   mv "$temporary" "$file"
+  rm -f "$body"
+  trap - EXIT HUP INT TERM
 }
 
 find Sources Tests -type f -name '*.swift' -print | while IFS= read -r file; do
