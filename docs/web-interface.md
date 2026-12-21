@@ -28,6 +28,23 @@ and [command catalog](cli-reference.md) govern the operations it can offer.
    bounded completions from the human command catalog. **Output** holds the
    current transcript. The persisted journal is the record for replay.
 
+### Watch from above or play a turn
+
+Open **View → Live map** while looking at a world. Keep the tab visible beside
+your terminal. The green dot on **View** means the overview is on. As you
+play turns or run a host program, the agents move on the map. Panning, zooming
+and selecting a square with the keyboard keep the camera where you put it.
+
+Select an agent to follow them. **My view** returns you to your own camera.
+Try [walking Mira to the library](../README.md#take-miras-turn). To watch
+your own move, keep Web running and use a second terminal with the same
+`MIKROKHOROS_HOME`. Only one program needs to serve the map.
+
+Updates pause while a menu or inspector is open or the tab is hidden.
+They normally arrive about every two seconds. A large world can take longer
+to read. Switching worlds, reloading or leaving World turns off Live map.
+Opening the map never gives anyone a turn.
+
 ### Choose the right object
 
 | Entry | Records shown | Action |

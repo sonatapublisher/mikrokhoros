@@ -280,7 +280,7 @@ const state = {
   followedAgentID: null,
   followGeneration: 0,
   followTimer: null,
-  followInFlight: false,
+  followRequest: null,
   pendingObjectActivation: null,
   pointerGesture: null,
   consumeNextEmptyCellActivation: false,
@@ -654,7 +654,8 @@ function storedHumanView(worldID) {
   const raw = preferences().views[worldID];
   if (!raw || typeof raw !== "object") return null;
   const zoom = Number(raw.zoom);
-  const keyboard = raw.keyboard && typeof raw.keyboard === "object" ? raw.keyboard : {};
+  const cell = raw.keyboardCell ?? raw.keyboard;
+  const keyboard = cell && typeof cell === "object" ? cell : {};
   return {
     containerID: isExactID(raw.containerID) ? raw.containerID : worldID,
     cameraX: finiteCoordinate(raw.cameraX),
@@ -1490,6 +1491,8 @@ function requireWebGeneration(generation) {
 }
 
 function purgeWebSensitiveState() {
+  setLiveMap(null);
+  liveMap.loading = false;
   cancelPendingObjectActivation();
   window.clearTimeout(state.emptyCellDismissalClearTimer);
   window.clearTimeout(state.suppressClearTimer);
@@ -1517,10 +1520,9 @@ function purgeWebSensitiveState() {
   state.pointerGesture = null;
   state.consumeNextEmptyCellActivation = false;
   state.suppressNextMapClick = false;
-  state.followGeneration += 1;
+  stopFollowPolling();
   state.following = false;
   state.followedAgentID = null;
-  state.followInFlight = false;
   cancelDomainRequests();
   cancelWebActivity();
   closeActiveSurface({ restoreFocus: false });
@@ -3051,6 +3053,9 @@ async function loadWorld({
 } = {}) {
   const lifecycleGeneration = state.webLifecycleGeneration;
   const sequence = ++state.loadingSequence;
+  if (liveMap.world && route.world && route.world !== liveMap.world) setLiveMap(null);
+  else pauseLiveMap();
+  liveMap.loading = true;
   const previousSnapshot = state.snapshot;
   if (!quiet) {
     setStatus("Opening World…", "Reading the selected mikrokhoros world.");
@@ -3062,9 +3067,22 @@ async function loadWorld({
     requireWebGeneration(lifecycleGeneration);
     const snapshot = normalizedWorldSnapshot(payload);
     if (sequence !== state.loadingSequence) return false;
+    if (mode === "follow" && (snapshot.selectedWorldID !== route.world
+        || snapshot.focusedAgentID !== route.focus)) throw responseInvalidError();
     state.snapshot = snapshot;
     reconcileConsoleContext(previousSnapshot, snapshot);
     if (mode !== "follow-refresh") state.selectedObject = null;
+    if (mode === "initial-human" && snapshot.state === "available" && state.webView === "world") {
+      // The root URL may omit the world ID. Read its saved camera before the
+      // first render can overwrite it. Only a different room needs another GET.
+      const saved = storedHumanView(snapshot.selectedWorldID);
+      if (!route.container && saved && saved.containerID !== snapshot.selectedWorldID
+          && saved.containerID !== snapshot.container?.id) {
+        return restoreHumanViewForWorld(snapshot.selectedWorldID, { historyMode: "replace" });
+      }
+      mode = "restore-human";
+      camera = saved;
+    }
     renderSnapshot(mode, camera);
 
     if (
@@ -3122,6 +3140,13 @@ async function loadWorld({
       renderUnavailable(webViewErrorDescription("world", error), error);
     }
     return false;
+  } finally {
+    if (sequence === state.loadingSequence) {
+      liveMap.loading = false;
+      if (liveMap.world && (liveMap.world !== state.snapshot?.selectedWorldID
+          || state.snapshot?.state !== "available")) setLiveMap(null);
+      else scheduleLiveMap();
+    }
   }
 }
 
@@ -4334,11 +4359,97 @@ function renderHumanView() {
   );
 }
 
+// This preference belongs to one open world in this tab. Keep it separate
+// from Follow, which deliberately moves the camera to a specific agent.
+const liveMap = { world: null, timer: null, request: null, loading: false };
+
+function pauseLiveMap() {
+  window.clearTimeout(liveMap.timer);
+  liveMap.timer = null;
+  liveMap.request?.abort();
+  liveMap.request = null;
+}
+
+function setLiveMap(world) {
+  pauseLiveMap();
+  liveMap.world = world;
+  const on = Boolean(world);
+  const row = elements.viewMenu.querySelector("[data-view-action='live']");
+  row.setAttribute("aria-checked", String(on));
+  row.querySelector(".menu-check").hidden = !on;
+  elements.viewTrigger.classList.toggle("has-live-map", on);
+  elements.viewTrigger.setAttribute("aria-label", on ? "View, live map on" : "View");
+  if (on) scheduleLiveMap(0);
+}
+
+function liveMapReady() {
+  return Boolean(liveMap.world) && !liveMap.loading && !state.following
+    && state.webView === "world" && !document.hidden
+    && state.webLifecycle === WEB_LIFECYCLE_STATES.ready
+    && state.snapshot?.state === "available"
+    && state.snapshot.selectedWorldID === liveMap.world;
+}
+
+function liveMapBusy() {
+  // Do not replace the control a person is using, even if a read has just finished.
+  return state.activeSurface || state.pointerGesture || state.sidebarResizeGesture
+    || state.pendingObjectActivation || state.consoleRunning || state.selectedObject
+    || document.querySelector(".dialog-backdrop:not([hidden]), .inspector-backdrop:not([hidden])")
+    || elements.primaryAgents.contains(document.activeElement)
+    || elements.spaceObjects.contains(document.activeElement);
+}
+
+function scheduleLiveMap(delay = FOLLOW_INTERVAL_MS) {
+  if (!liveMapReady() || liveMap.request || liveMap.timer !== null) return;
+  liveMap.timer = window.setTimeout(refreshLiveMap, delay);
+}
+
+async function refreshLiveMap() {
+  liveMap.timer = null;
+  if (!liveMapReady() || liveMap.request) return;
+  if (liveMapBusy()) {
+    scheduleLiveMap();
+    return;
+  }
+  const previous = state.snapshot;
+  const world = liveMap.world;
+  const container = previous.container?.id || world;
+  const generation = state.webLifecycleGeneration;
+  const request = new AbortController();
+  liveMap.request = request;
+  const started = performance.now();
+  try {
+    const path = worldAPIPath({ world, container: container === world ? null : container });
+    const payload = await requestJSON(path, { signal: request.signal, generation, retry: false });
+    if (liveMap.request !== request || !liveMapReady() || !webGenerationCurrent(generation)
+        || state.snapshot !== previous || liveMapBusy()) return;
+    const next = normalizedWorldSnapshot(payload);
+    if (next.state !== "available" || next.selectedWorldID !== world || next.focusedAgentID
+        || (next.container?.id || world) !== container) throw responseInvalidError();
+    if (JSON.stringify(previous) === JSON.stringify(next)) return;
+    state.snapshot = next;
+    reconcileConsoleContext(previous, next);
+    renderSnapshot("preserve-camera");
+  } catch (error) {
+    if (liveMap.request === request && webGenerationCurrent(generation) && error?.name !== "AbortError") {
+      setLiveMap(null);
+      showToast("Live map stopped. Check the world and turn it on again in View.");
+    }
+  } finally {
+    if (liveMap.request === request) {
+      liveMap.request = null;
+      // A large world may take seconds to read. Back off between completed reads.
+      scheduleLiveMap(Math.max(FOLLOW_INTERVAL_MS, (performance.now() - started) * 3));
+    }
+  }
+}
+
 function stopFollowPolling() {
   window.clearTimeout(state.followTimer);
   state.followTimer = null;
   state.followGeneration += 1;
-  state.followInFlight = false;
+  state.followRequest?.abort();
+  state.followRequest = null;
 }
 
 function leaveFollowForManualNavigation() {
@@ -4360,6 +4471,7 @@ function leaveFollowForManualNavigation() {
   }
   renderAgents(state.snapshot);
   renderHumanView();
+  scheduleLiveMap();
 }
 
 async function restoreHumanViewForWorld(
@@ -4429,8 +4541,9 @@ async function focusAgent(agentID) {
   const generation = state.followGeneration;
   updateRoute({ world, focus: agentID });
   const opened = await loadWorld({ route: { world, focus: agentID }, mode: "follow" });
-  if (!webGenerationCurrent(webGeneration)) return;
-  if (!opened || generation !== state.followGeneration || !state.following) {
+  if (!webGenerationCurrent(webGeneration) || generation !== state.followGeneration
+      || !state.following || state.followedAgentID !== agentID || state.webView !== "world") return;
+  if (!opened) {
     await restoreHumanViewForWorld(world, { historyMode: "replace" });
     return;
   }
@@ -4441,14 +4554,16 @@ async function focusAgent(agentID) {
 function scheduleFollowPoll(generation = state.followGeneration, delay = FOLLOW_INTERVAL_MS) {
   window.clearTimeout(state.followTimer);
   state.followTimer = null;
-  if (!state.following || generation !== state.followGeneration || document.hidden) return;
+  if (!state.following || generation !== state.followGeneration
+      || state.webView !== "world" || document.hidden) return;
   state.followTimer = window.setTimeout(() => pollFollow(generation), delay);
 }
 
 async function pollFollow(generation) {
   if (
     !state.following
-    || state.followInFlight
+    || state.followRequest
+    || state.webView !== "world"
     || generation !== state.followGeneration
     || document.hidden
   ) return;
@@ -4456,31 +4571,41 @@ async function pollFollow(generation) {
   const agentID = state.followedAgentID;
   if (!isExactID(world) || !isExactID(agentID)) return;
   const webGeneration = state.webLifecycleGeneration;
-  state.followInFlight = true;
+  if (liveMap.loading || liveMapBusy()) {
+    scheduleFollowPoll(generation);
+    return;
+  }
+  const sequence = state.loadingSequence;
+  const request = new AbortController();
+  state.followRequest = request;
+  const started = performance.now();
   try {
-    const payload = await requestJSON(worldAPIPath({ world, focus: agentID }), { generation: webGeneration });
+    const payload = await requestJSON(worldAPIPath({ world, focus: agentID }), {
+      generation: webGeneration, signal: request.signal,
+    });
     requireWebGeneration(webGeneration);
+    if (generation !== state.followGeneration || !state.following || document.hidden
+        || state.webView !== "world" || state.followedAgentID !== agentID
+        || sequence !== state.loadingSequence || liveMapBusy()) return;
     const snapshot = normalizedWorldSnapshot(payload);
-    if (
-      !webGenerationCurrent(webGeneration)
-      || generation !== state.followGeneration
-      || !state.following
-      || state.followedAgentID !== agentID
-      || snapshot?.focusedAgentID !== agentID
-    ) return;
+    if (snapshot.selectedWorldID !== world || snapshot.focusedAgentID !== agentID
+        || snapshot.state !== "available") throw responseInvalidError();
+    reconcileConsoleContext(state.snapshot, snapshot);
     state.snapshot = snapshot;
     renderSnapshot("follow-refresh");
   } catch (error) {
-    if (webGenerationCurrent(webGeneration) && generation === state.followGeneration && state.following) {
-      if (["hostOffline", RESPONSE_INVALID_ERROR_CODE].includes(error?.code)) return;
+    if (webGenerationCurrent(webGeneration) && generation === state.followGeneration
+        && sequence === state.loadingSequence && state.following && error?.name !== "AbortError") {
+      if (error?.code === "hostOffline") return;
       announce("The followed agent is no longer available. Returning to My view.");
       await restoreHumanViewForWorld(world, { historyMode: "replace" });
     }
-    return;
   } finally {
-    if (generation === state.followGeneration) state.followInFlight = false;
+    if (state.followRequest === request) {
+      state.followRequest = null;
+      scheduleFollowPoll(generation, Math.max(FOLLOW_INTERVAL_MS, (performance.now() - started) * 3));
+    }
   }
-  scheduleFollowPoll(generation);
 }
 
 function agentName(agentID) {
@@ -5821,6 +5946,19 @@ function setZoom(next, { manual = true } = {}) {
 
 function applyViewAction(action) {
   if (!guardWebAction({ notify: false })) return;
+  if (action === "live") {
+    const world = state.snapshot?.selectedWorldID;
+    if (!isExactID(world) || state.snapshot?.state !== "available") {
+      showToast("Open a world to use the live map.");
+      return;
+    }
+    setLiveMap(liveMap.world ? null : world);
+    const message = liveMap.world ? "Live map on. My view updates as agents move." : "Live map off.";
+    announce(message);
+    showToast(message);
+    if (liveMap.world && state.following) void restoreHumanViewForWorld(world);
+    return;
+  }
   if (action === "world-actions") {
     openWorldActions();
     return;
@@ -8445,8 +8583,10 @@ function setupBaseInteractions() {
     loadWorld({ route: humanRoute, mode: "reset-human" });
   });
   document.addEventListener("visibilitychange", () => {
+    if (document.hidden) pauseLiveMap();
+    else scheduleLiveMap(0);
     if (!state.following) return;
-    if (document.hidden) window.clearTimeout(state.followTimer);
+    if (document.hidden) stopFollowPolling();
     else scheduleFollowPoll(state.followGeneration, 0);
   });
   setupWorldInput();
@@ -8671,14 +8811,10 @@ async function start() {
     }
     const humanRoute = { world: initial.world, container: initial.container };
     if (initial.focus && initial.view === "world") updateRoute(humanRoute, "replace");
-    if (isExactID(initial.world) && storedHumanView(initial.world)) {
+    if (!initial.container && isExactID(initial.world) && storedHumanView(initial.world)) {
       await restoreHumanViewForWorld(initial.world, { historyMode: "replace" });
     } else {
-      const opened = await loadWorld({ route: humanRoute, mode: "reset-human" });
-      const selectedWorldID = state.snapshot?.selectedWorldID;
-      if (opened && state.webView === "world" && !initial.container && storedHumanView(selectedWorldID)) {
-        await restoreHumanViewForWorld(selectedWorldID, { historyMode: "replace" });
-      }
+      await loadWorld({ route: humanRoute, mode: "initial-human" });
     }
     await capabilitiesPromise;
     // A user can leave the map while the initial projection is in flight.
@@ -12204,7 +12340,11 @@ function switchWebView(view, { historyMode = "push", focusMain = false } = {}) {
   if (previousView !== "world" && previousView !== view && state.activeWorkspaceScrollKey) {
     rememberWorkspaceScroll(previousView, state.activeWorkspaceScrollKey);
   }
-  if (state.webView === "world" && view !== "world") rememberWorldRoute();
+  if (state.webView === "world" && view !== "world") {
+    setLiveMap(null);
+    stopFollowPolling();
+    rememberWorldRoute();
+  }
   cancelDomainRequests();
   closeActiveSurface({ restoreFocus: false });
   closeHelp({ restoreFocus: false });
@@ -12261,6 +12401,7 @@ function switchWebView(view, { historyMode = "push", focusMain = false } = {}) {
     }
   }
   if (isWorld) {
+    if (state.following && previousView !== "world") scheduleFollowPoll();
     state.selectedOperationID = null;
     // A direct management link has no World projection yet. History navigation
     // and explicit object links already load their own destination.

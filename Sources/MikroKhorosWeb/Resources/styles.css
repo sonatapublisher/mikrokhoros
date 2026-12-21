@@ -431,6 +431,19 @@ img { display: block; }
 .notification-preview { max-width: min(22vw, 220px); }
 .notification-popover { top: calc(100% + 6px); right: 0; width: min(390px, 100vw - 32px); padding: 14px; }
 .view-trigger { gap: 12px; }
+.view-trigger.has-live-map { color: var(--accent-deep); border-color: currentColor; }
+.view-trigger.has-live-map .control-label::before {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin: 0 6px 1px 0;
+  border-radius: 50%;
+  background: currentColor;
+}
+@media (forced-colors: active) {
+  .view-trigger.has-live-map { outline: 2px solid Highlight; }
+}
 
 /* Menus rendered by a generic Object SDK control can originate in an
    inspector, dialog, or scroll region. The portal is a transparent body-level

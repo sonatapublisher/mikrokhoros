@@ -167,11 +167,12 @@ khoros doctor
 khoros web --available-port
 ```
 
-Open the printed address. **My view** lets you inspect the whole map.
-Select **Mira** to follow her at the library. To play another turn, stop the
-server with Ctrl-C and run `khoros shell Mira`. The same rules apply when
-you play. Seeing the printer on the map does not let Mira use it from the
-library.
+Open the printed address. In **My view**, turn on **View → Live map** to
+watch the whole town. Select **Mira** to follow her at the library. To play
+another turn while watching the map, open a second terminal with the same
+`MIKROKHOROS_HOME` and run `khoros shell Mira`. Try `move east 2` to walk
+back to the market. You can see the printer from above, but Mira still
+has to walk over to use it. [Read about the map](docs/web-interface.md#watch-from-above-or-play-a-turn).
 
 These commands set up the town and play the walk. For the
 [recorded experiment](marketing/product-hunt/README.md), we also gave

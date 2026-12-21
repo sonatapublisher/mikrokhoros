@@ -850,6 +850,12 @@ value before use. These values are untrusted rendering hints and never authorize
 route, selector, object, or mutation. Per-view and per-entity scroll positions remain
 page-memory state and never enter local storage.
 
+Live map is an opt-in preference kept in memory for one open world. The client
+uses only the existing world read endpoint and checks the world and container
+before displaying an update. It drops cancelled and superseded results.
+Following a resident also checks the focused identity. A link cannot enable
+Live map. Neither view can trigger agent turns or provider calls.
+
 The server validates the exact printed loopback Host and the exact same-origin Origin
 for each request. `localhost`, a changed port, comma-joined Hosts, and forwarded-host
 aliases are rejected; forwarded headers never override the socket authority. No

@@ -1723,6 +1723,21 @@ the saved My-view container, camera, zoom, or roster order. Selecting My view re
 that saved state. Adding an agent is a separate exact-world action and never starts
 focus, follow, or provider processing.
 
+**View → Live map** enables read-only updates for My view in one tab and one
+World. The user chooses the camera. Selecting an agent temporarily hands
+camera control to Follow. Returning to My view resumes the live overview.
+An unopened World and a saved camera never enable polling on their own.
+The first successful read restores the camera for that World. A saved
+nested container may require another read. An explicit container takes
+precedence over the saved location.
+
+The client allows one live read at a time. It pins the World and container,
+rejects a mismatched response and leaves the last valid map visible. It waits
+at least 1.8 seconds between completed reads, longer for slow projections.
+It pauses for a hidden tab, a menu or an inspector. Switching Worlds or leaving
+World ends the live overview. A stale response cannot supersede a new camera,
+new selection or foreground request. Neither mode submits an action.
+
 World projects its grid, rulers and occupied cells from the same camera and
 cell size. Labels start visible and can be hidden from **View**. The map controls
 show a pointer or keyboard coordinate, counts from the current space projection

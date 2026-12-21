@@ -13,6 +13,15 @@ runtime and the capabilities available in the current source tree.
 - [See what happened at the market](marketing/product-hunt/README.md)
   when a player took Mira to the library.
 
+### Watch the whole map
+
+- Turn on **View → Live map** to see other residents move without following
+  one person. The view pauses in a hidden tab and waits longer when a world
+  takes time to read.
+- Opening the root address now restores the saved camera and keyboard cell
+  without reading the same space twice. An earlier selection can no longer
+  override a newer one when you switch quickly between residents.
+
 ### Marketplace and replay
 
 - A saved purchase now reopens with the same quoted or unquoted arguments
