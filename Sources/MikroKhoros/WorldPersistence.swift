@@ -36,7 +36,7 @@ private struct WorldPersistenceCodingKey: CodingKey {
   init?(intValue: Int) { return nil }
 }
 
-private func rejectUnknownWorldFields(
+func rejectUnknownWorldFields(
   _ decoder: Decoder,
   allowed: Set<String>,
   context: String
@@ -67,7 +67,7 @@ private func validateWorldEnvelopeText(
 /// This prevents a schema-9 event with a silently omitted reason/operation
 /// from being upgraded by the compatibility defaults and then accepted as a
 /// newly-authorized deployment.
-private func validateCurrentMaterializationEvidence(
+func validateCurrentMaterializationEvidence(
   _ value: JSONValue,
   context: String
 ) throws {
@@ -570,10 +570,26 @@ private func validateAgentEquipmentLineage(
     let sourceID = FirstPartyPackageCatalog.builtInSourceID(for: value.packageID)
     let canonicalHash = try FirstPartyPackageCatalog.contentHash(named: value.packageID)
     let lineage = value.lineage
+    let exactPackageIdentity: (version: String, hash: String)
+    if value.packageID == FirstPartyPackageID.messenger,
+      lineage.packageVersion == "1.0.0",
+      lineage.packageHash == (try FirstPartyPackageCatalog.legacyMessengerV1ContentHash())
+    {
+      // Existing schema-9 worlds can already contain exact Messenger 1.0
+      // equipment lineage. The Human Using 1.1 contract is a trusted runtime
+      // overlay; it must not rewrite the immutable retained artifact or make
+      // an otherwise valid agent unloadable.
+      exactPackageIdentity = (
+        version: "1.0.0",
+        hash: try FirstPartyPackageCatalog.legacyMessengerV1ContentHash()
+      )
+    } else {
+      exactPackageIdentity = (version: manifest.version, hash: canonicalHash)
+    }
     guard
       lineage.packageID == value.packageID,
-      lineage.packageVersion == manifest.version,
-      lineage.packageHash == canonicalHash,
+      lineage.packageVersion == exactPackageIdentity.version,
+      lineage.packageHash == exactPackageIdentity.hash,
       lineage.inventoryObjectID == sourceID,
       lineage.inventoryRevision > 0,
       InventoryIdentity.isValid(lineage.deploymentID),
@@ -2145,6 +2161,13 @@ public enum WorldEvent: Codable, Equatable, Sendable {
     priority: BroadcastPriority?,
     timestamp: Date
   )
+  case messengerThreadCreated(
+    messengerID: String,
+    threadID: String,
+    title: String,
+    contact: MessengerContact
+  )
+  case messengerMessageRecorded(messengerID: String, message: MessengerMessage)
   case messengerAcknowledged(messengerID: String, messageID: String)
   case humanInboxAcknowledged(agentID: String, messageID: String)
   case humanMessage(
@@ -2319,17 +2342,58 @@ public struct WorldDocument: Codable, Equatable, Sendable {
   public static let currentSchemaVersion = 9
 
   public var schemaVersion: Int
-  public var worldID: String
+  public var worldID: String {
+    willSet { if newValue != worldID { detachJournal() } }
+  }
   public var worldName: String
   public var templateApplications: [WorldTemplateApplicationRecord]
   public var agents: [WorldAgentRecord]
-  public var events: [WorldEvent]
   public var histories: [String: [AIConversationMessage]]
   public var providerContinuations: [String: AIProviderContinuation]
   public var credit: CreditServiceSnapshot?
-  public var operations: [WorldOperationEnvelope]
 
-  private enum CodingKeys: String, CodingKey, CaseIterable {
+  // The resident arrays contain structural events and the unsealed tail.
+  // Ordinary Swift callers still see the complete schema-9 arrays. Editing
+  // those arrays explicitly detaches the immutable storage representation.
+  var residentEvents: [WorldEvent]
+  var residentOperations: [WorldOperationEnvelope]
+  var journal: WorldJournal?
+  // Public edits can materialize a new history. Keep its base revision
+  // separate from the layout so even a replacement that fits in a plain
+  // document must compare the original head before overwriting its source.
+  var detachedHead: (url: URL, digest: String)?
+
+  public var events: [WorldEvent] {
+    get { expandedEvents() }
+    _modify {
+      detachJournal()
+      yield &residentEvents
+    }
+  }
+
+  public var operations: [WorldOperationEnvelope] {
+    get { expandedOperations() }
+    _modify {
+      detachJournal()
+      yield &residentOperations
+    }
+  }
+
+  public var eventCount: Int { residentEvents.count + (journal?.packedEventCount ?? 0) }
+  public var operationCount: Int {
+    residentOperations.count + (journal?.packedOperationCount ?? 0)
+  }
+
+  public static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.schemaVersion == rhs.schemaVersion && lhs.worldID == rhs.worldID
+      && lhs.worldName == rhs.worldName && lhs.templateApplications == rhs.templateApplications
+      && lhs.agents == rhs.agents && lhs.histories == rhs.histories
+      && lhs.providerContinuations == rhs.providerContinuations && lhs.credit == rhs.credit
+      && lhs.eventCount == rhs.eventCount && lhs.operationCount == rhs.operationCount
+      && lhs.hasSameHistory(as: rhs)
+  }
+
+  enum CodingKeys: String, CodingKey, CaseIterable {
     case schemaVersion, worldID, worldName, templateApplications
     case agents, events, histories, providerContinuations, credit, operations
   }
@@ -2366,11 +2430,11 @@ public struct WorldDocument: Codable, Equatable, Sendable {
       )
       return record.withEquipmentLineage(lineage)
     }
-    self.events = events
+    self.residentEvents = events
     self.histories = histories
     self.providerContinuations = providerContinuations
     self.credit = credit
-    self.operations = operations
+    self.residentOperations = operations
   }
 
   public init(from decoder: Decoder) throws {
@@ -2476,7 +2540,7 @@ public struct WorldDocument: Codable, Equatable, Sendable {
     // deterministic `.legacyMigration` reason before the document becomes a
     // current schema-9 value.  This keeps old concrete IDs/state intact while
     // making the migration visible to replay and future validation.
-    events =
+    residentEvents =
       storedVersion < Self.currentSchemaVersion
       ? decodedEvents.map(legacyMigrationEvent)
       : decodedEvents
@@ -2492,10 +2556,40 @@ public struct WorldDocument: Codable, Equatable, Sendable {
         forKey: .providerContinuations
       )
     credit = try container.decodeIfPresent(CreditServiceSnapshot.self, forKey: .credit)
-    operations = try container.decode([WorldOperationEnvelope].self, forKey: .operations)
+    residentOperations = try container.decode([WorldOperationEnvelope].self, forKey: .operations)
   }
 
   public func encode(to encoder: Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    try encodeFields { key, value in
+      try container.encode(value, forKey: key)
+    }
+  }
+
+  /// Storage and ordinary Codable share the exact same fields and validation.
+  /// Only the storage path slices the journal before allocating the next part.
+  func encodedForStorage(maximumBytes: Int) throws -> Data {
+    var json = try BoundedWorldJSON(maximumBytes: maximumBytes)
+    if journal != nil {
+      try forEachExportChunk { try json.chunk($0) }
+      return try json.finish()
+    }
+    try encodeFields { key, value in
+      try json.key(key.rawValue)
+      switch key {
+      case .events: try json.array(events)
+      case .operations: try json.array(operations)
+      case .agents: try json.array(agents)
+      case .templateApplications: try json.array(templateApplications)
+      default: try json.value(value)
+      }
+    }
+    return try json.finish()
+  }
+
+  func encodeFields(
+    expandJournal: Bool = true, _ field: (CodingKeys, any Encodable) throws -> Void
+  ) throws {
     guard schemaVersion == Self.currentSchemaVersion else {
       throw MikroKhorosError.persistence(
         "unsupported world schema version found \(schemaVersion); required \(Self.currentSchemaVersion)"
@@ -2506,17 +2600,17 @@ public struct WorldDocument: Codable, Equatable, Sendable {
         "schema-9 world document cannot omit visible agent equipment lineage"
       )
     }
-    var container = encoder.container(keyedBy: CodingKeys.self)
-    try container.encode(schemaVersion, forKey: .schemaVersion)
-    try container.encode(worldID, forKey: .worldID)
-    try container.encode(worldName, forKey: .worldName)
-    try container.encode(templateApplications, forKey: .templateApplications)
-    try container.encode(agents, forKey: .agents)
-    try container.encode(events, forKey: .events)
-    try container.encode(histories, forKey: .histories)
-    try container.encode(providerContinuations, forKey: .providerContinuations)
-    try container.encodeIfPresent(credit, forKey: .credit)
-    try container.encode(operations, forKey: .operations)
+    // Stable lexical order, also used by the compact on-disk writer.
+    try field(.agents, agents)
+    if let credit { try field(.credit, credit) }
+    try field(.events, expandJournal ? events : [])
+    try field(.histories, histories)
+    try field(.operations, expandJournal ? operations : [])
+    try field(.providerContinuations, providerContinuations)
+    try field(.schemaVersion, schemaVersion)
+    try field(.templateApplications, templateApplications)
+    try field(.worldID, worldID)
+    try field(.worldName, worldName)
   }
 }
 
@@ -2593,10 +2687,14 @@ public final class WorldRuntime {
   /// notice after it lets replay validate the post-purchase stock exactly.
   private var pendingRestockNotifications: [RestockNotification] = []
   public private(set) var restockRules: [String: RestockRule] = [:]
-  public private(set) var activity: [ActivityRecord] = []
+  private var activityWindow = WorldActivityWindow()
+  public var activity: [ActivityRecord] { activityWindow.ordered }
+  private var operationIndex = WorldOperationIndex()
+  // Includes invocation identities consumed by the sealed operations.
+  private var archivedOperations = Set<String>()
   private var sessions: [String: AgentSession] = [:]
   private let productRoot: URL
-  private let entropy: WorldEntropy
+  private var entropy: WorldEntropy
   private let inventoryReferenceOwner: String
   /// Operation envelopes are persisted in both the ordered event journal and
   /// the compact operation index. This set is replay-local state; it is never
@@ -2657,7 +2755,10 @@ public final class WorldRuntime {
         "world names must be a non-empty single line of at most 128 characters"
       )
     }
-    guard document.agents.count <= 10_000, document.events.count <= 1_000_000 else {
+    guard document.agents.count <= 10_000,
+      document.residentEvents.count <= WorldJournal.maximumResidentEvents,
+      document.eventCount <= WorldJournal.maximumEvents
+    else {
       throw MikroKhorosError.persistence("world exceeds the supported record limits")
     }
     let agentIDs = document.agents.map(\.id)
@@ -2707,6 +2808,7 @@ public final class WorldRuntime {
     self.inventoryReferenceOwner = InventoryIdentity.make()
     self.document = document
     self.configuration = configuration
+    self.operationIndex = try WorldOperationIndex(document.residentOperations)
     self.inventory = inventory
     self.retainInventoryReferencesEnabled = retainInventoryReferences
     let world = try createWorld(name: document.worldName, hash: document.worldID)
@@ -2854,17 +2956,11 @@ public final class WorldRuntime {
     }
     harness.setWorldReplayMode(true)
     try validatePersistedAgentActionBindings()
-    for (index, event) in document.events.enumerated() {
-      replayEventIndex = index
-      do { try replay(event) } catch {
-        throw MikroKhorosError.persistence(
-          "world event \(index + 1) could not be replayed: \(safeReason(error))"
-        )
-      }
-    }
+    try replayJournal()
     replayEventIndex = nil
     harness.setWorldReplayMode(false)
     try validatePersistedOperationJournal(expectedCredit: persistedCredit)
+    replayedOperationEnvelopes.removeAll()
     // Restock events are replayed before a later source-cleanup event in the
     // journal.  Validate the complete source binding after the journal has
     // finished instead of allowing a future cleanup record to act as a
@@ -2881,7 +2977,7 @@ public final class WorldRuntime {
     }
     harness.setObjectStateChangeHandler { [weak self] object in
       guard let self, let stateful = object as? RuntimeAdapterObject else { return }
-      self.document.events.append(
+      self.document.residentEvents.append(
         .objectStateChanged(
           objectID: object.hash,
           adapterID: stateful.runtimeAdapterID,
@@ -2893,7 +2989,7 @@ public final class WorldRuntime {
       )
     }
     harness.setExternalEffectHandler { [weak self] id, object, operation, result, timestamp in
-      self?.document.events.append(
+      self?.document.residentEvents.append(
         .externalEffectReceipt(
           id: id,
           objectID: object.hash,
@@ -2904,8 +3000,15 @@ public final class WorldRuntime {
       )
     }
     harness.setHumanMessageHandler { [weak self] agent, message in
-      guard let self, !self.harness.isAgentActionOperationActive else { return }
-      self.document.events.append(
+      guard let self else { return }
+      // Harness creates the source transcript before invoking this callback.
+      // Bind that live thread to the exact Agent contact at the persistence
+      // boundary, matching the legacy replay path below. Without this, an
+      // Agent -> human message is invisible to a live Contacts -> Threads
+      // projection until the world is reloaded.
+      try self.bindHumanMessageThread(agent, message: message)
+      guard !self.harness.isAgentActionOperationActive else { return }
+      self.document.residentEvents.append(
         .humanMessage(
           agentID: agent.hash,
           id: message.id,
@@ -2920,7 +3023,7 @@ public final class WorldRuntime {
     }
     harness.setNestedInvocationHandler {
       [weak self] identity, source, target, function, result in
-      self?.document.events.append(
+      self?.document.residentEvents.append(
         .nestedInvocationReceipt(
           rootInvocationID: identity.rootInvocationID,
           currentInvocationID: identity.currentInvocationID,
@@ -2945,6 +3048,30 @@ public final class WorldRuntime {
     releaseInventoryReferences()
   }
 
+  /// A long-lived writer adopts the new page list before returning to its
+  /// transaction. runLoaded restores both indexes from the prior document
+  /// if the final product commit fails.
+  package func persistForTransaction(to url: URL) throws {
+    let mounted = try WorldStore.persist(
+      document, to: url, maximumBytes: configuration.runtime.maximumWorldBytes)
+    guard let next = mounted.journal else { return }
+    let prior = document.journal
+    let extended =
+      prior.map {
+        !$0.needsReseal && $0.url == next.url && !$0.pages.isEmpty
+          && next.pages.starts(with: $0.pages)
+      } ?? false
+    if !extended { archivedOperations.removeAll(keepingCapacity: true) }
+    let first = extended ? (prior?.runs.count ?? 0) : 0
+    for run in next.runs.dropFirst(first) {
+      try run.reserveIdentities(in: &archivedOperations)
+    }
+    if !extended || next.packedOperationCount != prior?.packedOperationCount {
+      operationIndex = try WorldOperationIndex(mounted.residentOperations)
+    }
+    document = mounted
+  }
+
   /// Rebuilds the in-memory aggregate from the last committed document after
   /// a failed cross-file management transaction.  Restoring only the JSON
   /// files (or only Inventory) leaves the live Harness graph ahead of disk;
@@ -2952,11 +3079,7 @@ public final class WorldRuntime {
   /// rebuilt runtime replays the exact prior journal, while the existing
   /// CreditService is restored in place so its signing capability is not
   /// downgraded to verify-only mode.
-  // Internal so the legacy template compatibility service can use the same
-  // in-memory recovery boundary as the newer application transaction paths.
-  // The method deliberately remains non-public: callers must not replace a
-  // live runtime outside an application-owned recovery operation.
-  func restoreRuntimeState(
+  package func restoreRuntimeState(
     from priorDocument: WorldDocument,
     creditSnapshot: CreditServiceSnapshot
   ) throws {
@@ -2976,6 +3099,9 @@ public final class WorldRuntime {
 
     self.document = document
     self.harness = rebuilt.harness
+    // The replacement harness captures this exact tape in its identity
+    // and date providers. A retry must record from the same instance.
+    self.entropy = rebuilt.entropy
     self.creditService = existingCreditService
     try self.harness.setCreditService(existingCreditService, registerMissingWallets: false)
     self.listeners = rebuilt.listeners
@@ -2983,7 +3109,9 @@ public final class WorldRuntime {
     self.restockNotifications = rebuilt.restockNotifications
     self.pendingRestockNotifications = rebuilt.pendingRestockNotifications
     self.restockRules = rebuilt.restockRules
-    self.activity = rebuilt.activity
+    self.activityWindow = rebuilt.activityWindow
+    self.operationIndex = rebuilt.operationIndex
+    self.archivedOperations = rebuilt.archivedOperations
     self.sessions = rebuilt.sessions
     self.replayedOperationEnvelopes = rebuilt.replayedOperationEnvelopes
     self.preappliedReplayOperationEnvelopes = rebuilt.preappliedReplayOperationEnvelopes
@@ -3010,7 +3138,7 @@ public final class WorldRuntime {
     }
     harness.setObjectStateChangeHandler { [weak self] object in
       guard let self, let stateful = object as? RuntimeAdapterObject else { return }
-      self.document.events.append(
+      self.document.residentEvents.append(
         .objectStateChanged(
           objectID: object.hash,
           adapterID: stateful.runtimeAdapterID,
@@ -3022,7 +3150,7 @@ public final class WorldRuntime {
       )
     }
     harness.setExternalEffectHandler { [weak self] id, object, operation, result, timestamp in
-      self?.document.events.append(
+      self?.document.residentEvents.append(
         .externalEffectReceipt(
           id: id,
           objectID: object.hash,
@@ -3033,8 +3161,12 @@ public final class WorldRuntime {
       )
     }
     harness.setHumanMessageHandler { [weak self] agent, message in
-      guard let self, !self.harness.isAgentActionOperationActive else { return }
-      self.document.events.append(
+      guard let self else { return }
+      // Keep the replacement Harness used by transaction rollback subject to
+      // the same exact-contact invariant as the initial runtime.
+      try self.bindHumanMessageThread(agent, message: message)
+      guard !self.harness.isAgentActionOperationActive else { return }
+      self.document.residentEvents.append(
         .humanMessage(
           agentID: agent.hash,
           id: message.id,
@@ -3049,7 +3181,7 @@ public final class WorldRuntime {
     }
     harness.setNestedInvocationHandler {
       [weak self] identity, source, target, function, result in
-      self?.document.events.append(
+      self?.document.residentEvents.append(
         .nestedInvocationReceipt(
           rootInvocationID: identity.rootInvocationID,
           currentInvocationID: identity.currentInvocationID,
@@ -3065,6 +3197,25 @@ public final class WorldRuntime {
     harness.setInventoryRestockHandler { [weak self] item, merchant in
       try self?.prepareAutomaticRestock(for: item, merchant: merchant)
     }
+  }
+
+  /// Makes a live Agent -> human source transcript address the exact Agent
+  /// contact. The low-level Harness remains usable without a WorldRuntime,
+  /// so this invariant belongs here, alongside the durable `.humanMessage`
+  /// event that replay uses to reconstruct the contact.
+  private func bindHumanMessageThread(
+    _ agent: Agent,
+    message: MessengerMessage
+  ) throws {
+    let messenger = try harness.messenger(for: agent)
+    let title =
+      messenger.threads.first(where: { $0.id == message.threadID })?.title
+      ?? (message.threadID == "#1" ? "Messages" : "Human funding requests")
+    _ = try messenger.ensureThread(
+      id: message.threadID,
+      title: title,
+      contact: .agent(agent.hash)
+    )
   }
 
   @discardableResult
@@ -3252,7 +3403,7 @@ public final class WorldRuntime {
   public func setMaximumActionsPerResponse(_ value: Int, for agent: Agent) throws {
     _ = try record(for: agent)
     try harness.setMaximumActionsPerResponse(value, for: agent)
-    document.events.append(
+    document.residentEvents.append(
       .configureAgent(
         agentID: agent.hash,
         maximumActionsPerResponse: value
@@ -3275,7 +3426,7 @@ public final class WorldRuntime {
         hash: record.genesis.eye
       )
     let placement = try harness.addAgent(agent, at: coordinate, autoAdapt: autoAdapt, eye: eye)
-    document.events.append(
+    document.residentEvents.append(
       .addAgent(agentID: agent.hash, coordinate: coordinate, autoAdapt: autoAdapt)
     )
     try announceThroughAthena(
@@ -3289,7 +3440,7 @@ public final class WorldRuntime {
     try harness.removeAgentFromWorld(agent)
     sessions[agent.hash]?.invalidateProviderContinuation()
     document.providerContinuations.removeValue(forKey: agent.hash)
-    document.events.append(.removeAgent(agentID: agent.hash))
+    document.residentEvents.append(.removeAgent(agentID: agent.hash))
     try announceThroughAthena("\(name) left the world.")
   }
 
@@ -3305,7 +3456,7 @@ public final class WorldRuntime {
       )
     )
     document.providerContinuations.removeValue(forKey: agent.hash)
-    document.events.append(.attachProfile(agentID: agent.hash, profile: profile))
+    document.residentEvents.append(.attachProfile(agentID: agent.hash, profile: profile))
   }
 
   public func detachProfile(from agent: Agent) throws {
@@ -3321,16 +3472,24 @@ public final class WorldRuntime {
       )
     )
     document.providerContinuations.removeValue(forKey: agent.hash)
-    document.events.append(.detachProfile(agentID: agent.hash))
+    document.residentEvents.append(.detachProfile(agentID: agent.hash))
   }
 
   @discardableResult
   public func run(_ response: String, for agent: Agent) throws -> AgentTurn {
+    try runTurn(response, for: agent, observe: true)
+  }
+
+  package func runExperimentTurn(_ response: String, for agent: Agent) throws -> AgentTurnStatus {
+    try runTurn(response, for: agent, observe: false).status
+  }
+
+  private func runTurn(_ response: String, for agent: Agent, observe: Bool) throws -> AgentTurn {
     let session = try session(for: agent)
     let previousChain = creditService.chain
     entropy.beginRecording()
     let operationID = harness.nextRuntimeIdentity()
-    let turn = session.run(response, operationID: operationID)
+    let turn = session.runTurn(response, operationID: operationID, observe: observe)
     let generated = entropy.finishRecording()
     let activities = actionActivity(
       operationID: operationID,
@@ -3345,7 +3504,7 @@ public final class WorldRuntime {
     let actionIndexes = actionPairs.map(\.index)
     let drained = turn.events.contains { if case .broadcast = $0 { true } else { false } }
     if !commands.isEmpty || drained {
-      document.events.append(
+      document.residentEvents.append(
         .actions(
           operationID: operationID,
           agentID: agent.hash,
@@ -3380,7 +3539,28 @@ public final class WorldRuntime {
     timestamp: Date = Date()
   ) throws -> MessengerMessage {
     let messenger = try harness.messenger(for: agent)
-    _ = try messenger.ensureThread(id: threadID, title: threadID == "#1" ? "Messages" : threadID)
+    let contact = MessengerContact.agent(agent.hash)
+    if !messenger.threads.contains(where: { $0.id == threadID }) {
+      _ = try messenger.ensureThread(
+        id: threadID,
+        title: threadID == "#1" ? "Messages" : threadID,
+        contact: contact
+      )
+      document.residentEvents.append(
+        .messengerThreadCreated(
+          messengerID: messenger.hash,
+          threadID: threadID,
+          title: threadID == "#1" ? "Messages" : threadID,
+          contact: contact
+        )
+      )
+    } else {
+      _ = try messenger.ensureThread(
+        id: threadID,
+        title: threadID,
+        contact: contact
+      )
+    }
     let id = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
     let message = try harness.deliverMessage(
       to: messenger,
@@ -3392,7 +3572,7 @@ public final class WorldRuntime {
       priority: priority,
       timestamp: timestamp
     )
-    document.events.append(
+    document.residentEvents.append(
       .message(
         messengerID: messenger.hash,
         id: id,
@@ -3405,6 +3585,141 @@ public final class WorldRuntime {
       )
     )
     return message
+  }
+
+  func messengerConversationStore(
+    using openedMessenger: MessengerObject,
+    contact: MessengerContact
+  ) throws -> MessengerObject {
+    guard harness.findObject(openedMessenger.hash) === openedMessenger,
+      openedMessenger.lineage?.packageID == FirstPartyPackageID.messenger
+    else {
+      throw MikroKhorosError.runtime(
+        "object.human_using_object_mismatch",
+        "the opened Messenger is not the exact registered world object"
+      )
+    }
+    switch contact.kind {
+    case .agent:
+      return try harness.messenger(for: harness.resolveAgent(contact.id))
+    case .object:
+      let target = try exactPinnableWorldUsingObject(contact.id)
+      guard target !== harness.world else {
+        throw MikroKhorosError.runtime(
+          "object.human_using_contact_invalid",
+          "WorldSpace is not a Messenger contact"
+        )
+      }
+      return openedMessenger
+    }
+  }
+
+  @discardableResult
+  func createMessengerThread(
+    using openedMessenger: MessengerObject,
+    contact: MessengerContact,
+    title: String
+  ) throws -> MessengerThread {
+    let store = try messengerConversationStore(using: openedMessenger, contact: contact)
+    let thread = try store.createThread(title: title, contact: contact)
+    document.residentEvents.append(
+      .messengerThreadCreated(
+        messengerID: store.hash,
+        threadID: thread.id,
+        title: thread.title,
+        contact: contact
+      )
+    )
+    return thread
+  }
+
+  @discardableResult
+  func sendHumanMessengerMessage(
+    using openedMessenger: MessengerObject,
+    contact: MessengerContact,
+    threadID: String,
+    body: String,
+    priority: BroadcastPriority?
+  ) throws -> MessengerMessage {
+    let store = try messengerConversationStore(using: openedMessenger, contact: contact)
+    guard
+      store.threads.contains(where: {
+        $0.id == threadID && $0.contact == contact && $0.id != "#athena"
+      })
+    else {
+      throw MikroKhorosError.runtime(
+        "object.human_using_thread_not_found",
+        "the selected conversation does not belong to this contact"
+      )
+    }
+    switch contact.kind {
+    case .agent:
+      return try sendMessage(
+        to: harness.resolveAgent(contact.id),
+        body: body,
+        sender: "human",
+        threadID: threadID,
+        priority: priority
+      )
+    case .object:
+      let message = MessengerMessage(
+        threadID: threadID,
+        sender: "human",
+        body: body,
+        priority: priority,
+        isRead: true
+      )
+      _ = try store.recordPersisted(message)
+      document.residentEvents.append(
+        .messengerMessageRecorded(messengerID: store.hash, message: message)
+      )
+      return message
+    }
+  }
+
+  func acknowledgeMessengerMessage(
+    _ messenger: MessengerObject,
+    messageID: String,
+    contact: MessengerContact
+  ) throws -> Bool {
+    guard harness.findObject(messenger.hash) === messenger else {
+      throw MikroKhorosError.runtime(
+        "object.unavailable",
+        "the selected Messenger is unavailable"
+      )
+    }
+    guard let message = messenger.messages.first(where: { $0.id == messageID }),
+      let thread = messenger.threads.first(where: { $0.id == message.threadID }),
+      thread.id != "#athena",
+      thread.contact == contact
+    else {
+      throw MikroKhorosError.runtime(
+        "object.human_using_message_not_found",
+        "the selected message does not belong to this contact"
+      )
+    }
+    if contact.kind == .object {
+      guard message.isRead else {
+        throw MikroKhorosError.persistence(
+          "an object-addressed human transcript cannot become an unread broadcast"
+        )
+      }
+      return false
+    }
+    let owner = try nativeMessengerAgent(messenger)
+    guard contact == .agent(owner.hash) else {
+      throw MikroKhorosError.runtime(
+        "object.human_using_message_not_found",
+        "the selected message is not stored by the exact Agent Messenger"
+      )
+    }
+    let changed = messenger.acknowledge(eventID: messageID)
+    if changed {
+      document.residentEvents.append(
+        .messengerAcknowledged(messengerID: messenger.hash, messageID: messageID)
+      )
+    }
+    return changed
   }
 
   public func deposit(_ amount: CreditAmount, to wallet: WalletObject) throws {
@@ -3537,7 +3852,7 @@ public final class WorldRuntime {
     )
     let coordinate = harness.nearestAvailableCoordinate(in: space, around: .origin)
     try harness.place(objective, at: coordinate, in: space)
-    document.events.append(
+    document.residentEvents.append(
       .objectivePostedAt(
         boardID: board.hash,
         id: objective.hash,
@@ -3570,15 +3885,13 @@ public final class WorldRuntime {
       ]
     )
     try envelope.validateForPersistence()
-    guard
-      !document.operations.contains(where: {
-        $0.operationID == envelope.operationID && $0.actionIndex == envelope.actionIndex
-      })
+    guard !archivedOperations.contains(envelope.operationID),
+      operationIndex.insert(envelope, at: document.residentOperations.count)
     else {
       throw MikroKhorosError.persistence("receipt operation identity is already persisted")
     }
-    document.operations.append(envelope)
-    document.events.append(.operationEnvelope(envelope))
+    document.residentOperations.append(envelope)
+    document.residentEvents.append(.operationEnvelope(envelope))
   }
 
   /// Persist a human acknowledgement of one exact Objective Board event.
@@ -3603,7 +3916,7 @@ public final class WorldRuntime {
       eventID: eventID
     )
     guard
-      !document.events.contains(where: { event in
+      !document.residentEvents.contains(where: { event in
         if case .objectiveAcknowledged(let boardID, let objectiveID, let acknowledgedID) = event {
           return ObjectiveAcknowledgementKey(
             boardID: boardID,
@@ -3616,7 +3929,7 @@ public final class WorldRuntime {
     else {
       return false
     }
-    document.events.append(
+    document.residentEvents.append(
       .objectiveAcknowledged(
         boardID: board.hash,
         objectiveID: objective.hash,
@@ -3678,7 +3991,7 @@ public final class WorldRuntime {
     )
     let coordinate = harness.nearestAvailableCoordinate(in: space, around: .origin)
     try harness.place(documentObject, at: coordinate, in: space)
-    document.events.append(
+    document.residentEvents.append(
       .libraryDocumentAddedTo(
         libraryID: library.hash,
         id: documentObject.hash,
@@ -3752,7 +4065,7 @@ public final class WorldRuntime {
         in: prepared.space
       )
       let record = prepared.record
-      document.events.append(.objectDeployed(record: record))
+      document.residentEvents.append(.objectDeployed(record: record))
       retainActiveInventoryReferences()
       return record
     } catch {
@@ -3904,7 +4217,7 @@ public final class WorldRuntime {
         deployments: newDeployments,
         repairedAt: harness.runtimeDate()
       )
-      document.events.append(.worldTemplateComponentsRepaired(record: repair))
+      document.residentEvents.append(.worldTemplateComponentsRepaired(record: repair))
       application = WorldTemplateApplicationRecord(
         id: existingApplication.id,
         templateID: existingApplication.templateID,
@@ -3927,7 +4240,7 @@ public final class WorldRuntime {
         appliedAt: harness.runtimeDate()
       )
       document.templateApplications.append(application)
-      document.events.append(.worldTemplateApplied(record: application))
+      document.residentEvents.append(.worldTemplateApplied(record: application))
     }
     retainActiveInventoryReferences()
     if !newDeployments.isEmpty, !harness.activeAgents.isEmpty {
@@ -4136,7 +4449,7 @@ public final class WorldRuntime {
       )
     }
 
-    for event in document.events {
+    for event in document.residentEvents {
       switch event {
       case .objectDeployed(let deployment):
         try registerDeployment(deployment)
@@ -4528,7 +4841,7 @@ public final class WorldRuntime {
       }
     }
 
-    for event in document.events {
+    for event in document.residentEvents {
       switch event {
       case .worldTemplateApplied(let record):
         guard let stored = storedApplications[record.id],
@@ -4671,6 +4984,9 @@ public final class WorldRuntime {
                 named: String(packageName)
               ),
               source.packageHash == expectedPackageHash
+                || PublishedFacility.matches(
+                  id: source.packageID, version: source.packageVersion, hash: source.packageHash
+                )
             else {
               return false
             }
@@ -4953,6 +5269,7 @@ public final class WorldRuntime {
   ) throws -> JSONValue {
     try productLock.validate(protecting: productRoot)
     let resolved = try resolveWorldManagementAction(objectID: objectID, actionID: actionID)
+    if resolved.action.mutating { try inventory?.requireWritable() }
     guard resolved.action.mutating else {
       return try runWorldManagementAction(
         objectID: objectID,
@@ -5346,6 +5663,20 @@ public final class WorldRuntime {
     for object: MikroObject,
     retainedPackage: InstalledObjectPackage
   ) throws -> ObjectManagementInterface {
+    if retainedPackage.manifest.id == FirstPartyPackageID.messenger,
+      let lineage = object.lineage,
+      lineage.packageID == FirstPartyPackageID.messenger,
+      lineage.packageHash == retainedPackage.contentHash
+    {
+      // Both the current 1.1 artifact and the one exact trusted 1.0 artifact
+      // use the current contact-scoped Human Using surface. Runtime adapter
+      // validation still receives the retained bytes, so this cannot turn an
+      // arbitrary same-id package into a Messenger.
+      try FirstPartyObjectRuntimeAdapter().validate(manifest: retainedPackage.manifest)
+      return try FirstPartyPackageCatalog.manifest(
+        named: FirstPartyPackageID.messenger
+      ).management
+    }
     guard retainedPackage.manifest.id == FirstPartyPackageID.marketplace,
       let lineage = object.lineage,
       lineage.packageID == FirstPartyPackageID.marketplace,
@@ -5421,7 +5752,7 @@ public final class WorldRuntime {
     let previousChain = creditService.chain
     try harness.moveObject(object, to: actual, in: space)
     let revision = object.advanceInstanceRevision()
-    document.events.append(
+    document.residentEvents.append(
       .objectMoved(
         objectID: object.hash,
         destinationObjectID: destination.hash,
@@ -5716,7 +6047,7 @@ public final class WorldRuntime {
     for index in document.templateApplications.indices {
       document.templateApplications[index].markInactive(rootObjectIDs: deletedRootIDs)
     }
-    document.events.append(.objectsDeleted(objectIDs: preview.rootObjectIDs))
+    document.residentEvents.append(.objectsDeleted(objectIDs: preview.rootObjectIDs))
     retainActiveInventoryReferences()
     return preview
   }
@@ -6448,7 +6779,7 @@ public final class WorldRuntime {
           "new Inventory Using cleanup events require explicit move identity"
         )
       }
-      document.events.append(.inventoryUsingDataRemoved(record: record))
+      document.residentEvents.append(.inventoryUsingDataRemoved(record: record))
     }
     if !record.isLegacyEncoding {
       appliedInventoryUsingCleanupIDs.insert(record.cleanupID)
@@ -6465,7 +6796,7 @@ public final class WorldRuntime {
       )
     }
     if enabled { listeners.insert(object.hash) } else { listeners.remove(object.hash) }
-    document.events.append(.listenerChanged(objectID: object.hash, enabled: enabled))
+    document.residentEvents.append(.listenerChanged(objectID: object.hash, enabled: enabled))
   }
 
   public func resolveReport(_ query: String) throws -> ObjectReport {
@@ -6546,7 +6877,7 @@ public final class WorldRuntime {
       merchant: merchant
     )
     restockRules[rule.id] = rule
-    document.events.append(.restockRuleCreated(rule: rule))
+    document.residentEvents.append(.restockRuleCreated(rule: rule))
     persistRestockNotification(exhaustionNotification)
     retainActiveInventoryReferences()
     return rule
@@ -6605,7 +6936,7 @@ public final class WorldRuntime {
       merchant: merchant
     )
     restockRules[rule.id] = rule
-    document.events.append(.restockRuleUpdated(rule: rule))
+    document.residentEvents.append(.restockRuleUpdated(rule: rule))
     persistRestockNotification(exhaustionNotification)
     retainActiveInventoryReferences()
     return rule
@@ -6666,7 +6997,7 @@ public final class WorldRuntime {
       rule.exhaustionNotified = false
     }
     restockRules[rule.id] = rule
-    document.events.append(.restockRuleUpdated(rule: rule))
+    document.residentEvents.append(.restockRuleUpdated(rule: rule))
     persistRestockNotification(pendingRestockNotification)
     retainActiveInventoryReferences()
     return rule
@@ -6675,7 +7006,7 @@ public final class WorldRuntime {
   public func deleteRestockRule(_ query: String) throws {
     let rule = try resolveRestockRule(query)
     restockRules.removeValue(forKey: rule.id)
-    document.events.append(.restockRuleDeleted(ruleID: rule.id))
+    document.residentEvents.append(.restockRuleDeleted(ruleID: rule.id))
   }
 
   private func validateRestockPrice(_ price: Decimal) throws {
@@ -7038,7 +7369,7 @@ public final class WorldRuntime {
         "restock deployment targets a different merchant shop"
       )
     }
-    let startingEventCount = document.events.count
+    let startingEventCount = document.residentEvents.count
     let startingCreatedObjects = rule.createdObjects
     var placed: [MikroObject] = []
     do {
@@ -7046,7 +7377,7 @@ public final class WorldRuntime {
         try harness.place(stock.object, at: stock.record.actualCoordinate, in: space)
         placed.append(stock.object)
         try merchant.addPrice(rule.price, for: stock.record.snapshot.objectID)
-        document.events.append(.objectDeployed(record: stock.record))
+        document.residentEvents.append(.objectDeployed(record: stock.record))
         rule.createdObjects.append(
           RestockStockRecord(objectID: stock.record.snapshot.objectID, price: rule.price)
         )
@@ -7068,8 +7399,8 @@ public final class WorldRuntime {
         }
       }
       rule.createdObjects = startingCreatedObjects
-      if document.events.count > startingEventCount {
-        document.events.removeLast(document.events.count - startingEventCount)
+      if document.residentEvents.count > startingEventCount {
+        document.residentEvents.removeLast(document.residentEvents.count - startingEventCount)
       }
       guard rollbackFailures.isEmpty else {
         throw MikroKhorosError.runtime(
@@ -7178,9 +7509,17 @@ public final class WorldRuntime {
         restockNotifications.count - configuration.runtime.maximumRetainedReports
       )
     }
-    document.events.append(
+    document.residentEvents.append(
       .restockNotificationDelivered(notification: notification)
     )
+  }
+
+  /// A non-consuming provider input for a lock-confined world snapshot.
+  package func pendingInvocation(for agent: Agent) throws -> AICompletionInvocation? {
+    let session = try session(for: agent)
+    guard !agent.pendingBroadcasts.isEmpty else { return nil }
+    try prepareProviderWorkingDirectory(for: agent, session: session)
+    return try session.pendingInvocation()
   }
 
   public func handlePendingRequest(
@@ -7253,7 +7592,7 @@ public final class WorldRuntime {
       }
       : []
     if !commands.isEmpty || accepted {
-      document.events.append(
+      document.residentEvents.append(
         .actions(
           operationID: operationID,
           agentID: agent.hash,
@@ -7506,7 +7845,11 @@ public final class WorldRuntime {
       guard let record = document.agents.first(where: { $0.id == agent.hash }),
         let messenger = harness.findObject(record.genesis.messenger) as? MessengerObject
       else { continue }
-      _ = try messenger.ensureThread(id: "#athena", title: "Athena")
+      _ = try messenger.ensureThread(
+        id: "#athena",
+        title: "Athena",
+        contact: .object(athena.hash)
+      )
       let messageID = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
       _ = try harness.deliverMessage(
         to: messenger,
@@ -7526,7 +7869,8 @@ public final class WorldRuntime {
       )
     }
     if !deliveries.isEmpty {
-      document.events.append(.athenaNoticeFrom(athenaID: athena.hash, deliveries: deliveries))
+      document.residentEvents.append(
+        .athenaNoticeFrom(athenaID: athena.hash, deliveries: deliveries))
     }
   }
 
@@ -7857,7 +8201,7 @@ public final class WorldRuntime {
       // append all deployment records as one durable batch only after the
       // payment and claim have committed.
       for stock in prepared {
-        self.document.events.append(.objectDeployed(record: stock.record))
+        self.document.residentEvents.append(.objectDeployed(record: stock.record))
         rule.createdObjects.append(
           RestockStockRecord(objectID: stock.record.snapshot.objectID, price: rule.price)
         )
@@ -7868,7 +8212,7 @@ public final class WorldRuntime {
         merchant: merchant
       )
       self.restockRules[rule.id] = rule
-      self.document.events.append(.restockRuleUpdated(rule: rule))
+      self.document.residentEvents.append(.restockRuleUpdated(rule: rule))
       self.persistRestockNotification(exhaustionNotification)
     }
   }
@@ -8204,12 +8548,9 @@ public final class WorldRuntime {
     if reports.count > configuration.runtime.maximumRetainedReports {
       reports.removeFirst(reports.count - configuration.runtime.maximumRetainedReports)
     }
-    document.events.append(.objectReportDelivered(report: report))
+    document.residentEvents.append(.objectReportDelivered(report: report))
     let retainedIDs = Set(reports.map(\.id))
-    document.events.removeAll { event in
-      guard case .objectReportDelivered(let stored) = event else { return false }
-      return !retainedIDs.contains(stored.id)
-    }
+    document.pruneReports(keeping: retainedIDs)
   }
 
   private func replayObjective(
@@ -8306,13 +8647,48 @@ public final class WorldRuntime {
     try harness.place(documentObject, at: coordinate, in: space)
   }
 
-  private func replayAthenaNotice(_ deliveries: [AthenaNoticeDelivery]) throws {
+  private func replayAthenaNotice(
+    athenaID: String,
+    deliveries: [AthenaNoticeDelivery]
+  ) throws {
+    let expectedMessengerIDs = try Set(
+      harness.activeAgents.map { agent in
+        try harness.messenger(for: agent).hash
+      }
+    )
+    let deliveredMessengerIDs = deliveries.map(\.messengerID)
+    let deliveredMessageIDs = deliveries.map(\.messageID)
+    guard deliveries.count == expectedMessengerIDs.count,
+      Set(deliveredMessengerIDs) == expectedMessengerIDs,
+      Set(deliveredMessengerIDs).count == deliveredMessengerIDs.count,
+      Set(deliveredMessageIDs).count == deliveredMessageIDs.count,
+      deliveries.allSatisfy({ delivery in
+        delivery.messageID.count == 32
+          && delivery.messageID == delivery.messageID.lowercased()
+          && delivery.messageID.allSatisfy(\.isHexDigit)
+          && delivery.body.count <= MessengerObject.maximumMessageCharacters
+          && delivery.timestamp.timeIntervalSinceReferenceDate.isFinite
+      }),
+      deliveries.dropFirst().allSatisfy({ delivery in
+        delivery.body == deliveries.first?.body
+          && delivery.timestamp == deliveries.first?.timestamp
+      })
+    else {
+      throw MikroKhorosError.persistence(
+        "Athena notice deliveries do not match the exact active-agent Messenger set"
+      )
+    }
     for delivery in deliveries {
       guard let messenger = try harness.object(byHash: delivery.messengerID) as? MessengerObject
       else {
         throw MikroKhorosError.persistence("Athena notice target is not a messenger")
       }
-      _ = try messenger.ensureThread(id: "#athena", title: "Athena")
+      _ = try nativeMessengerAgent(messenger)
+      _ = try messenger.ensureThread(
+        id: "#athena",
+        title: "Athena",
+        contact: .object(athenaID)
+      )
       _ = try harness.deliverMessage(
         to: messenger,
         body: delivery.body,
@@ -8340,6 +8716,82 @@ public final class WorldRuntime {
         at: record.actualCoordinate,
         in: worldSpace
       )
+    }
+  }
+
+  /// Consume the original chronology. Compact turns have exactly one
+  /// envelope and no effects, so they need no lookup in the financial
+  /// index. Their action still runs through the world's replay interpreter.
+  private func replayJournal() throws {
+    let runs = document.journal?.runs ?? []
+    var remaining = document.journal?.packedOperationCount ?? 0
+    archivedOperations.reserveCapacity(remaining + runs.reduce(0) { $0 + $1.invocations.count })
+    for run in runs { try run.reserveIdentities(in: &archivedOperations) }
+    if !archivedOperations.isEmpty {
+      for envelope in document.residentOperations {
+        guard !archivedOperations.contains(envelope.operationID) else {
+          throw MikroKhorosError.persistence("a sealed operation identity is repeated")
+        }
+        for activity in envelope.activity where activity.id.hasSuffix("-activity-1") {
+          if archivedOperations.contains(String(activity.id.dropLast("-activity-1".count))) {
+            throw MikroKhorosError.persistence(
+              "the world operation journal repeats an activity record")
+          }
+        }
+      }
+    }
+    var pageRun = 0
+    var ordinal = 0
+    for index in 0...document.residentEvents.count {
+      replayEventIndex = index
+      do {
+        while pageRun < runs.count && runs[pageRun].before == index {
+          let run = runs[pageRun]
+          var owners: [String: String?]?
+          for i in run.ids.indices {
+            let pattern = run.patterns[run.choices[i]]
+            let id = run.ids[i]
+            if let action = pattern.action(id: id, invocation: run.invocation(at: i)) {
+              // A compact turn carries no signed change of bearer. Verify that
+              // invariant after each graph-sensitive command. An intermediate
+              // drop followed by a pickup cannot cancel an unsigned transition.
+              let checkCustody: Bool
+              switch pattern.operation {
+              case "move", "holding", "backpack": checkCustody = false
+              default: checkCustody = true
+              }
+              if checkCustody, owners == nil { owners = try replayWalletOwners() }
+              try replayEvent(action)
+              if checkCustody, try replayWalletOwners() != owners {
+                throw MikroKhorosError.persistence("a sealed command changed wallet custody")
+              }
+              ordinal += 1
+            }
+            if remaining <= 10_000 {
+              appendActivity([pattern.activity(id: id, time: run.timestamp(at: i))])
+            }
+            remaining -= 1
+            ordinal += 1
+          }
+          pageRun += 1
+        }
+        if index == document.residentEvents.count { break }
+        let event = document.residentEvents[index]
+        if !archivedOperations.isEmpty, case .actions(let id, _, _, _, _, let tape, _) = event,
+          archivedOperations.contains(id) || tape.contains(where: archivedOperations.contains)
+        {
+          throw MikroKhorosError.persistence("a sealed action identity is repeated")
+        }
+        try replay(event)
+        ordinal += 1
+      } catch {
+        throw MikroKhorosError.persistence(
+          "world event \(ordinal + 1) could not be replayed: \(safeReason(error))"
+        )
+      }
+    }
+    guard ordinal == document.eventCount, remaining == 0, pageRun == runs.count else {
+      throw WorldJournal.invalid
     }
   }
 
@@ -8382,7 +8834,7 @@ public final class WorldRuntime {
       throw MikroKhorosError.persistence(
         "action operation identity does not match its entropy tape")
     }
-    let relatedEnvelopes = document.operations.filter { $0.operationID == operationID }
+    let relatedEnvelopes = operationIndex.positions(id: operationID)
     if !commands.isEmpty || drainedBroadcasts {
       guard !relatedEnvelopes.isEmpty else {
         throw MikroKhorosError.persistence(
@@ -8390,7 +8842,11 @@ public final class WorldRuntime {
         )
       }
     }
-    guard relatedEnvelopes.allSatisfy({ $0.actor == CreditActor.agent.rawValue }) else {
+    guard
+      relatedEnvelopes.allSatisfy({
+        document.residentOperations[$0].actor == CreditActor.agent.rawValue
+      })
+    else {
       throw MikroKhorosError.persistence(
         "an action event has a non-agent operation envelope"
       )
@@ -8421,22 +8877,28 @@ public final class WorldRuntime {
         // must be visible before the command executes.
         try preapplyReplayEnvelope(envelope)
       }
-      let before = try replayWalletLocations()
+      // These two primitives change a coordinate or a primary slot only.
+      // Neither can transfer custody. Every object or container action still
+      // checks both sides of the graph, including every command in a batch.
+      let head = command.split(maxSplits: 1, whereSeparator: { $0.isWhitespace }).first
+      let changesBearer = head != "move" && head != "holding"
+      let before = changesBearer ? try replayWalletLocations() : nil
       try replayPersistedAction(
         command,
         for: agent,
         operationID: operationID,
         actionIndex: actionIndex
       )
-      let after = try replayWalletLocations()
-      recordReplayCustodyTransitions(
-        before: before,
-        after: after,
-        operation: WorldOperationIdentity(
-          operationID: operationID,
-          actionIndex: actionIndex
+      if let before {
+        recordReplayCustodyTransitions(
+          before: before,
+          after: try replayWalletLocations(),
+          operation: WorldOperationIdentity(
+            operationID: operationID,
+            actionIndex: actionIndex
+          )
         )
-      )
+      }
       // Financial records are pre-applied before their action.  Custody-only
       // records are applied now, after the graph transition they authenticate.
       if let envelope = try replayEnvelope(operationID: operationID, actionIndex: actionIndex),
@@ -8456,16 +8918,10 @@ public final class WorldRuntime {
     operationID: String,
     actionIndex: UInt64
   ) throws -> WorldOperationEnvelope? {
-    let matches = document.operations.filter {
-      $0.operationID == operationID && $0.actionIndex == actionIndex
+    guard let position = operationIndex.position(id: operationID, action: actionIndex) else {
+      return nil
     }
-    guard let first = matches.first else { return nil }
-    guard matches.allSatisfy({ $0 == first }) else {
-      throw MikroKhorosError.persistence(
-        "the world contains conflicting envelopes for one action identity"
-      )
-    }
-    return first
+    return document.residentOperations[position]
   }
 
   private func preapplyReplayEnvelopes(
@@ -8473,22 +8929,11 @@ public final class WorldRuntime {
     through actionIndex: UInt64?
   ) throws {
     guard let actionIndex else { return }
-    let envelopes = document.operations
-      .filter {
-        $0.operationID == operationID && $0.actionIndex <= actionIndex
-      }
-      .sorted(by: { $0.actionIndex < $1.actionIndex })
-    var seenActionIndexes: [UInt64: WorldOperationEnvelope] = [:]
+    let envelopes = operationIndex.positions(id: operationID)
+      .map { document.residentOperations[$0] }
+      .filter { $0.actionIndex <= actionIndex }
+      .sorted { $0.actionIndex < $1.actionIndex }
     for envelope in envelopes {
-      if let existing = seenActionIndexes[envelope.actionIndex] {
-        guard existing == envelope else {
-          throw MikroKhorosError.persistence(
-            "the world contains conflicting envelopes for one action identity"
-          )
-        }
-        continue
-      }
-      seenActionIndexes[envelope.actionIndex] = envelope
       try preapplyReplayEnvelope(envelope)
     }
   }
@@ -8633,6 +9078,13 @@ public final class WorldRuntime {
       guard let messenger = try harness.object(byHash: messengerID) as? MessengerObject else {
         throw MikroKhorosError.persistence("message target is not a messenger")
       }
+      let owner = try nativeMessengerAgent(messenger)
+      let contact = MessengerContact.agent(owner.hash)
+      guard threadID != "#athena" else {
+        throw MikroKhorosError.persistence(
+          "legacy Messenger messages cannot target the Athena notification channel"
+        )
+      }
       if let existing = messenger.messages.first(where: { $0.id == id }) {
         guard
           existing
@@ -8660,12 +9112,42 @@ public final class WorldRuntime {
         else {
           throw MikroKhorosError.persistence("message event identity has conflicting content")
         }
+        guard let thread = messenger.threads.first(where: { $0.id == threadID }),
+          thread.contact == nil || thread.contact == contact
+        else {
+          throw MikroKhorosError.persistence(
+            "legacy message is not bound to the exact Agent conversation"
+          )
+        }
+        _ = try messenger.ensureThread(
+          id: threadID,
+          title: thread.title,
+          contact: contact
+        )
         return
       }
-      _ = try messenger.ensureThread(
-        id: threadID,
-        title: threadID == "#1" ? "Messages" : threadID
-      )
+      if let thread = messenger.threads.first(where: { $0.id == threadID }) {
+        guard thread.contact == nil || thread.contact == contact else {
+          throw MikroKhorosError.persistence(
+            "legacy message is not bound to the exact Agent conversation"
+          )
+        }
+        _ = try messenger.ensureThread(
+          id: threadID,
+          title: thread.title,
+          contact: contact
+        )
+      } else {
+        // Compatibility for journals written before thread/contact evidence
+        // existed. A legacy delivery to an Agent's exact Messenger belongs to
+        // that Agent contact. New writes always precede the message with a
+        // messengerThreadCreated event.
+        _ = try messenger.ensureThread(
+          id: threadID,
+          title: threadID == "#1" ? "Messages" : threadID,
+          contact: contact
+        )
+      }
       _ = try harness.deliverMessage(
         to: messenger,
         body: body,
@@ -8676,6 +9158,67 @@ public final class WorldRuntime {
         priority: priority,
         timestamp: timestamp
       )
+    case .messengerThreadCreated(
+      let messengerID, let threadID, let title, let contact
+    ):
+      guard let messenger = try harness.object(byHash: messengerID) as? MessengerObject else {
+        throw MikroKhorosError.persistence("Messenger thread target is not a messenger")
+      }
+      let expectedStore = try messengerConversationStore(using: messenger, contact: contact)
+      guard expectedStore === messenger, threadID != "#athena" else {
+        throw MikroKhorosError.persistence(
+          "Messenger thread contact does not match its exact conversation store"
+        )
+      }
+      if let existing = messenger.threads.first(where: { $0.id == threadID }) {
+        guard existing.title == title,
+          existing.contact == nil || existing.contact == contact
+        else {
+          throw MikroKhorosError.persistence(
+            "Messenger thread identity has conflicting persisted contact"
+          )
+        }
+      }
+      _ = try messenger.ensureThread(
+        id: threadID,
+        title: title,
+        contact: contact
+      )
+    case .messengerMessageRecorded(let messengerID, let message):
+      guard let messenger = try harness.object(byHash: messengerID) as? MessengerObject,
+        let thread = messenger.threads.first(where: { $0.id == message.threadID }),
+        thread.contact?.kind == .object,
+        thread.id != "#athena"
+      else {
+        throw MikroKhorosError.persistence(
+          "object-addressed Messenger message has no exact persistent conversation"
+        )
+      }
+      let expectedStore = try messengerConversationStore(
+        using: messenger,
+        contact: thread.contact!
+      )
+      guard expectedStore === messenger else {
+        throw MikroKhorosError.persistence(
+          "object-addressed Messenger message uses the wrong conversation store"
+        )
+      }
+      guard message.id.count == 32,
+        message.id == message.id.lowercased(),
+        message.id.allSatisfy(\.isHexDigit),
+        !message.body.isEmpty,
+        !message.body.contains("\0"),
+        message.body.count <= MessengerObject.maximumMessageCharacters,
+        message.sender == "human",
+        message.senderAgentID == nil,
+        message.isRead,
+        message.timestamp.timeIntervalSinceReferenceDate.isFinite
+      else {
+        throw MikroKhorosError.persistence(
+          "object-addressed Messenger message has invalid persisted human transcript metadata"
+        )
+      }
+      _ = try messenger.recordPersisted(message)
     case .messengerAcknowledged(let messengerID, let messageID):
       let acknowledgementKey = "messenger#\(messengerID)#\(messageID)"
       if replayedMessengerAcknowledgements.contains(acknowledgementKey) { return }
@@ -8683,6 +9226,15 @@ public final class WorldRuntime {
         let message = messenger.messages.first(where: { $0.id == messageID })
       else {
         throw MikroKhorosError.persistence("message acknowledgement target is invalid")
+      }
+      let owner = try nativeMessengerAgent(messenger)
+      guard let thread = messenger.threads.first(where: { $0.id == message.threadID }),
+        thread.id != "#athena",
+        thread.contact == .agent(owner.hash)
+      else {
+        throw MikroKhorosError.persistence(
+          "message acknowledgement is not bound to the exact Agent conversation"
+        )
       }
       if !message.isRead {
         guard messenger.acknowledge(eventID: messageID) else {
@@ -8728,7 +9280,11 @@ public final class WorldRuntime {
       let threadTitle =
         messenger.threads.first(where: { $0.id == threadID })?.title
         ?? (threadID == "#1" ? "Messages" : "Human funding requests")
-      _ = try messenger.ensureThread(id: threadID, title: threadTitle)
+      _ = try messenger.ensureThread(
+        id: threadID,
+        title: threadTitle,
+        contact: .agent(agent.hash)
+      )
       let expectedSent = MessengerMessage(
         id: id,
         threadID: threadID,
@@ -8810,7 +9366,7 @@ public final class WorldRuntime {
       guard harness.findObject(athenaID) is AthenaObject else {
         throw MikroKhorosError.persistence("Athena notice source is not Athena")
       }
-      try replayAthenaNotice(deliveries)
+      try replayAthenaNotice(athenaID: athenaID, deliveries: deliveries)
     case .worldTemplateApplied(let record):
       try replayTemplateDeployments(record.deployments)
       if let stored = document.templateApplications.first(where: { $0.id == record.id }) {
@@ -9030,8 +9586,23 @@ public final class WorldRuntime {
     }
   }
 
-  private func replayWalletLocations() throws -> [String: ReplayWalletLocation] {
-    let index = try ObjectLocationIndex(
+  /// Compare every registered wallet, including those currently unowned.
+  /// Compact turns have no custody records. Full location commitments are
+  /// computed only on the path that can carry a signed transition.
+  private func replayWalletOwners() throws -> [String: String?] {
+    let index = try replayLocationIndex()
+    var result: [String: String?] = [:]
+    for registration in creditService.registrations {
+      guard let location = index.location(for: registration.walletID) else {
+        throw MikroKhorosError.persistence("a registered wallet has no replay location")
+      }
+      result.updateValue(location.owner?.agentID, forKey: registration.walletID)
+    }
+    return result
+  }
+
+  private func replayLocationIndex() throws -> ObjectLocationIndex {
+    try ObjectLocationIndex(
       world: harness.world,
       registeredObjects: harness.objects,
       agents: harness.agents,
@@ -9039,6 +9610,10 @@ public final class WorldRuntime {
         configuration.runtime.maximumObjectInvocationDepth
       )
     )
+  }
+
+  private func replayWalletLocations() throws -> [String: ReplayWalletLocation] {
+    let index = try replayLocationIndex()
     var result: [String: ReplayWalletLocation] = [:]
     for registration in creditService.registrations {
       guard let location = index.location(for: registration.walletID) else {
@@ -9257,7 +9832,21 @@ public final class WorldRuntime {
         }
       }
     }
-    appendActivity(envelope.activity)
+    // Schema 9 stores signed effects in chain order, which can put a
+    // transfer before an earlier unsigned action from the same response.
+    // Restore the visible activity in action order without touching the
+    // signed records, payloads, or the order in which effects are applied.
+    let positions = operationIndex.positions(id: envelope.operationID)
+    if positions.count == 1 {
+      appendActivity(envelope.activity)
+    } else if let first = positions.first,
+      document.residentOperations[first].actionIndex == envelope.actionIndex
+    {
+      let ordered = positions.map { document.residentOperations[$0] }.sorted {
+        $0.actionIndex < $1.actionIndex
+      }
+      for item in ordered { appendActivity(item.activity) }
+    }
     replayedOperationEnvelopes[operation] = envelope
     document.credit = creditService.snapshot()
   }
@@ -9337,7 +9926,7 @@ public final class WorldRuntime {
         rule.createdObjects.filter({ $0.objectID == replacement.objectID }).count == 1,
         try MerchantObject.creditAmount(for: stock.price).minorUnits
           == replacement.price.minorUnits,
-        document.events.contains(where: { event in
+        document.residentEvents.contains(where: { event in
           guard case .objectDeployed(let deployment) = event else { return false }
           return deployment.snapshot.objectID == replacement.objectID
             && deployment.snapshot.lineage == lineage
@@ -9489,8 +10078,8 @@ public final class WorldRuntime {
     // complete journal for the final bidirectional history check.
     let validationEvents =
       replayEventIndex.map {
-        Array(document.events.prefix($0 + 1))
-      } ?? document.events
+        Array(document.residentEvents.prefix($0 + 1))
+      } ?? document.residentEvents
     let deploymentHistory = validationEvents.compactMap { event -> ObjectDeploymentRecord? in
       guard case .objectDeployed(let deployment) = event else { return nil }
       return deployment
@@ -9658,8 +10247,9 @@ public final class WorldRuntime {
     after chain: [SignedCreditRecord],
     comparedTo previous: [SignedCreditRecord]
   ) throws -> [SignedCreditRecord] {
+    if chain == previous { return [] }
     guard chain.count >= previous.count,
-      Array(chain.prefix(previous.count)) == previous
+      chain.starts(with: previous)
     else {
       throw MikroKhorosError.persistence("credit chain changed outside the current operation")
     }
@@ -9773,7 +10363,7 @@ public final class WorldRuntime {
           let stock = rule.createdObjects.first(where: { $0.objectID == replacementID }),
           rule.createdObjects.filter({ $0.objectID == replacementID }).count == 1,
           merchant.prices[replacementID] == stock.price,
-          let deployment = document.events.compactMap({ event -> ObjectDeploymentRecord? in
+          let deployment = document.residentEvents.compactMap({ event -> ObjectDeploymentRecord? in
             guard case .objectDeployed(let deployment) = event,
               deployment.snapshot.objectID == replacementID
             else { return nil }
@@ -9840,6 +10430,7 @@ public final class WorldRuntime {
   private func unreadRecords(
     for records: [SignedCreditRecord]
   ) throws -> [WorldUnreadRecord] {
+    guard !records.isEmpty else { return [] }
     let modesByRecordID = try walletModesByRecordID()
     var result: [WorldUnreadRecord] = []
     for record in records {
@@ -9992,11 +10583,7 @@ public final class WorldRuntime {
   }
 
   private func appendActivity(_ records: [ActivityRecord]) {
-    guard !records.isEmpty else { return }
-    activity.append(contentsOf: records)
-    if activity.count > 10_000 {
-      activity.removeFirst(activity.count - 10_000)
-    }
+    activityWindow.append(records)
   }
 
   private func appendCreditOperation(
@@ -10173,10 +10760,13 @@ public final class WorldRuntime {
       }
     }
     for envelope in envelopes {
-      if let existing = document.operations.first(where: {
-        $0.operationID == envelope.operationID && $0.actionIndex == envelope.actionIndex
-      }) {
-        guard existing == envelope else {
+      guard !archivedOperations.contains(envelope.operationID) else {
+        throw MikroKhorosError.persistence("operation identity belongs to a sealed turn")
+      }
+      if let index = operationIndex.position(
+        id: envelope.operationID, action: envelope.actionIndex
+      ) {
+        guard document.residentOperations[index] == envelope else {
           throw MikroKhorosError.persistence(
             "credit operation identity has a conflicting envelope"
           )
@@ -10208,12 +10798,10 @@ public final class WorldRuntime {
         }
       }
     }
-    for envelope in envelopes
-    where !document.operations.contains(where: {
-      $0.operationID == envelope.operationID && $0.actionIndex == envelope.actionIndex
-    }) {
-      document.operations.append(envelope)
-      document.events.append(.operationEnvelope(envelope))
+    for envelope in envelopes {
+      guard operationIndex.insert(envelope, at: document.residentOperations.count) else { continue }
+      document.residentOperations.append(envelope)
+      document.residentEvents.append(.operationEnvelope(envelope))
     }
   }
 
@@ -10251,7 +10839,7 @@ public final class WorldRuntime {
     var seenEventIdentities = Set<WorldOperationIdentity>()
     var seenOperationIdentities = Set<WorldOperationIdentity>()
 
-    for (index, event) in document.events.enumerated() {
+    for (index, event) in document.residentEvents.enumerated() {
       switch event {
       case .actions(
         let operationID, let agentID, let commands, let actionIndexes, _, _, _
@@ -10291,7 +10879,7 @@ public final class WorldRuntime {
     }
 
     var operationEntries: [String: [(actionIndex: UInt64, eventIndex: Int)]] = [:]
-    for envelope in document.operations {
+    for envelope in document.residentOperations {
       let identity = WorldOperationIdentity(
         operationID: envelope.operationID,
         actionIndex: envelope.actionIndex
@@ -10363,17 +10951,17 @@ public final class WorldRuntime {
   private func validatePersistedOperationJournal(
     expectedCredit: CreditServiceSnapshot? = nil
   ) throws {
-    let eventEnvelopes = document.events.compactMap { event -> WorldOperationEnvelope? in
+    let eventEnvelopes = document.residentEvents.compactMap { event -> WorldOperationEnvelope? in
       guard case .operationEnvelope(let envelope) = event else { return nil }
       return envelope
     }
-    guard eventEnvelopes == document.operations else {
+    guard eventEnvelopes == document.residentOperations else {
       throw MikroKhorosError.persistence(
         "the world operation index does not match its ordered event journal"
       )
     }
-    try validatePersistedAgentActionBindings()
-    var seenOperations: [WorldOperationIdentity: WorldOperationEnvelope] = [:]
+    // Action bindings and the uniqueness of each indexed envelope were
+    // checked before replay. The ordered equality above also covers bodies.
     var flattened: [SignedCreditRecord] = []
     var seenRecords = Set<String>()
     var seenUnread = Set<String>()
@@ -10385,18 +10973,6 @@ public final class WorldRuntime {
       guard envelope.worldID == harness.world.hash else {
         throw MikroKhorosError.persistence("the world contains an invalid operation envelope")
       }
-      let operation = WorldOperationIdentity(
-        operationID: envelope.operationID,
-        actionIndex: envelope.actionIndex
-      )
-      if let existing = seenOperations[operation] {
-        throw MikroKhorosError.persistence(
-          existing == envelope
-            ? "the world contains duplicate operation envelopes"
-            : "the world contains conflicting operation envelopes"
-        )
-      }
-      seenOperations[operation] = envelope
       guard
         envelope.signedCreditRecords.allSatisfy({
           $0.unsigned.operationID == envelope.operationID
@@ -10702,7 +11278,7 @@ extension WorldRuntime: NativeObjectManagementProvider {
       switch viewID {
       case "threads":
         return .array(
-          messenger.threads.map { thread in
+          messenger.threads.filter { $0.id != "#athena" }.map { thread in
             .object([
               "id": .string(thread.id),
               "title": .string(thread.title),
@@ -10726,7 +11302,7 @@ extension WorldRuntime: NativeObjectManagementProvider {
         return .array(objectives.sorted { $0.hash < $1.hash }.map(Self.objectiveJSON))
       case "attention":
         let acknowledged = Set(
-          document.events.compactMap { event -> ObjectiveAcknowledgementKey? in
+          document.residentEvents.compactMap { event -> ObjectiveAcknowledgementKey? in
             guard
               case .objectiveAcknowledged(let boardID, let objectiveID, let eventID) = event,
               boardID == board.hash
@@ -10905,8 +11481,28 @@ extension WorldRuntime: NativeObjectManagementProvider {
       let destination = try harness.messenger(for: recipient)
       let priority = inputs.count == 4 ? try BroadcastPriority.parse(inputs[3]) : nil
       let threadID = inputs[1]
+      guard threadID != "#athena" else {
+        throw MikroKhorosError.runtime(
+          "object.human_using_thread_not_found",
+          "Athena broadcasts are notifications, not a conversation thread"
+        )
+      }
+      let createdThread = !destination.threads.contains(where: { $0.id == threadID })
       _ = try destination.ensureThread(
-        id: threadID, title: threadID == "#1" ? "Messages" : threadID)
+        id: threadID,
+        title: threadID == "#1" ? "Messages" : threadID,
+        contact: .agent(recipient.hash)
+      )
+      if createdThread {
+        document.residentEvents.append(
+          .messengerThreadCreated(
+            messengerID: destination.hash,
+            threadID: threadID,
+            title: threadID == "#1" ? "Messages" : threadID,
+            contact: .agent(recipient.hash)
+          )
+        )
+      }
       let message = try harness.deliverMessage(
         to: destination,
         body: inputs[2],
@@ -10916,7 +11512,7 @@ extension WorldRuntime: NativeObjectManagementProvider {
         priority: priority,
         timestamp: harness.runtimeDate()
       )
-      document.events.append(
+      document.residentEvents.append(
         .message(
           messengerID: destination.hash,
           id: message.id,
@@ -10937,7 +11533,7 @@ extension WorldRuntime: NativeObjectManagementProvider {
       }) {
         let changed = try harness.acknowledgeHumanInbox(for: owner, messageID: humanMessage.id)
         if changed {
-          document.events.append(
+          document.residentEvents.append(
             .humanInboxAcknowledged(agentID: owner.hash, messageID: humanMessage.id)
           )
           try appendReceiptOperation(
@@ -10948,9 +11544,19 @@ extension WorldRuntime: NativeObjectManagementProvider {
         }
         return .object(["acknowledged": .bool(changed)])
       }
+      guard let message = messenger.messages.first(where: { $0.id == inputs[0] }),
+        let thread = messenger.threads.first(where: { $0.id == message.threadID }),
+        thread.id != "#athena",
+        thread.contact == .agent(owner.hash)
+      else {
+        throw MikroKhorosError.runtime(
+          "object.human_using_message_not_found",
+          "the selected message does not belong to this Agent conversation"
+        )
+      }
       let changed = messenger.acknowledge(eventID: inputs[0])
       if changed {
-        document.events.append(
+        document.residentEvents.append(
           .messengerAcknowledged(messengerID: messenger.hash, messageID: inputs[0])
         )
         try appendReceiptOperation(
@@ -11149,6 +11755,31 @@ public enum WorldStore {
     from url: URL,
     maximumBytes: Int = RuntimeLimits.defaults.maximumWorldBytes
   ) throws -> WorldDocument {
+    try loadStored(from: url, maximumBytes: maximumBytes).document
+  }
+
+  /// Read the on-disk version and the validated projection from one decoder.
+  /// WorldDocument upgrades older schemas in memory, so its version alone
+  /// cannot prove that the file was current.
+  package struct StoredWorld: Decodable {
+    package let schemaVersion: Int
+    package let document: WorldDocument
+
+    private enum Key: CodingKey { case schemaVersion }
+
+    init(current document: WorldDocument) {
+      schemaVersion = WorldDocument.currentSchemaVersion
+      self.document = document
+    }
+
+    package init(from decoder: Decoder) throws {
+      let container = try decoder.container(keyedBy: Key.self)
+      schemaVersion = try container.decode(Int.self, forKey: .schemaVersion)
+      document = try WorldDocument(from: decoder)
+    }
+  }
+
+  package static func loadStored(from url: URL, maximumBytes: Int) throws -> StoredWorld {
     guard FileManager.default.fileExists(atPath: url.path) else {
       throw MikroKhorosError.runtime(
         "world.not_found",
@@ -11156,14 +11787,15 @@ public enum WorldStore {
       )
     }
     do {
-      let values = try url.resourceValues(forKeys: [.fileSizeKey])
-      if let size = values.fileSize, size > maximumBytes {
-        throw MikroKhorosError.persistence("world exceeds the configured byte limit")
-      }
-      let data = try Data(contentsOf: url, options: [.mappedIfSafe])
+      let data = try WorldJournalFiles.read(url, maximumBytes: maximumBytes)
       let decoder = JSONDecoder()
       decoder.dateDecodingStrategy = .iso8601
-      return try decoder.decode(WorldDocument.self, from: data)
+      if WorldJournalFiles.isHead(data) {
+        return try StoredWorld(
+          current: WorldJournalStore.open(
+            data, at: url, maximumBytes: maximumBytes, decoder: decoder))
+      }
+      return try decoder.decode(StoredWorld.self, from: data)
     } catch let error as MikroKhorosError {
       throw error
     } catch {
@@ -11177,11 +11809,17 @@ public enum WorldStore {
   public static func loadMigratingIfNeeded(
     from url: URL,
     maximumBytes: Int = RuntimeLimits.defaults.maximumWorldBytes,
-    root: URL = MikroKhorosPaths.root
+    root: URL = MikroKhorosPaths.root,
+    expectedRecord: WorldCatalogRecord? = nil
   ) throws -> WorldDocument {
-    let storedVersion = try storedSchemaVersion(from: url, maximumBytes: maximumBytes)
-    let document = try load(from: url, maximumBytes: maximumBytes)
-    guard storedVersion == 7 || storedVersion == 8 else { return document }
+    let stored = try loadStored(from: url, maximumBytes: maximumBytes)
+    let document = stored.document
+    if let expectedRecord {
+      guard document.worldID == expectedRecord.id, document.worldName == expectedRecord.name else {
+        throw MikroKhorosError.persistence("the selected world does not match its catalog entry")
+      }
+    }
+    guard stored.schemaVersion < WorldDocument.currentSchemaVersion else { return document }
 
     let transaction = try ProductStateTransaction.begin(
       targets: [url],
@@ -11218,6 +11856,12 @@ public enum WorldStore {
     to url: URL,
     maximumBytes: Int = RuntimeLimits.defaults.maximumWorldBytes
   ) throws {
+    _ = try persist(document, to: url, maximumBytes: maximumBytes)
+  }
+
+  static func persist(
+    _ document: WorldDocument, to url: URL, maximumBytes: Int
+  ) throws -> WorldDocument {
     guard document.schemaVersion == WorldDocument.currentSchemaVersion else {
       throw MikroKhorosError.persistence(
         "unsupported world schema version found \(document.schemaVersion); required \(WorldDocument.currentSchemaVersion)"
@@ -11229,14 +11873,7 @@ public enum WorldStore {
         at: directory,
         withIntermediateDirectories: true
       )
-      let encoder = JSONEncoder()
-      encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-      encoder.dateEncodingStrategy = .iso8601
-      let data = try encoder.encode(document)
-      guard data.count <= maximumBytes else {
-        throw MikroKhorosError.persistence("world exceeds the configured byte limit")
-      }
-      try AtomicFileStore.write(data, to: url, lockURL: url.appendingPathExtension("lock"))
+      return try WorldJournalStore.persist(document, to: url, maximumBytes: maximumBytes)
     } catch let error as MikroKhorosError {
       throw error
     } catch {
@@ -11244,30 +11881,4 @@ public enum WorldStore {
     }
   }
 
-  private static func storedSchemaVersion(from url: URL, maximumBytes: Int) throws -> Int {
-    guard FileManager.default.fileExists(atPath: url.path) else {
-      throw MikroKhorosError.runtime(
-        "world.not_found",
-        "the selected world document is unavailable"
-      )
-    }
-    do {
-      let values = try url.resourceValues(forKeys: [.fileSizeKey])
-      if let size = values.fileSize, size > maximumBytes {
-        throw MikroKhorosError.persistence("world exceeds the configured byte limit")
-      }
-      let data = try Data(contentsOf: url, options: [.mappedIfSafe])
-      guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-        object.count <= 64,
-        let version = object["schemaVersion"] as? NSNumber
-      else {
-        throw MikroKhorosError.persistence("could not read the world JSON")
-      }
-      return version.intValue
-    } catch let error as MikroKhorosError {
-      throw error
-    } catch {
-      throw MikroKhorosError.persistence("could not read the world JSON")
-    }
-  }
 }

@@ -536,12 +536,43 @@ replacements are created only through the host-authorized World Using operation.
   replaced after storage synchronization.
 - The current persistence contract is Inventory schema 5, World schema 9, AgentStore
   schema 3, and administrative snapshot schema 2. Inventory schema 4 and World
-  schema 8 are upgraded under the product lock and a recoverable transaction. The
-  migration adds verified source, definition-node, location, and materialization
+  schemas 7 and 8 are upgraded under the product lock in a recoverable
+  transaction. Schema 7 first gains an empty provider-continuation map.
+  The migration adds verified source, definition-node, location, and materialization
   lineage to legacy concrete objects while preserving exact IDs, custody, private
   state, World Using, and journal order; it never creates replacement equipment or
   duplicate facilities. Coin/single-hand formats and schemas older than registered
   compatibility versions fail closed.
+- The four changed facility packages in the published 0.1.0 alphas share
+  their version numbers with later definitions. Their compatibility check
+  binds the exact stored bytes to the corresponding normalized manifest.
+  A matching name or version alone grants no authority. The loader rejects
+  mismatches, including re-encoded copies of the old contract. Template
+  lineage and the regular package and replay checks still apply.
+- A long schema-9 world uses a version-1 head plus immutable pages. Each file
+  must be regular and fit the configured world byte limit. The journal
+  directory must be a directory and cannot be a symbolic link. Page names
+  derive from lowercase SHA-256 digests. The reader also checks the head
+  checksum, exact world ID, page order and predecessor, aggregate and per-page
+  limits, counts, command patterns and entropy columns. See the [fixed
+  limits](long-experiments.md#capacity-and-costs). Digests detect corruption.
+  A party able to replace the entire product can recompute them. Signed
+  credit, custody, artifacts and replay validation retain their own authority.
+- A cold load verifies page bytes. A live experiment checks the head and file
+  metadata for changes when it reacquires the lock. This is a coherence check
+  for cooperating writers. Keep the product root private and on a filesystem
+  with reliable locking, atomic replacement and file metadata. Stop writers
+  before copying a root, and preserve every companion directory.
+- A direct save of a document derived from a segmented world checks its
+  base revision under the file writer lock. This also covers callers that
+  edited the public event or operation array and thereby expanded the
+  history. Publishing to an independent destination remains possible.
+- Piped experiments accept bounded local stdin only. Neither the Web command
+  descriptor nor transcript execution grants this mode. A line is an agent
+  turn with the ordinary in-world authority and limits. An input framing
+  error or transaction failure aborts the pending group. A missing progress
+  line is inconclusive if output failed after commit. Count checks require
+  an isolated experiment to identify the input prefix unambiguously.
 - The world catalog maps exact runtime IDs to managed files and owns the human
   current-world pointer. World paths are derived from those IDs; names, caller paths,
   and the process working directory never grant world authority.
@@ -635,6 +666,26 @@ prepared transaction or verifies and cleans a committed transaction before loadi
 product state. The journal stores serialized product documents, which contain
 credential handles but no credential values.
 
+A committed marker is final. Recovery validates the target bytes before
+retiring the marker. Only leftover backups can be removed without a marker.
+A failure to validate or retire a live marker prevents a new mutation.
+For segmented worlds, rollback and committed recovery also verify the page
+chain named by the head. Publication writes immutable pages first. Cleanup
+only targets a transaction's exact world files, after the decision. A
+missing or inconsistent referenced page blocks recovery. Unrecognized files
+and symbolic links are left alone. The process-interruption tests cover a
+killed writer. Storage hardware and filesystem behavior during power failure
+remain outside that test.
+Read projections can recover earlier work but their stores cannot later save
+changes. The command must reload the relevant stores under its own lock.
+
+Network acquisition and provider requests do not retain the product lock.
+A pending provider invocation has a separate per-agent lease. Both paths
+check the durable reset generation before applying delayed work. This also
+protects an exact restore after reset. A stale provider response leaves the
+new generation untouched. Side effects already performed by an external
+provider or a local coding tool remain outside the product transaction.
+
 World replay constructs facilities from captured implementation snapshots before
 events that target them. Objective, Library, and Athena events carry exact facility
 IDs. Persisted `default-khoros@1.0.0` applications are resolved by their exact
@@ -668,8 +719,15 @@ atomically reserves one listener lifecycle per server instance, rejects a concur
 start, and releases only the resources owned by the matching lifecycle during
 shutdown. Overlapping stop paths join the same completion and return only after the
 matching lifecycle is idle; a stop that wins before launch suppresses the callback.
-The listening bootstrap does not opt into cross-process address reuse. Stable and
-explicit-port startup never probes for a replacement port. After a bind collision,
+The listener stays on IPv4 loopback and never requests `SO_REUSEPORT`. On
+[macOS](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/setsockopt.2.html)
+the first bind uses the default policy. Only a bounded retry after an address
+collision with no reachable listener requests `SO_REUSEADDR`. On
+[Linux](https://man7.org/linux/man-pages/man7/socket.7.html) the listener
+requests that option on both generations. On
+[Windows](https://learn.microsoft.com/en-us/windows/win32/winsock/using-so-reuseaddr-and-so-exclusiveaddruse)
+it leaves Winsock address reuse disabled. Stable and explicit-port startup
+never probes for a replacement port. After a bind collision,
 a bounded loopback-only `HEAD /` probe may use
 `x-mikrokhoros-listener: khoros-web/1` to distinguish a reachable mikrokhoros Web
 listener from another reachable local service. This marker is spoofable diagnostic
@@ -689,8 +747,19 @@ runtime to spawn the selected registry-owned coding CLI. Ordinary projections sh
 only a safe executable basename, status, version, and bounded model metadata; they
 omit environment-reference names, canonical working directories, continuation IDs,
 stderr, credential handles, event journals, model histories, private object state,
-and administrative snapshots. Two deliberately
-private operations are explicit exceptions: `world inspect` reveals a bounded
+and administrative snapshots.
+
+The agent list omits editable profile values. Only an explicit
+`GET /api/v1/agents?profile=<exact-agent-id>` supplies that single editor's
+name, adapter, model, supported generation options and an optional bounded
+HTTP(S) endpoint without user information, query or fragment. The Web command
+descriptor and submission validator exclude `working-directory` and
+`credential-env`. The host carries compatible local settings forward without
+sending them through the browser. The editor closes on navigation, loss of
+connection or a change of target. This limits routine disclosure. A process
+with local listener access can still make its own explicit request.
+
+Two private operations require a separate user action. `world inspect` reveals a bounded
 administrative snapshot in the current local tab, and `world export` downloads the
 private world journal. The export can contain histories, object private state, and
 opaque credential handles, but never credential values or treasury signing bytes.
@@ -729,15 +798,18 @@ host's explicit route allowlist and are never selected from browser input.
 The release installation boundary owns the executable and the adjacent SwiftPM
 runtime bundles through a v1 `.khoros-install-manifest`. The POSIX and PowerShell
 installers stage the complete set on the destination filesystem and roll back the
-previous owned set when replacement fails. Uninstall reads only that manifest and
+previous owned set when replacement fails. The exact SwiftPM Web
+`.resources` directory maps to one portable `.bundle` destination. Both
+installers check ownership at that destination and reject conflicting
+inputs before replacing existing files. Uninstall reads only that manifest and
 removes only its executable and bundle entries; arbitrary files and unmanifested
 bundles remain untouched, and product data is outside the installation root. A
 manifest-free legacy uninstall removes only the legacy executable and does not guess
 at bundle ownership. The manifest keeps executable/resource ownership deterministic
 during replacement. The Web host independently limits static serving to named shell,
 font, icon, and identity-shape routes, rejects symlinks and non-regular files, and
-bounds every read. Before binding it checks only that the three shell files are
-readable. The Web subsection of `khoros doctor` exposes only path-free file
+bounds every read. Before binding it checks that `index.html`, `styles.css`,
+`app.js` and `catalog.js` are readable. The Web subsection of `khoros doctor` exposes only path-free file
 availability; other established doctor sections retain their documented product path
 reporting. Source-directory and bundle selection are host startup decisions and are
 never controlled by an HTTP request.
@@ -792,16 +864,21 @@ The browser submits an explicit template selection: `default-khoros` by default 
 script/API request that omits the selection retains the compatibility Empty behavior.
 The route rejects a query, transfer encoding, inconsistent content length, a missing
 or non-exact `application/json` content type, a body above 512 bytes, duplicate or
-unknown JSON members, non-string values, invalid template selectors, and any name
+unknown JSON members, wrongly typed values, invalid template selectors, and any name
 outside the canonical one-line 1–128 character contract. It never echoes a rejected
 value or internal error. The client submits once, prevents concurrent submission,
 and does not automatically retry.
 
-`GET /api/v1/world-agents` is the World-actor query route in this slice. It requires
-a `world` query, the exact loopback Host, and the exact same-origin Origin when one
-is supplied.
-Malformed selectors, missing/invalid `world` values, and request-size abuse return
-generic errors.
+`GET /api/v1/world-agents` requires an exact `world` selector, the exact
+loopback Host and the exact same-origin Origin when one is supplied. Its only
+other query key is an optional single canonical nonnegative integer `offset`.
+Malformed or duplicate selectors and oversize requests return generic errors.
+
+The `source_options` operation of `POST /api/v1/world/cell` accepts only the
+action, exact `world_id` and an optional nonnegative JSON integer `offset`.
+The body limit is 4 KiB. All other cell actions reject this key. Neither
+placement menu grants permission to place its entries. The write resolves
+the selected ID and validates its current eligibility under the lock.
 
 `POST /api/v1/world-agents` adds an existing user-owned identity to one
 exact world at integer coordinates. It requires only `{worldID, agentID, x, y, autoAdapt}`
@@ -821,11 +898,13 @@ result, after which the client reloads the authoritative World projection.
 
 `GET /api/v1/agents`, `/inventory`, `/templates`, and `/settings` are bounded
 read-only domain projections. Internal implementation metadata is not a primary
-human view. These projections acquire
-the product lock after pending-transaction recovery and accept no browser-supplied
-product root, configuration, CLI global, or authority context. Agent data contains
-only public identity/assignment/presence, visual, and exact equipment-link summaries;
-it excludes profiles, messages, balances, private object state, and object content.
+human view. These projections acquire the product lock, recover pending work
+and accept no browser-supplied product root, configuration, CLI global or
+authority context. Paging and search change the visible selection only.
+Agent list rows contain identity, assignment, presence, visual and exact
+equipment-link summaries. The separate single-agent editor follows the
+allowlist above. Messages, balances, private object state and object content
+remain absent from both.
 The agent retry affordance derives only from a bounded content-free pending-work count
 for an exact active agent with a profile; it does not expose or interpret queued
 work. Inventory contains General sources, selected World source scope, readiness,
@@ -887,7 +966,7 @@ bounded concrete-object index entries from the selected World/space. Direct,
 nested, held, attached, and Merchant-stock instances use the same exact-object
 lineage and location rules. Human notifications are newest-first and share an aggregate
 256 KiB encoded budget in addition to their configured count limit. Agent-selection
-options use a deterministic caller-clamped prefix with a hard maximum of 256.
+and cell-source options use deterministic pages of at most 256 records each.
 
 The browser keeps a bounded FIFO queue in memory and does not retry failed, rejected,
 or busy commands. The service allows one in-flight execution and returns a generic

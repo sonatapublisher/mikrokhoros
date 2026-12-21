@@ -646,7 +646,10 @@ public final class WorldTemplateService: @unchecked Sendable {
           migration?.trustedPackageContentHashes[
             component.packageID
           ] == retained.contentHash
-        guard isCurrentPackage || isTrustedMigratedPackage else {
+        let isPublishedFacility = PublishedFacility.matches(
+          id: component.packageID, version: component.packageVersion, hash: retained.contentHash
+        )
+        guard isCurrentPackage || isTrustedMigratedPackage || isPublishedFacility else {
           throw MikroKhorosError.runtime(
             "world_template.component_invalid",
             "a retained facility source does not match the trusted built-in object source",
@@ -785,7 +788,12 @@ public final class WorldTemplateService: @unchecked Sendable {
             )
             expectedPackageHash = SHA256Digest.hex(currentBytes)
           }
-          guard source.packageHash == expectedPackageHash else {
+          guard
+            source.packageHash == expectedPackageHash
+              || PublishedFacility.matches(
+                id: component.packageID, version: component.packageVersion, hash: source.packageHash
+              )
+          else {
             throw MikroKhorosError.runtime(
               "world_template.component_invalid",
               "a canonical template source has package content different from the trusted source",
@@ -978,7 +986,7 @@ public final class WorldTemplateService: @unchecked Sendable {
       worldForksToCreate: Array(Set(worldForksToCreate)).sorted(),
       components: planned,
       inventoryFingerprint: try fingerprint(inventory.document),
-      worldFingerprint: try fingerprint(runtime.document),
+      worldFingerprint: try worldFingerprint(runtime.document),
       migration: migration
     )
   }
@@ -991,7 +999,7 @@ public final class WorldTemplateService: @unchecked Sendable {
     autoAdapt: Bool = false
   ) throws -> WorldTemplateApplyResult {
     guard try fingerprint(inventory.document) == plan.inventoryFingerprint,
-      try fingerprint(runtime.document) == plan.worldFingerprint
+      try worldFingerprint(runtime.document) == plan.worldFingerprint
     else {
       throw MikroKhorosError.runtime(
         "world_template.plan_stale",
@@ -1029,7 +1037,7 @@ public final class WorldTemplateService: @unchecked Sendable {
       }
       for source in plan.packagesToReactivate {
         _ = try inventory.install(
-          data: FirstPartyPackageCatalog.data(
+          data: inventory.builtInPackageData(
             named: String(source.dropFirst("builtin:".count))
           )
         )
@@ -1135,6 +1143,32 @@ public final class WorldTemplateService: @unchecked Sendable {
       }
       throw operationError
     }
+  }
+
+  /// A template plan is valid only for the exact world seen at preflight.
+  /// The ordered digests bind all immutable records. Include every mutable
+  /// field and the pending events, even before they reach disk. A retention
+  /// edit to an older page also changes the offsets of later compact runs.
+  private func worldFingerprint(_ document: WorldDocument) throws -> String {
+    guard let journal = document.journal else { return try fingerprint(document) }
+    struct Revision: Encodable {
+      let pages: [String]
+      let editedOffsets: [Int]?
+      let current: WorldDocument
+    }
+    var current = document
+    current.journal = nil
+    if !journal.needsReseal {
+      current.residentEvents = Array(
+        document.residentEvents.dropFirst(journal.sealedResidentEventCount))
+      current.residentOperations = Array(
+        document.residentOperations.dropFirst(journal.sealedResidentOperationCount))
+    }
+    return try fingerprint(
+      Revision(
+        pages: journal.pages,
+        editedOffsets: journal.needsReseal ? journal.runs.map(\.before) : nil,
+        current: current))
   }
 
   private func fingerprint<T: Encodable>(_ value: T) throws -> String {

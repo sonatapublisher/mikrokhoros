@@ -1,10 +1,8 @@
 # Tour 2: install and use an object source
 
-This tour follows the Object SDK lifecycle using the repository's declarative lamp:
-add an object source, configure it, provide a write-only credential, grant a
-capability, run a management action, install it into a World, and create a deliberate
-independent duplicate. The implementation record is retained internally; it is not a
-human-facing Packages surface.
+Give a lamp a room, grant it a capability, and deploy it twice with two
+different configurations. The sample stores a test credential locally and
+performs no network requests. Start in the world you made in Tour 1.
 
 Set `MIKROKHOROS_SOURCE` to a mikrokhoros checkout containing `examples/`:
 
@@ -50,20 +48,23 @@ khoros inventory view show 'Connected Lamp' dashboard
 
 The mutating action changes only the Inventory source and increments its revision.
 
-## 4. Install one lamp, then make a deliberate variant
+## 4. Install two lamps with different settings
+
+Deploying from General creates a world-bound copy named `Connected Lamp fork`.
+Use that name when inspecting the installed lamp.
 
 ```bash
 khoros inventory deploy 'Connected Lamp' --at 4,0
 khoros inventory copies list 'Connected Lamp'
-khoros world object show 'Connected Lamp'
-khoros world object interface 'Connected Lamp'
+khoros world object show 'Connected Lamp fork'
+khoros world object interface 'Connected Lamp fork'
 ```
 
 Change the source and inspect the existing copy:
 
 ```bash
 khoros inventory configure 'Connected Lamp' --set room=studio
-khoros inventory copies show 'Connected Lamp'
+khoros inventory copies show 'Connected Lamp fork'
 ```
 
 The installed copy retains the source revision captured at installation. An ordinary
@@ -72,14 +73,14 @@ second independently configurable source, duplicate it explicitly, configure the
 duplicate, and install that source:
 
 ```bash
-khoros inventory duplicate 'Connected Lamp' --name 'Studio Lamp'
+khoros --world default-khoros inventory duplicate 'Connected Lamp' --name 'Studio Lamp'
 khoros inventory configure 'Studio Lamp' --set room=studio
 khoros inventory deploy 'Studio Lamp' --at 4,1
 khoros inventory copies list 'Studio Lamp'
 ```
 
 There are now two independently configured World objects. A direct name selector is
-ambiguous only when names collide; use the unique short ID shown by `copies list` for
+ambiguous only when names collide. Use the unique short ID shown by `copies list` for
 exact inspection. The first source remains reusable from General, while the
 duplicate is bound to this World and can be configured independently.
 

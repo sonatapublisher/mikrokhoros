@@ -161,11 +161,20 @@ validate_resource_bundle_contents() {
     || die "release build produced a symlink inside resource bundle $(basename "$resource_bundle_path")"
 }
 
-for resource_bundle in "$binary_directory"/*.bundle; do
+# Linux SwiftPM emits the Web payload as .resources. Stage that exact
+# directory under its portable .bundle name to keep the v1 ownership
+# manifest and existing installers compatible.
+for resource_bundle in "$binary_directory"/*.bundle \
+  "$binary_directory/MikroKhoros_MikroKhorosWeb.resources"; do
   [ -d "$resource_bundle" ] || continue
   [ ! -L "$resource_bundle" ] \
     || die "release build produced a symlinked resource bundle"
   bundle_name=$(basename "$resource_bundle")
+  if [ "$bundle_name" = 'MikroKhoros_MikroKhorosWeb.resources' ]; then
+    bundle_name='MikroKhoros_MikroKhorosWeb.bundle'
+    [ ! -e "$payload_directory/$bundle_name" ] \
+      || die "release build produced two Web resource bundles"
+  fi
   khoros_install_manifest_valid_bundle_name "$bundle_name" \
     || die "release build produced an unsafe resource bundle name"
   validate_resource_bundle_contents "$resource_bundle"

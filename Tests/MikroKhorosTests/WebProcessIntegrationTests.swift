@@ -360,7 +360,6 @@ final class WebProcessIntegrationTests: XCTestCase {
       configuration.timeoutIntervalForRequest = 10
       configuration.timeoutIntervalForResource = 20
       configuration.httpMaximumConnectionsPerHost = 1
-      configuration.httpShouldUsePipelining = false
       let client = URLSession(configuration: configuration)
 
       var rootRequest = URLRequest(url: baseURL)

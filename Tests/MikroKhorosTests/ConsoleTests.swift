@@ -358,7 +358,7 @@ final class ConsoleTests: XCTestCase {
       arguments: [
         "--world", world.id,
         "world", "object", "view", "show", agent.genesis.messenger, "threads",
-        "--input", "agent=\"\(agent.id)\"",
+        "--input", "contact=\"agent:\(agent.id)\"",
         "--input", "unread=false",
         "--input", "limit=0",
       ],
@@ -367,7 +367,7 @@ final class ConsoleTests: XCTestCase {
     )
 
     XCTAssertEqual(view.exitStatus, 0, view.standardError)
-    XCTAssertTrue(view.standardOutput.contains("agent_id:"), view.standardOutput)
+    XCTAssertTrue(view.standardOutput.contains("contact_id:"), view.standardOutput)
     XCTAssertTrue(view.standardOutput.contains(agent.id), view.standardOutput)
   }
 

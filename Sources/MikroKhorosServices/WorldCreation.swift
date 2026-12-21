@@ -49,25 +49,6 @@ public final class WorldCreationService: @unchecked Sendable {
     try createWorld(name: name, templateID: nil)
   }
 
-  /// Creates a World from the same explicit selection used by the modular
-  /// Application layer.  Empty and built-in selections retain the legacy
-  /// implementation (including exact default-khoros compatibility); a user
-  /// selection is resolved from the schema-1 template store and materialized
-  /// through the transactional bridge below.
-  public func createWorld(
-    name: String,
-    selection: WorldTemplateSelection
-  ) throws -> WorldCreationResult {
-    switch selection {
-    case .empty:
-      return try createWorld(name: name, templateID: nil)
-    case .builtIn(let id):
-      return try createWorld(name: name, templateID: id.rawValue)
-    case .user:
-      return try createUserTemplateWorld(name: name, selection: selection)
-    }
-  }
-
   /// Convenience overload for clients that already use the typed modular
   /// request.  The request's `.empty` value is intentional; a caller must
   /// select `.builtIn(default-khoros)` to obtain the standard facilities.
@@ -79,73 +60,14 @@ public final class WorldCreationService: @unchecked Sendable {
   /// canonical Empty selection; browser clients send `default-khoros`
   /// explicitly instead of relying on a hidden backend default.
   public func createWorld(name: String, templateID: String?) throws -> WorldCreationResult {
-    do {
-      try WorldCatalogRecord.validateName(name)
-    } catch {
-      throw WorldCreationError.invalidName
-    }
-    if let templateID {
-      _ = try WorldTemplateCatalog.installedCLI().resolve(templateID)
-    }
-
-    let lock = try ProductStateLock(root: layout.canonicalRoot)
-    defer { withExtendedLifetime(lock) {} }
-    try ProductDataResetService.recoverPending(
-      root: layout.canonicalRoot,
-      whileHolding: lock
-    )
-    try ProductStateTransaction.recoverPending(root: layout.canonicalRoot)
-    try PersistentProductBootstrapService(layout: layout).bootstrap(whileHolding: lock)
-
-    let configuration = try ConfigurationStore.load(from: layout.configurationURL)
-    let agents = try AgentStore(
-      url: layout.agentURL,
-      maximumBytes: configuration.runtime.maximumAgentStoreBytes
-    )
-    let inventory = try InventoryStore(
-      url: layout.inventoryURL,
-      packageDirectory: layout.packagesDirectoryURL,
-      limits: configuration.runtime,
-      runtimeRegistry: .installedCLI()
-    )
-    let worlds = try WorldCatalogStore(
-      url: layout.catalogURL,
-      maximumBytes: configuration.runtime.maximumWorldBytes
-    )
-    let treasuryStore = try TreasuryAuthorityStore(
-      url: layout.treasuryURL,
-      maximumBytes: configuration.runtime.maximumWorldBytes
-    )
-    let treasuryAuthority: TreasuryAuthorityState
-    do {
-      treasuryAuthority = try treasuryStore.load()
-    } catch {
-      guard (error as? MikroKhorosError)?.issue.code == "treasury.authority_not_found" else {
-        throw error
-      }
-      treasuryAuthority = try treasuryStore.bootstrap(
-        confirmNoExistingEconomy: agents.allAgents().isEmpty && worlds.document.worlds.isEmpty
-      )
-    }
-
-    return try createWorldAssumingLocked(
-      name: name,
-      templateID: templateID,
-      configuration: configuration,
-      worlds: worlds,
-      inventory: inventory,
-      treasuryAuthority: treasuryAuthority
-    )
+    try createWorld(
+      name: name, selection: templateID.map { .builtIn(id: TemplateID($0)) } ?? .empty)
   }
 
-  /// Creates a World from an exact user-template identity.  The legacy
-  /// `templateApplications` journal is intentionally not used for this path:
-  /// it only understands the historical built-in template catalog.  User
-  /// templates are instead materialized as ordinary, fully-lined concrete
-  /// deployments, so a reload can verify every object from its normal
-  /// `.objectDeployed` evidence without pretending the user definition is a
-  /// built-in template.
-  private func createUserTemplateWorld(
+  /// Resolve every selection under the same recovered product lock. Preflight
+  /// does not register a World. Materialization, references and registration
+  /// share one commit decision for CLI and Web.
+  public func createWorld(
     name: String,
     selection: WorldTemplateSelection
   ) throws -> WorldCreationResult {
@@ -154,6 +76,9 @@ public final class WorldCreationService: @unchecked Sendable {
     } catch {
       throw WorldCreationError.invalidName
     }
+    if case .builtIn(let id) = selection {
+      _ = try WorldTemplateCatalog.installedCLI().resolve(id.rawValue)
+    }
 
     let lock = try ProductStateLock(root: layout.canonicalRoot)
     defer { withExtendedLifetime(lock) {} }
@@ -195,6 +120,53 @@ public final class WorldCreationService: @unchecked Sendable {
       )
     }
 
+    let document = WorldDocument(worldName: name)
+    let worldURL = try layout.worldURL(for: document.worldID)
+    let runtime = try WorldRuntime(
+      document: document,
+      configuration: configuration,
+      inventory: inventory,
+      treasuryAuthority: treasuryAuthority,
+      productRoot: layout.canonicalRoot
+    )
+
+    let templateID: String?
+    let materialize: () throws -> Void
+    switch selection {
+    case .empty:
+      templateID = nil
+      materialize = {}
+    case .builtIn(let id):
+      templateID = id.rawValue
+      let service = WorldTemplateService()
+      let plan = try service.preflight(
+        templateID: id.rawValue, inventory: inventory, runtime: runtime)
+      materialize = { _ = try service.apply(plan, inventory: inventory, runtime: runtime) }
+    case .user(let id, _, _):
+      templateID = id.rawValue
+      let plan = try userTemplatePlan(selection, runtime: runtime, inventory: inventory)
+      materialize = { try self.applyUserTemplate(plan, runtime: runtime, inventory: inventory) }
+    }
+
+    return try ProductApplicationTransactionCoordinator(layout: layout).runLoaded(
+      .crossStoreWorld(
+        worldID: document.worldID, includesCatalog: true, includesAgents: false,
+        includesInventory: true
+      ), whileHolding: lock, inventory: inventory, worlds: worlds
+    ) {
+      try materialize()
+      try ProductWorldWriter.save(runtime, to: worldURL)
+      let record = try worlds.register(document: runtime.document, makeCurrent: true)
+      try worlds.save()
+      return WorldCreationResult(id: record.id, name: record.name, templateID: templateID)
+    }
+  }
+
+  private func userTemplatePlan(
+    _ selection: WorldTemplateSelection,
+    runtime: WorldRuntime,
+    inventory: InventoryStore
+  ) throws -> WorldTemplateApplyPlan {
     let userStore = try UserWorldTemplateStore(
       url: layout.templateStoreURL,
       maximumBytes: UserWorldTemplateStore.defaultMaximumBytes,
@@ -208,16 +180,7 @@ public final class WorldCreationService: @unchecked Sendable {
       throw WorldTemplateError.invalid("Create World requires a user template selection")
     }
 
-    let document = WorldDocument(worldName: name)
-    let worldURL = try layout.worldURL(for: document.worldID)
-    let runtime = try WorldRuntime(
-      document: document,
-      configuration: configuration,
-      inventory: inventory,
-      treasuryAuthority: treasuryAuthority,
-      productRoot: layout.canonicalRoot
-    )
-    let operationID = OperationID("world-create-\(document.worldID)")
+    let operationID = OperationID("world-create-\(runtime.document.worldID)")
     let templateProductService = PersistentWorldTemplateProductService(
       layout: layout,
       acquisitionTimeout: ProductReadContext.webReadLockTimeout,
@@ -233,153 +196,7 @@ public final class WorldCreationService: @unchecked Sendable {
     guard plan.collisions.isEmpty else {
       throw WorldTemplateError.placementConflict
     }
-
-    let priorInventory = inventory.document
-    let priorCatalog = worlds.document
-    let transaction = try ProductStateTransaction.begin(
-      targets: [inventory.url, worlds.url, worldURL],
-      affectedWorldIDs: Set([document.worldID]),
-      root: layout.canonicalRoot
-    )
-    do {
-      try applyUserTemplate(plan, runtime: runtime, inventory: inventory)
-      try saveWorld(runtime, to: worldURL)
-      let record = try worlds.register(document: runtime.document, makeCurrent: true)
-      try worlds.save()
-      try transaction.commit()
-      return WorldCreationResult(
-        id: record.id,
-        name: record.name,
-        templateID: template.id.rawValue
-      )
-    } catch {
-      let operationError = error
-      var recoveryFailures: [String] = []
-      do {
-        try inventory.restoreDocument(priorInventory, persist: false)
-      } catch {
-        recoveryFailures.append("inventory: \(error)")
-      }
-      do {
-        try worlds.restoreDocument(priorCatalog, persist: false)
-      } catch {
-        recoveryFailures.append("world catalog: \(error)")
-      }
-      do {
-        try transaction.rollback()
-      } catch {
-        recoveryFailures.append("product transaction: \(error)")
-      }
-      guard recoveryFailures.isEmpty else {
-        throw Self.recoveryRequired(
-          operation: operationError,
-          recovery: recoveryFailures.joined(separator: "; ")
-        )
-      }
-      throw operationError
-    }
-  }
-
-  /// The shared bare-world operation for a product host that already owns the
-  /// product lock, recovered pending work, and loaded the exact stores below.
-  /// Calling the public locking entry from that state would self-deadlock.
-  package func createBareWorldAssumingLocked(
-    name: String,
-    configuration: RuntimeConfiguration,
-    worlds: WorldCatalogStore,
-    inventory: InventoryStore,
-    treasuryAuthority: TreasuryAuthorityState
-  ) throws -> WorldCreationResult {
-    try createWorldAssumingLocked(
-      name: name,
-      templateID: nil,
-      configuration: configuration,
-      worlds: worlds,
-      inventory: inventory,
-      treasuryAuthority: treasuryAuthority
-    )
-  }
-
-  /// Shared locked implementation used by both the Web service and CLI
-  /// composition root. Source creation, template materialization, Inventory
-  /// references, World bytes, and catalog registration are one recoverable
-  /// product transaction.
-  package func createWorldAssumingLocked(
-    name: String,
-    templateID: String?,
-    configuration: RuntimeConfiguration,
-    worlds: WorldCatalogStore,
-    inventory: InventoryStore,
-    treasuryAuthority: TreasuryAuthorityState
-  ) throws -> WorldCreationResult {
-    try WorldCatalogRecord.validateName(name)
-
-    let document = WorldDocument(worldName: name)
-    let worldURL = try layout.worldURL(for: document.worldID)
-    let runtime = try WorldRuntime(
-      document: document,
-      configuration: configuration,
-      inventory: inventory,
-      treasuryAuthority: treasuryAuthority,
-      productRoot: layout.canonicalRoot
-    )
-    let templatePlan = try templateID.map {
-      try WorldTemplateService().preflight(
-        templateID: $0,
-        inventory: inventory,
-        runtime: runtime
-      )
-    }
-    let priorInventory = inventory.document
-    let priorCatalog = worlds.document
-    let transaction = try ProductStateTransaction.begin(
-      targets: [inventory.url, worlds.url, worldURL],
-      affectedWorldIDs: Set([document.worldID]),
-      root: layout.canonicalRoot
-    )
-    do {
-      if let templatePlan {
-        _ = try WorldTemplateService().apply(
-          templatePlan,
-          inventory: inventory,
-          runtime: runtime
-        )
-      }
-      try saveWorld(runtime, to: worldURL)
-      let record = try worlds.register(document: runtime.document, makeCurrent: true)
-      try worlds.save()
-      try transaction.commit()
-      return WorldCreationResult(
-        id: record.id,
-        name: record.name,
-        templateID: templateID
-      )
-    } catch {
-      let operationError = error
-      var recoveryFailures: [String] = []
-      do {
-        try inventory.restoreDocument(priorInventory, persist: false)
-      } catch {
-        recoveryFailures.append("inventory: \(error)")
-      }
-      do {
-        try worlds.restoreDocument(priorCatalog, persist: false)
-      } catch {
-        recoveryFailures.append("world catalog: \(error)")
-      }
-      do {
-        try transaction.rollback()
-      } catch {
-        recoveryFailures.append("product transaction: \(error)")
-      }
-      guard recoveryFailures.isEmpty else {
-        throw Self.recoveryRequired(
-          operation: operationError,
-          recovery: recoveryFailures.joined(separator: "; ")
-        )
-      }
-      throw operationError
-    }
+    return plan
   }
 
   /// Applies a modular user-template plan to the legacy runtime without
@@ -631,44 +448,5 @@ public final class WorldCreationService: @unchecked Sendable {
         && $0.lineage?.definitionNodeKey == definitionNode
         && runtime.harness.findObject($0.hash) === $0
     }
-  }
-
-  private func saveWorld(_ runtime: WorldRuntime, to worldURL: URL) throws {
-    let references = runtime.activeInventoryArtifactReferences
-    if let inventory = runtime.inventory {
-      let retained = inventory.worldReferences(for: runtime.harness.world.hash)
-        .union(references)
-      try inventory.synchronizeWorldReferences(
-        worldID: runtime.harness.world.hash,
-        credentialHandles: retained.credentialHandles,
-        packageHashes: retained.packageHashes
-      )
-    }
-    try WorldStore.save(
-      runtime.document,
-      to: worldURL,
-      maximumBytes: runtime.configuration.runtime.maximumWorldBytes
-    )
-    if let inventory = runtime.inventory {
-      try inventory.synchronizeWorldReferences(
-        worldID: runtime.harness.world.hash,
-        credentialHandles: references.credentialHandles,
-        packageHashes: references.packageHashes
-      )
-    }
-  }
-
-  private static func recoveryRequired(operation: Error, recovery: String) -> MikroKhorosError {
-    MikroKhorosError.runtime(
-      "product.transaction_recovery_required",
-      "World creation failed and persistent state could not be fully restored",
-      details: [
-        "operation_error": String(describing: operation),
-        "recovery_error": recovery,
-      ],
-      suggestions: [
-        "run `khoros doctor` before trying World creation again"
-      ]
-    )
   }
 }

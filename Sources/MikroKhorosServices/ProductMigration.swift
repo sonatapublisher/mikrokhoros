@@ -154,7 +154,8 @@ public final class ProductMigrationService: @unchecked Sendable {
         "the Inventory schema marker is inconsistent with its decoded state")
     }
 
-    var worldDocuments: [(id: String, url: URL, document: WorldDocument, storedVersion: Int)] = []
+    var worldDocuments: [(url: URL, document: WorldDocument)] = []
+    var validatedWorldIDs: [String] = []
     var migratedWorldIDs: [String] = []
     for record in catalog.allWorlds() {
       let worldURL = try layout.worldURL(for: record.id)
@@ -164,30 +165,11 @@ public final class ProductMigrationService: @unchecked Sendable {
           details: ["world_id": record.id]
         )
       }
-      guard
-        let storedVersion = try Self.storedSchemaVersion(
-          from: worldURL,
-          maximumBytes: configuration.runtime.maximumWorldBytes
-        )
-      else {
-        throw Self.migrationFailure(
-          "the registered world has no schema marker",
-          details: ["world_id": record.id]
-        )
-      }
-      guard
-        storedVersion == 7 || storedVersion == 8
-          || storedVersion == WorldDocument.currentSchemaVersion
-      else {
-        throw Self.migrationFailure(
-          "the registered world has an unsupported schema",
-          details: ["world_id": record.id, "schema": String(storedVersion)]
-        )
-      }
-      let document = try WorldStore.load(
+      let stored = try WorldStore.loadStored(
         from: worldURL,
         maximumBytes: configuration.runtime.maximumWorldBytes
       )
+      let document = stored.document
       guard document.worldID == record.id else {
         throw Self.migrationFailure(
           "the world document identity does not match its catalog record",
@@ -218,24 +200,23 @@ public final class ProductMigrationService: @unchecked Sendable {
       _ = try runtime.validateWorldTemplates(
         catalog: .installedCLI()
       )
-      worldDocuments.append(
-        (id: record.id, url: worldURL, document: runtime.document, storedVersion: storedVersion)
-      )
-      if storedVersion < WorldDocument.currentSchemaVersion {
+      // Retain only the documents the migration will actually replace.
+      validatedWorldIDs.append(record.id)
+      if stored.schemaVersion < WorldDocument.currentSchemaVersion {
+        worldDocuments.append((url: worldURL, document: runtime.document))
         migratedWorldIDs.append(record.id)
       }
     }
 
     let inventoryNeedsMigration = inventory.needsPersistenceMigration
     let targetURLs =
-      [layout.inventoryURL, layout.catalogURL, layout.agentURL, layout.templateStoreURL]
-      + worldDocuments.map(\.url)
-    let affectedWorldIDs = Set(worldDocuments.map(\.id))
+      (inventoryNeedsMigration ? [layout.inventoryURL] : []) + worldDocuments.map(\.url)
+    let affectedWorldIDs = Set(migratedWorldIDs)
     guard inventoryNeedsMigration || !migratedWorldIDs.isEmpty else {
       return ProductMigrationResult(
         inventorySourceSchemaVersion: inventoryStoredVersion,
         migratedWorldIDs: [],
-        validatedWorldIDs: worldDocuments.map(\.id)
+        validatedWorldIDs: validatedWorldIDs
       )
     }
 
@@ -251,7 +232,7 @@ public final class ProductMigrationService: @unchecked Sendable {
         // by a world whose runtime was just validated.
         try inventory.save(garbageCollectCredentials: false)
       }
-      for world in worldDocuments where world.storedVersion < WorldDocument.currentSchemaVersion {
+      for world in worldDocuments {
         try WorldStore.save(
           world.document,
           to: world.url,
@@ -262,7 +243,7 @@ public final class ProductMigrationService: @unchecked Sendable {
       return ProductMigrationResult(
         inventorySourceSchemaVersion: inventoryStoredVersion,
         migratedWorldIDs: migratedWorldIDs,
-        validatedWorldIDs: worldDocuments.map(\.id)
+        validatedWorldIDs: validatedWorldIDs
       )
     } catch let operationError {
       var recoveryErrors: [String] = []
@@ -289,22 +270,58 @@ public final class ProductMigrationService: @unchecked Sendable {
     }
   }
 
-  /// Read-only guard used by ProductReadContext. It verifies the schema
-  /// markers without decoding into a write-capable repository and without
-  /// calling any `loadMigratingIfNeeded` helper.
-  public func requireCurrent(whileHolding lock: ProductStateLock) throws {
+  /// Resolve a writable selection against the catalog before upgrading it.
+  /// Current documents require no scan of other experiments. A genuine
+  /// migration validates the full graph before any upgraded file is written.
+  package func worldForMutation(
+    _ record: WorldCatalogRecord, maximumBytes: Int, whileHolding lock: ProductStateLock
+  ) throws -> WorldDocument {
+    try lock.validate(protecting: layout.canonicalRoot)
+    let url = try layout.worldURL(for: record.id)
+    func checkedWorld() throws -> WorldStore.StoredWorld {
+      let value = try WorldStore.loadStored(from: url, maximumBytes: maximumBytes)
+      guard value.document.worldID == record.id, value.document.worldName == record.name else {
+        throw MikroKhorosError.persistence("the world does not match the selected catalog entry")
+      }
+      return value
+    }
+    let selected = try checkedWorld()
+    if selected.schemaVersion == WorldDocument.currentSchemaVersion { return selected.document }
+    let result = try migrate(whileHolding: lock)
+    guard result.migratedWorldIDs.contains(record.id) else {
+      throw Self.migrationFailure("the selected world could not be upgraded")
+    }
+    let updated = try checkedWorld()
+    guard updated.schemaVersion == WorldDocument.currentSchemaVersion else {
+      throw Self.migrationFailure("the selected world is still on an earlier schema")
+    }
+    return updated.document
+  }
+
+  /// Shared schemas are checked once per read. A world schema is relevant
+  /// only when the request actually opens that exact world.
+  func requireCurrentInventory(whileHolding lock: ProductStateLock) throws -> RuntimeConfiguration {
     try lock.validate(protecting: layout.canonicalRoot)
     let configuration = try ConfigurationStore.load(from: layout.configurationURL)
     if let version = try Self.storedSchemaVersion(
       from: layout.inventoryURL,
       maximumBytes: configuration.runtime.maximumInventoryBytes
     ), version != InventoryDocument.currentSchemaVersion {
+      guard (1..<InventoryDocument.currentSchemaVersion).contains(version) else {
+        throw Self.migrationFailure("this version cannot read the Inventory schema")
+      }
       throw Self.migrationRequired(
         resource: layout.inventoryURL,
         schema: version,
         expected: InventoryDocument.currentSchemaVersion
       )
     }
+    return configuration
+  }
+
+  /// Full product inspection for hosts that explicitly need every schema.
+  public func requireCurrent(whileHolding lock: ProductStateLock) throws {
+    let configuration = try requireCurrentInventory(whileHolding: lock)
     let catalog = try WorldCatalogStore(
       url: layout.catalogURL,
       maximumBytes: configuration.runtime.maximumWorldBytes
@@ -396,7 +413,7 @@ public final class ProductMigrationService: @unchecked Sendable {
         "schema": String(schema),
         "expected_schema": String(expected),
       ],
-      suggestions: ["start khoros normally so product migration can complete"]
+      suggestions: ["back up the complete product directory, then run `khoros init`"]
     )
   }
 

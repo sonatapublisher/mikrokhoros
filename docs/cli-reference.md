@@ -12,6 +12,8 @@ khoros [global-options] console
 Command groups:
 help [<topic>]... [--all]
 Show command help.
+version
+Show the mikrokhoros version and storage schemas.
 web [--port <port>] [--available-port]
 Start mikrokhoros Web.
 init
@@ -56,7 +58,7 @@ agent profile clear <agent-id>
 Detach an AI profile.
 agent retry <agent-id>
 Retry an unread agent notification.
-shell <agent-id> [--action <action>]...
+shell <agent-id> [--action <action>]... [--batch-size <batch-size>] [--expect-operations <expect-operations>]
 Drive one agent through its in-world action shell.
 inventory install <source>
 Add an object source to Inventory.

@@ -4,54 +4,52 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="color-scheme" content="light">
-    <meta name="theme-color" content="#f3efea">
+    <meta name="theme-color" content="#121f30">
     <title>mikrokhoros · World</title>
-    <link rel="icon" href="/icons/phosphor/globe.svg" type="image/svg+xml">
+    <link rel="icon" href="/brand.svg" type="image/svg+xml">
     <link rel="stylesheet" href="/styles.css">
     <script type="module" src="/app.js"></script>
   </head>
   <body>
     <div class="app-shell" id="appShell" data-sidebar="expanded">
-      <aside class="sidebar" aria-label="mikrokhoros navigation">
+      <header class="masthead">
+        <div class="brand-row">
+          <button class="glass-control icon-control" id="sidebarToggle" type="button" aria-label="Collapse sidebar" aria-controls="workspaceSidebar" aria-expanded="true">
+            <img class="control-icon" src="/icons/phosphor/sidebar-simple.svg" alt="">
+          </button>
+          <a class="wordmark" href="/" aria-label="mikrokhoros World">
+            <span class="brand-mark" aria-hidden="true"></span>
+            mikrokhoros
+          </a>
+        </div>
+
+        <nav id="primaryNavigation" class="primary-navigation" aria-label="Main views"></nav>
+        <div class="menu-anchor compact-navigation">
+          <button class="glass-control context-trigger" id="appViewTrigger" type="button" aria-label="Choose mikrokhoros Web view. Current view: World" aria-haspopup="menu" aria-expanded="false" aria-controls="appViewMenu">
+            <img class="control-icon" src="/icons/phosphor/globe.svg" alt="">
+            <span class="control-label">World</span>
+            <img class="control-icon chevron" src="/icons/phosphor/caret-down.svg" alt="">
+          </button>
+          <div class="floating-menu app-view-menu" id="appViewMenu" role="menu" aria-label="mikrokhoros Web views" hidden></div>
+        </div>
+
+        <div class="header-tools">
+          <span class="host-state" id="hostState" role="status">Connecting</span>
+          <button class="glass-control" id="helpButton" type="button" aria-label="Help" aria-haspopup="dialog" aria-controls="helpBackdrop">
+            <img class="control-icon" src="/icons/phosphor/info.svg" alt="">
+            <span class="control-label">Help</span>
+          </button>
+          <button class="glass-control settings-control" id="settingsButton" type="button" aria-label="Settings">
+            <img class="control-icon" src="/icons/phosphor/gear-six.svg" alt="">
+            <span class="control-label">Settings</span>
+          </button>
+        </div>
+      </header>
+
+      <aside class="sidebar" id="workspaceSidebar" aria-label="mikrokhoros navigation">
         <header class="sidebar-header">
-          <div class="brand-row">
-            <a class="wordmark" href="/" aria-label="mikrokhoros World">mikrokhoros</a>
-            <button class="glass-control icon-control" id="sidebarToggle" type="button" aria-label="Collapse sidebar" aria-pressed="false">
-              <img class="control-icon" src="/icons/phosphor/sidebar-simple.svg" alt="">
-            </button>
-          </div>
-
-          <div class="menu-anchor full-width-anchor">
-            <button class="glass-control context-trigger" id="appViewTrigger" type="button" aria-label="Choose mikrokhoros Web view. Current view: World" aria-haspopup="menu" aria-expanded="false" aria-controls="appViewMenu">
-              <img class="control-icon" src="/icons/phosphor/globe.svg" alt="">
-              <span class="control-label">World</span>
-              <img class="control-icon chevron" src="/icons/phosphor/caret-down.svg" alt="">
-            </button>
-            <div class="floating-menu app-view-menu" id="appViewMenu" role="menu" aria-label="mikrokhoros Web views" hidden>
-              <button class="menu-row is-selected" type="button" role="menuitemradio" aria-checked="true" data-app-view="world">
-                <img class="menu-icon" src="/icons/phosphor/globe.svg" alt="">
-                <span>World</span>
-                <img class="menu-check" src="/icons/phosphor/check.svg" alt="Current view">
-              </button>
-              <button class="menu-row" type="button" role="menuitemradio" aria-checked="false" data-app-view="agentManager">
-                <img class="menu-icon" src="/icons/phosphor/user-plus.svg" alt="">
-                <span>Agent Manager</span>
-                <img class="menu-check" src="/icons/phosphor/check.svg" alt="Current view" hidden>
-              </button>
-              <button class="menu-row" type="button" role="menuitemradio" aria-checked="false" data-app-view="inventory">
-                <img class="menu-icon" src="/icons/phosphor/archive.svg" alt="">
-                <span>Inventory</span>
-                <img class="menu-check" src="/icons/phosphor/check.svg" alt="Current view" hidden>
-              </button>
-              <button class="menu-row" type="button" role="menuitemradio" aria-checked="false" data-app-view="templates">
-                <img class="menu-icon" src="/icons/phosphor/file-text.svg" alt="">
-                <span>Templates</span>
-                <img class="menu-check" src="/icons/phosphor/check.svg" alt="Current view" hidden>
-              </button>
-            </div>
-          </div>
-
           <div class="menu-anchor full-width-anchor" id="worldContextPicker">
+            <h2 class="section-label">Current world</h2>
             <button class="glass-control context-trigger" id="worldTrigger" type="button" aria-label="Choose world" aria-haspopup="menu" aria-expanded="false" aria-controls="worldMenu">
               <img class="control-icon" src="/icons/phosphor/globe.svg" alt="">
               <span class="control-label ellipsis" id="worldTriggerLabel">Loading world…</span>
@@ -86,23 +84,20 @@
           </section>
 
           <section class="sidebar-section objects-section" aria-labelledby="objectsHeading">
-            <h2 class="section-label" id="objectsHeading">Objects</h2>
+            <h2 class="section-label" id="objectsHeading">In this space</h2>
+            <div id="spaceObjects" class="sidebar-list"></div>
             <div class="sidebar-list">
-              <button class="sidebar-row inventory-row" id="inventoryShortcut" type="button" aria-label="Inventory">
+              <button class="sidebar-row inventory-row" id="inventoryShortcut" type="button" aria-label="All world objects">
                 <span class="row-icon neutral-icon"><img src="/icons/phosphor/archive.svg" alt=""></span>
                 <span class="row-copy">
-                  <span class="row-title">Inventory</span>
+                  <span class="row-title">All world objects</span>
                   <span class="row-subtitle" id="inventoryCount"></span>
                 </span>
               </button>
-              <button class="sidebar-row world-object-index-row" id="worldObjectIndexButton" type="button" aria-label="World objects" aria-haspopup="dialog" aria-expanded="false" hidden>
-                <span class="row-icon neutral-icon"><img src="/icons/phosphor/ph-cube.svg" alt=""></span>
-                <span class="row-copy">
-                  <span class="row-title">World objects</span>
-                  <span class="row-subtitle" id="worldObjectIndexCount"></span>
-                </span>
-              </button>
-              <div id="pinnedObjects"></div>
+              <div class="pins-section">
+                <h2 class="section-label">Pinned</h2>
+                <div id="pinnedObjects"></div>
+              </div>
             </div>
           </section>
         </div>
@@ -110,23 +105,13 @@
         <div class="sidebar-scroll domain-sidebar" id="domainSidebar" hidden>
           <label class="domain-search-wrap" for="domainSearch">
             <img src="/icons/phosphor/magnifying-glass.svg" alt="">
-            <input id="domainSearch" type="search" placeholder="Search" autocomplete="off" spellcheck="false">
+            <input id="domainSearch" type="search" maxlength="128" aria-label="Search" placeholder="Search" autocomplete="off" spellcheck="false">
           </label>
           <div class="domain-sidebar-content" id="domainSidebarContent" aria-label="Current view"></div>
           <div class="domain-sidebar-action" id="domainSidebarAction"></div>
         </div>
-
-        <footer class="sidebar-footer">
-          <button class="glass-control" id="helpButton" type="button" aria-label="Help" aria-haspopup="dialog" aria-controls="helpBackdrop">
-            <img class="control-icon" src="/icons/phosphor/info.svg" alt="">
-            <span class="control-label">Help</span>
-          </button>
-          <button class="glass-control settings-control" id="settingsButton" type="button" aria-label="Settings">
-            <img class="control-icon" src="/icons/phosphor/gear-six.svg" alt="">
-            <span class="control-label">Settings</span>
-          </button>
-        </footer>
       </aside>
+      <div class="sidebar-backdrop" id="sidebarBackdrop" hidden aria-hidden="true"></div>
       <div
         class="sidebar-resize-handle"
         id="sidebarResizeHandle"
@@ -148,6 +133,7 @@
             <button class="glass-control icon-control path-back" id="containerBack" type="button" aria-label="Go to parent container" hidden>
               <img src="/icons/phosphor/arrow-left.svg" alt="">
             </button>
+            <h1 id="spaceTitle">World</h1>
             <code class="structural-path" id="structuralPath" tabindex="0">world</code>
           </div>
           <div class="world-header-actions">
@@ -189,9 +175,9 @@
                   <img class="menu-icon" src="/icons/phosphor/crosshair.svg" alt=""><span>Recenter</span>
                   <kbd>0</kbd>
                 </button>
-                <button class="menu-row" type="button" role="menuitemcheckbox" aria-checked="false" data-view-action="labels">
-                  <img class="menu-icon" src="/icons/phosphor/file-text.svg" alt=""><span>Object labels</span>
-                  <img class="menu-check" src="/icons/phosphor/check.svg" alt="Enabled" hidden>
+                <button class="menu-row" type="button" role="menuitemcheckbox" aria-checked="true" data-view-action="labels">
+                  <img class="menu-icon" src="/icons/phosphor/file-text.svg" alt=""><span>Map labels</span>
+                  <img class="menu-check" src="/icons/phosphor/check.svg" alt="Enabled">
                 </button>
                 <button class="menu-row" type="button" role="menuitem" data-view-action="world-actions">
                   <img class="menu-icon" src="/icons/phosphor/info.svg" alt=""><span>World details…</span>
@@ -210,12 +196,32 @@
             <h1>Opening World…</h1>
             <p>Reading the selected mikrokhoros world.</p>
           </div>
-          <div class="zoom-indicator" id="zoomIndicator" aria-live="polite">100%</div>
+        </section>
+
+        <section class="map-instruments" aria-label="Map controls">
+          <div class="map-selection">
+            <img class="control-icon" src="/icons/phosphor/crosshair.svg" alt="">
+            <code id="mapCoordinate">X —  Y —</code>
+            <span class="map-summary ellipsis" id="mapSummary"></span>
+          </div>
+          <div class="map-controls">
+            <button type="button" data-map-action="recenter" title="Recenter map (0)" aria-label="Recenter map">
+              <img class="control-icon" src="/icons/phosphor/crosshair.svg" alt="">
+              <span>Recenter</span>
+            </button>
+            <button type="button" data-map-action="zoom-out" title="Zoom out (−)" aria-label="Zoom out">
+              <img class="control-icon" src="/icons/phosphor/magnifying-glass-minus.svg" alt="">
+            </button>
+            <span class="zoom-indicator" id="zoomIndicator" aria-live="polite">100%</span>
+            <button type="button" data-map-action="zoom-in" title="Zoom in (+)" aria-label="Zoom in">
+              <img class="control-icon" src="/icons/phosphor/magnifying-glass-plus.svg" alt="">
+            </button>
+          </div>
         </section>
 
         <section class="world-console-dock" id="worldConsoleDock" aria-label="World command console">
           <section class="world-console-panel" id="worldConsolePanel" aria-label="World command information">
-            <button class="console-resize-handle" id="consoleResizeHandle" type="button" role="separator" aria-label="Resize command information panel" aria-orientation="horizontal" aria-valuemin="140" aria-valuemax="520" aria-valuenow="220">
+            <button class="console-resize-handle" id="consoleResizeHandle" type="button" role="separator" aria-label="Resize command information panel" aria-orientation="horizontal" aria-valuemin="140" aria-valuemax="520" aria-valuenow="140">
               <span aria-hidden="true"></span>
             </button>
             <div class="console-tabs" role="tablist" aria-label="World command information">
@@ -238,7 +244,11 @@
             <div class="console-panel-body">
               <div class="console-tabpanel" id="consoleOutputPanel" role="tabpanel" aria-labelledby="consoleOutputTab">
                 <div class="console-output-log" id="consoleOutputLog" role="log" aria-live="polite" aria-relevant="additions text">
-                  <p class="console-empty-state" id="consoleOutputEmpty">Command output will appear here.</p>
+                  <p class="console-empty-state" id="consoleOutputEmpty">
+                    <strong>No commands yet</strong>
+                    <span class="command-example">Run <code>world show</code> to inspect this world, or select a cell on the map.</span>
+                    <span class="command-unavailable">Select an available world to run commands here.</span>
+                  </p>
                 </div>
               </div>
               <div class="console-tabpanel console-context-panel" id="consoleAgentPanel" role="tabpanel" aria-labelledby="consoleAgentTab" hidden>
@@ -268,12 +278,13 @@
 
           <div class="command-suggestions" id="commandSuggestions" role="listbox" aria-label="Command suggestions" hidden></div>
           <form class="world-command-capsule" id="worldCommandForm" autocomplete="off">
-            <span class="command-prompt" aria-hidden="true">›</span>
+            <span class="command-prompt" aria-hidden="true">❯</span>
             <div class="command-editor">
               <pre class="command-highlight" id="commandHighlight" aria-hidden="true"></pre>
               <input class="world-command-input" id="worldCommandInput" name="command" type="text" role="combobox" aria-label="mikrokhoros World command" aria-autocomplete="list" aria-controls="commandSuggestions" aria-expanded="false" aria-activedescendant="" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="4096" placeholder="world show">
             </div>
             <button class="command-submit" id="worldCommandSubmit" type="submit" aria-label="Run command">
+              <span>Run</span>
               <img class="control-icon" src="/icons/phosphor/arrow-elbow-down-left.svg" alt="">
             </button>
             <button class="console-minimize" id="consoleMinimize" type="button" aria-label="Minimize command information" aria-controls="worldConsolePanel" aria-expanded="true">
@@ -315,7 +326,7 @@
       </main>
 
       <div class="dialog-backdrop action-sheet-backdrop" id="actionBackdrop" hidden>
-        <section class="native-action-dialog" id="actionDialog" role="dialog" aria-modal="true" aria-label="Contextual action" tabindex="-1">
+        <section class="native-action-dialog" id="actionDialog" role="dialog" aria-modal="true" aria-labelledby="actionHeading" tabindex="-1">
           <button class="dialog-close" id="actionDialogClose" type="button" aria-label="Close action">
             <img src="/icons/phosphor/x.svg" alt="">
           </button>
@@ -468,6 +479,7 @@
                 <code id="inspectorType">object</code>
               </div>
             </div>
+            <nav class="inspector-tabs" id="inspectorNav" role="tablist" aria-label="Object interface pages" aria-orientation="horizontal"></nav>
             <div class="inspector-actions">
               <button class="modal-control" id="openContainerButton" type="button" aria-label="Open container" hidden>
                 <img class="control-icon" src="/icons/phosphor/globe.svg" alt=""><span>Open container</span>
@@ -480,13 +492,8 @@
               </button>
             </div>
           </header>
-          <div class="inspector-layout">
-            <aside class="inspector-nav" aria-label="Object interface sections">
-              <div class="object-identity" id="inspectorIdentity"></div>
-              <nav id="inspectorNav" role="tablist" aria-label="Object interface pages"></nav>
-            </aside>
-            <div class="inspector-content" id="inspectorContent"></div>
-          </div>
+          <div class="object-identity" id="inspectorIdentity" aria-label="Exact object identity" hidden></div>
+          <div class="inspector-content" id="inspectorContent"></div>
         </section>
       </div>
 
@@ -496,7 +503,7 @@
             <div>
               <p class="workspace-eyebrow">Reference</p>
               <h1 id="helpTitle">mikrokhoros help</h1>
-              <p id="helpDescription">Search actions and keyboard shortcuts. Press / anywhere outside a field to open this reference.</p>
+              <p id="helpDescription">Find a command, action or keyboard shortcut.</p>
             </div>
             <button class="modal-control modal-icon-control" id="helpClose" type="button" aria-label="Close help">
               <img class="control-icon" src="/icons/phosphor/x.svg" alt="">
@@ -504,7 +511,7 @@
           </header>
           <label class="help-search-wrap" for="helpSearch">
             <img src="/icons/phosphor/magnifying-glass.svg" alt="">
-            <input id="helpSearch" type="search" placeholder="Search commands, fields, and shortcuts" autocomplete="off" spellcheck="false">
+            <input id="helpSearch" type="search" aria-label="Search help" placeholder="Search commands, fields, and shortcuts" autocomplete="off" spellcheck="false">
             <kbd>/</kbd>
           </label>
           <div class="help-results" id="helpResults"></div>
@@ -515,5 +522,8 @@
       <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
       <div class="sr-only" id="liveRegion" aria-live="polite"></div>
     </div>
+    <!-- Generic Object SDK menus mount here so inspector/dialog clipping and
+         local stacking contexts cannot hide keyboard or pointer choices. -->
+    <div class="web-overlay-portal" id="webOverlayPortal"></div>
   </body>
 </html>

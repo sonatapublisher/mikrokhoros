@@ -21,8 +21,8 @@ different product layers relate, or which surface is appropriate for a task.
 | Repository setup and contribution checks | [Contributing guide](../CONTRIBUTING.md) |
 
 The CLI and `khoros web` are complete local human interfaces over the same native
-service and runtime layers. The browser is organized around the product
-domains: World, Agent Manager, Inventory, Templates, and fixed Settings.
+service and runtime layers. The browser groups work into World, Agent Manager,
+Inventory, Templates and Settings.
 Searchable Help contains the full command reference, while contextual action sheets
 run the exact operation selected from a domain view. The Hall, cross-world
 networking, network Wallets, external settlement, and blockchain consensus are
@@ -138,18 +138,12 @@ marker as permission. Start a separate host with `--port` or `--available-port`.
 An unknown local listener likewise requires a different port. The marker is bounded
 diagnostic guidance only.
 
-The fixed-port host deliberately does not enable cross-process socket address reuse.
-If a process was interrupted while the operating system is still releasing the exact
-port, the command retries that same port for a bounded interval and reports
-`web.port_releasing` when no listener can be confirmed but the address is not ready.
-Wait briefly and retry, or use `--available-port` when a different port is acceptable.
-The command never silently changes a stable or explicit port. `web.port_unavailable`
-means the probe confirmed an existing local listener; never reuse that listener or
-infer permission from its marker. The fixed-port host deliberately does not enable
-cross-process socket address reuse. If a process was interrupted while the
-operating system is still releasing the exact port, the command retries that same
-port for a bounded interval and reports `web.port_releasing`; wait briefly and
-retry, or use `--available-port` when a different port is acceptable.
+A restart retries the same port for a bounded interval. If a listener answers,
+`web.port_unavailable` means it is already in use. If the address is still being
+released and no listener can be confirmed, the host reports `web.port_releasing`.
+Wait briefly and retry, or use `--available-port` when a different port is
+acceptable. The [bind policy](security.md#loopback-browser-boundary) accounts
+for platform differences. The fixed-port command never chooses another port.
 
 The Web boundary is intentionally trusted for local development and single-user
 operation: any local process that can reach the loopback listener can make the same
@@ -181,16 +175,27 @@ The World page reads the same canonical product state as the CLI. It can switch 
 route-local world, focus and follow agents, pan or zoom the map, inspect cells, open
 nested containers, review human Notifications, keep local pinned shortcuts, and
 render the selected exact world object's `ObjectManagementInterface`. The World menu
-always ends with `Create new world`; it opens a compact form that commits a bare
-world, makes it current, and opens its exact route. Add agent places one existing
-user-owned identity at explicit integer coordinates without starting follow. The
-bottom command dock is an intentional bounded exact-world interface: its autocomplete
-and output are limited to the commands allowed there. Searchable Help remains the
-full command reference; domain actions open from their relevant page or selected
-entity.
+always ends with `Create new world`. Pick a template or choose **Empty** for a
+bare world. The default is `default-khoros`. Add agent places an existing identity
+at explicit integer coordinates without starting follow. On an empty cell, choose
+**Add object** to place a source. Both selectors show page controls for long
+lists. Browsing leaves your choice unchanged until you select a row. Press
+Escape to close the list and return to the field. Press it again to cancel.
 
-Use the app-view dropdown for Agent Manager, Inventory, and Templates.
-Settings is the fixed sidebar-footer control:
+Use **In this space** to inspect a placed object by name and coordinates.
+**All world objects** opens the selected world’s paginated index, including
+nested and held items. The command field below the map offers only the commands
+allowed for the selected world. Press `1`, `2` or `3` for Output, Agent or
+Object. Move to a cell and press `C` on a detail tab to keep that coordinate
+while inspecting another. Use `0` on the map to recenter. Press `/` outside an
+editable field to search Help.
+
+The top bar opens the following views. At narrow widths, use the current view
+menu for Agent Manager, Inventory and Templates. Settings stays in the top bar.
+
+Long lists show a range, a total and page controls. Search by name or ID across
+pages. Clearing search restores the unfiltered catalog. A selected source or
+template can have additional pages of components.
 
 - **Agent Manager** creates and inspects identities, configuration, profiles,
   assignment, presence, and lifecycle equipment. Equipment links open each exact
@@ -198,7 +203,10 @@ Settings is the fixed sidebar-footer control:
   controls in this view. Non-spatial equipment keeps its canonical structural path
   without receiving a fabricated world coordinate. Retry is shown only when an
   active agent with a profile has a positive safe pending-work count; the page never
-  exposes the content of that queued work.
+  exposes the content of that queued work. **Edit profile** fetches the selected
+  agent's editable fields. Local working directories and environment variable
+  names remain in the CLI. Changing the provider or endpoint may require setting
+  those host options again with `khoros agent profile set`.
 - **Inventory** has a **General** section followed by one section for each World.
   Its content area is a grid of object sources. Selecting a source opens its typed
   **Config** interface: declared fields, actions, views, and Notification contracts.
@@ -219,11 +227,10 @@ Settings is the fixed sidebar-footer control:
   automatically and shows an informational line instead of another confirmation.
   The source detail shows readiness requirements, source origin, and exact World
   scope without revealing secret values.
-- **Templates** presents every available root and owned-object placement as Object
-  and Placement rows. Placement names the parent space and requested
-  coordinate when declared; trusted `default-khoros` currently has nine rows. Status
-  and application collect an exact World inside their action, Create World is in the
-  compact overflow menu, and the view has no persistent World picker.
+- **Templates** shows the object, definition and requested placement for each
+  listed root or owned object. The built-in `default-khoros` has nine placements.
+  **Create World** opens the creation form. Status and application collect an
+  exact world inside their action.
 - **Settings** handles setup, status, configuration, adapters, the finite web-host
   status projection, and the destructive product-data reset. Reset names the exact
   product root, requires two confirmations, and keeps the second confirmation locked
@@ -401,6 +408,14 @@ holding select <1|2|3|4>
 object (<function> (<argument>) ...)
 inspect [here|held]
 ```
+
+Each submitted interactive line is saved before you see its result. You can
+leave the prompt open while another client works. The shell keeps the exact
+agent and world IDs and reloads their current information before each turn.
+If the agent has left the world, reopen the shell with its current assignment.
+A single invocation with several `--action` options submits one action batch.
+Replaying a saved journal reconstructs recorded outcomes. Asking a model for
+another answer can yield different actions.
 
 The first world entry places an `eye.object` in holding 1. Each agent has four
 independent holding roots; holding 1 begins as primary, and `holding select` changes
@@ -644,7 +659,8 @@ The default product root is `~/.mikrokhoros`:
 │   └── <opaque-private-key-handle>
 └── worlds/
     ├── index.json
-    └── <world-id>.json
+    ├── <world-id>.json
+    └── <world-id>.journal/    (when history is paged)
 ```
 
 - `config.json` contains human-owned limits and defaults.
@@ -663,10 +679,12 @@ The default product root is `~/.mikrokhoros`:
   creation time, and opaque private-credential handle. Private key bytes remain in
   `treasury-credentials/`.
 - `worlds/index.json` holds the bounded world catalog and current-world pointer.
-  Each `worlds/<world-id>.json` contains that world's journal, agent snapshots,
-  holdings, deployment snapshots, listeners, Notifications, Merchant stock rules, Wallet snapshot
-  and signed record chain, operation envelopes, and model histories. World documents
-  use schema 8 and may contain bounded native provider continuations.
+  Each `worlds/<world-id>.json` stores either a schema 9 world or the head of
+  a segmented world. Keep the matching `<world-id>.journal/` directory with
+  its head. Together they hold the history, agent snapshots, holdings,
+  deployments, listeners, Notifications, Merchant stock rules, Wallet records
+  and model histories. Those histories can include provider continuations.
+  See [long experiments](long-experiments.md) for storage limits and recovery.
 
 `MIKROKHOROS_HOME` selects another complete product root for isolated development and
 automation. `--config <file>` overrides configuration for one command. Product data
@@ -717,12 +735,21 @@ result; the tour index includes focused recovery guidance.
 
 ### Compatibility boundary
 
-The current storage contract is world schema 8, AgentStore schema 3, and
-administrative snapshot schema 2. World schema 7 is upgraded transactionally by
-adding an empty provider-continuation map. Coin/single-hand and older world files are
-rejected before load. mikrokhoros has no other automatic migration, explicit legacy
-import, or compatibility conversion. The retired `--workspace` option returns
-unsupported-format guidance and never mutates state.
+This version writes World schema 9, Inventory schema 5, AgentStore schema 3
+and administrative snapshot schema 2.
+
+Stop writers and back up the entire product root before upgrading. Keep the
+old executable. Point `MIKROKHOROS_HOME` at a private copy of the backup.
+Run `khoros init` and then `khoros doctor`. Check the selected world and
+its operation count. A read that returns `product.migration_required` leaves
+the old files in place until you run the upgrade.
+
+The upgrade accepts Inventory 4 and World 7 or 8. World 7 first gains an
+empty provider-continuation map. The runtime preserves the exact supported
+alpha facilities, IDs, custody and history. It rejects Coin, single-hand
+and unrecognized formats. The retired `--workspace` option leaves data
+untouched. An older executable cannot read a segmented world. To roll
+back, use the original backup and the matching executable.
 
 ## Further reading
 

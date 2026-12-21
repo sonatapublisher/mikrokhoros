@@ -455,7 +455,13 @@ class PublicSurfaceTests(unittest.TestCase):
         CHECK.validate_facts(facts)
         CHECK.validate_assets(facts)
         self.assertEqual(CHECK.validate_url_claims(facts), [])
-        self.assertEqual(len(facts["approvedAssets"]), 4)
+        self.assertEqual(len(facts["approvedAssets"]), 5)
+        self.assertEqual(facts["approvedAssets"][-1]["path"], "assets/mikrokhoros-lab.png")
+        for asset in facts["approvedAssets"][:4]:
+            reviewed = CHECK.git_bytes(
+                "show", f"4c993ecb86c73b18512e94fb0787ae36660bbe87:{asset['path']}"
+            )
+            self.assertEqual(reviewed, (ROOT / asset["path"]).read_bytes())
         self.assertEqual(facts["canonical"]["productURL"], "https://mikrokhoros.org/")
         self.assertEqual([cta["label"] for cta in facts["allowedCTAs"]], [
             "View source",

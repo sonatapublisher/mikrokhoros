@@ -1635,9 +1635,17 @@ public final class Harness {
     let destinationTitle =
       destination.threads.first(where: { $0.id == threadID })?.title
       ?? "Conversation with \(sender.name)"
-    _ = try source.ensureThread(id: threadID, title: sourceTitle)
+    _ = try source.ensureThread(
+      id: threadID,
+      title: sourceTitle,
+      contact: .agent(recipient.hash)
+    )
     if destination !== source {
-      _ = try destination.ensureThread(id: threadID, title: destinationTitle)
+      _ = try destination.ensureThread(
+        id: threadID,
+        title: destinationTitle,
+        contact: .agent(sender.hash)
+      )
     }
 
     let id = nextRuntimeIdentity()
@@ -1695,9 +1703,13 @@ public final class Harness {
     }
   }
 
-  public func selfState(_ agent: Agent) throws -> String {
+  func prepareObservation(_ agent: Agent) throws {
     try requireActive(agent)
     try (agent.space.owner as? LiveWorldObject)?.prepareForInteraction(harness: self)
+  }
+
+  public func selfState(_ agent: Agent) throws -> String {
+    try prepareObservation(agent)
     var lines = [
       "agent:",
       "  id: \(yamlScalar(agent.hash, limit: 128))",

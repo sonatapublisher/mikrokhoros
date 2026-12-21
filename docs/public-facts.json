@@ -69,7 +69,7 @@
     "license": "https://www.apache.org/licenses/LICENSE-2.0"
   },
   "assetReview": {
-    "baselineRevision": "4c993ecb86c73b18512e94fb0787ae36660bbe87",
+    "baselineRevision": "a95d15c0aeae6ca3ad99e88b3f5495fdbc449aad",
     "geometryUnchanged": true,
     "colorsUnchanged": true
   },
@@ -105,6 +105,14 @@
       "height": 853,
       "role": "design reference",
       "provenance": "tracked repository asset; reviewed without geometry or color changes"
+    },
+    {
+      "path": "assets/mikrokhoros-lab.png",
+      "sha256": "744aafa1a0e10aec4e45318328d974916db50bc0087e71ae24cbb6919caa90ea",
+      "width": 2560,
+      "height": 1600,
+      "role": "beta World view",
+      "provenance": "local browser capture from a fresh default world with one unprofiled agent"
     }
   ],
   "allowedCTAs": [

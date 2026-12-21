@@ -1412,3 +1412,52 @@ private func applyDefaultKhoros(
   )
   _ = try service.apply(plan, inventory: inventory, runtime: runtime)
 }
+
+extension InventoryTests {
+  func testReportRetentionResealsOldPagesAndPreservesTurnOrder() throws {
+    let fixture = try fixture()
+    defer { try? FileManager.default.removeItem(at: fixture.root) }
+    let source = try installedReadyObject(fixture)
+    let config = try RuntimeConfiguration(
+      runtime: RuntimeLimits.defaults.setting(.maximumRetainedReports, to: 1))
+    let world = try testWorldRuntime(configuration: config, inventory: fixture.inventory)
+    let deployment = try world.deployInventoryObject(source.id, at: Coordinate(x: 5, y: 5))
+    let object = try XCTUnwrap(world.harness.findObject(deployment.snapshot.objectID))
+    let agent = try world.createAgent(name: "agent")
+    _ = try world.addAgent(agent, at: Coordinate(x: 20, y: 20))
+    try world.setListener(true, objectQuery: object.hash)
+    let lock = try ProductStateLock(root: fixture.root)
+    defer { withExtendedLifetime(lock) {} }
+    let file = fixture.root.appendingPathComponent("worlds").appendingPathComponent(
+      "\(world.document.worldID).json")
+    for _ in 0..<13 { _ = try world.run("move north", for: agent) }
+    _ = try object.invoke("emit", arguments: [], harness: world.harness, agent: agent)
+    let prior = try XCTUnwrap(world.reports.first)
+    for _ in 0..<621 { _ = try world.run("move east", for: agent) }
+    try world.persistForTransaction(to: file)
+    let pages = try XCTUnwrap(world.document.journal?.pages)
+    _ = try object.invoke("emit", arguments: [], harness: world.harness, agent: agent)
+    XCTAssertEqual(world.reports.count, 1)
+    XCTAssertNotEqual(world.reports.first?.id, prior.id)
+    for _ in 0..<168 { _ = try world.run("move south", for: agent) }
+    let expected = world.document.events
+    let directory = try WorldJournalFiles.directory(for: file, create: false)
+    let first = try XCTUnwrap(pages.first)
+    let original = directory.appendingPathComponent("\(first).json")
+    let transaction = try ProductStateTransaction.begin(
+      targets: [file], affectedWorldIDs: [world.document.worldID], root: fixture.root)
+    try world.persistForTransaction(to: file)
+    XCTAssertNotEqual(world.document.journal?.pages.first, pages.first)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: original.path))
+    try transaction.commit()
+    XCTAssertFalse(FileManager.default.fileExists(atPath: original.path))
+    XCTAssertEqual(world.document.events, expected)
+    _ = try world.run("move east", for: agent)
+    try world.persistForTransaction(to: file)
+    let restored = try testWorldRuntime(
+      document: WorldStore.load(from: file), configuration: config, inventory: fixture.inventory)
+    XCTAssertEqual(restored.reports.map(\.id), world.reports.map(\.id))
+    XCTAssertEqual(restored.activity.map(\.id), world.activity.map(\.id))
+    XCTAssertEqual(try restored.harness.resolveAgent(agent.hash).coordinate, agent.coordinate)
+  }
+}

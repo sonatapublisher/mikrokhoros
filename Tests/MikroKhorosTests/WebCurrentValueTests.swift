@@ -61,7 +61,7 @@ final class WebCurrentValueTests: XCTestCase {
     let presentation = try XCTUnwrap(projected.presentation)
     XCTAssertEqual(
       presentation.regions.map(\.id),
-      ["agents", "threads", "conversation"]
+      ["contacts", "threads", "conversation"]
     )
     XCTAssertEqual(
       presentation.regions.map(\.role),
@@ -69,6 +69,20 @@ final class WebCurrentValueTests: XCTestCase {
     )
     XCTAssertEqual(presentation.regions[2].viewID, "conversation")
     XCTAssertEqual(presentation.regions[2].actionID, "send")
+
+    let send = try XCTUnwrap(projected.actions.first { $0.id == "send" })
+    XCTAssertEqual(send.usingOperationID, FirstPartyPackageID.messengerSendOperation)
+    let contactsView = try XCTUnwrap(projected.views.first { $0.id == "contacts" })
+    XCTAssertEqual(
+      contactsView.resultSchema,
+      .array(
+        .object([
+          "id": .scalar(.text),
+          "name": .scalar(.text),
+          "kind": .scalar(.text),
+        ])
+      )
+    )
 
     let encoded = try JSONEncoder().encode(projected)
     let roundTrip = try JSONDecoder().decode(
@@ -87,6 +101,53 @@ final class WebCurrentValueTests: XCTestCase {
     XCTAssertEqual(encodedRegions[0]["role"] as? String, "context")
     XCTAssertEqual(encodedRegions[1]["view_id"] as? String, "threads")
     XCTAssertEqual(encodedRegions[2]["action_id"] as? String, "send")
+    let encodedAction = try XCTUnwrap(
+      (json["actions"] as? [[String: Any]])?.first { ($0["id"] as? String) == "send" }
+    )
+    XCTAssertEqual(
+      encodedAction["usingOperationID"] as? String,
+      FirstPartyPackageID.messengerSendOperation
+    )
+    let encodedView = try XCTUnwrap(
+      (json["views"] as? [[String: Any]])?.first { ($0["id"] as? String) == "contacts" }
+    )
+    XCTAssertNotNil(encodedView["resultSchema"] as? [String: Any])
+  }
+
+  func testManagementProjectionKeepsOptionalContractMetadataBackwardCompatibleAndBounded() throws {
+    let legacyAction = Data(
+      #"{"id":"run","summary":"","parameters":[],"inputTypes":{},"inputDefaults":{},"inputChoices":{},"mutating":false,"requiredCapabilityIDs":[],"scope":"inventory","result":{}}"#
+        .utf8
+    )
+    let decodedAction = try JSONDecoder().decode(
+      NativeManagementAction.self,
+      from: legacyAction
+    )
+    XCTAssertNil(decodedAction.usingOperationID)
+
+    let legacyView = Data(
+      #"{"id":"status","summary":"","source":"state","scope":"inventory","result":{}}"#.utf8
+    )
+    let decodedView = try JSONDecoder().decode(NativeManagementView.self, from: legacyView)
+    XCTAssertNil(decodedView.resultSchema)
+
+    let tooManyFields = Dictionary(
+      uniqueKeysWithValues: (0...32).map {
+        ("field-\($0)", ManagementValueSchema.scalar(.text))
+      }
+    )
+    let oversized = try ManagementView(
+      id: "oversized",
+      resultSchema: .object(tooManyFields)
+    )
+    let service = WebProjectionService(
+      layout: ProductLayout(canonicalRoot: FileManager.default.temporaryDirectory)
+    )
+    let interface = try ObjectManagementInterface(views: [oversized])
+    let projected = service.managementContract(
+      for: interface
+    )
+    XCTAssertNil(projected.views.first?.resultSchema)
   }
 
   func testManagementPresentationProjectionRejectsUnboundedOrInvalidRegions() throws {
@@ -350,6 +411,8 @@ final class WebCurrentValueTests: XCTestCase {
       CommandCatalog.all.first(where: { $0.kind == .agentProfileSet })
     )
     let profileDescriptor = CLIWebCapabilityRegistry.descriptor(for: profile)
+    XCTAssertFalse(
+      profileDescriptor.fields.contains { ["credential-env", "working-directory"].contains($0.id) })
     let profileName = try XCTUnwrap(profileDescriptor.fields.first { $0.id == "name" })
     let endpoint = try XCTUnwrap(profileDescriptor.fields.first { $0.id == "endpoint" })
     XCTAssertEqual(profileName.kind, "text")
@@ -453,12 +516,16 @@ final class WebCurrentValueTests: XCTestCase {
         .first
     )
     XCTAssertEqual(row.maximumActionsPerResponse, 8)
-    XCTAssertEqual(row.profileValues?["name"], "Saved profile")
-    XCTAssertEqual(row.profileValues?["adapter"], "openai")
-    XCTAssertEqual(row.profileValues?["model"], "gpt-test")
-    XCTAssertEqual(row.profileValues?["endpoint"], "https://example.com/v1/responses")
-    XCTAssertEqual(row.profileValues?["max-output-tokens"], "128")
-    XCTAssertEqual(row.profileValues?["credential-env"], "OPENAI_API_KEY")
+    XCTAssertNil(row.profileValues)
+    let projections = WebProjectionService(layout: ProductLayout(canonicalRoot: root))
+    let editor = try XCTUnwrap(projections.profileEditor(agentID: agent.id))
+    XCTAssertEqual(editor.agentID, agent.id)
+    XCTAssertEqual(editor.profileValues?["name"], "Saved profile")
+    XCTAssertEqual(editor.profileValues?["adapter"], "openai")
+    XCTAssertEqual(editor.profileValues?["model"], "gpt-test")
+    XCTAssertEqual(editor.profileValues?["endpoint"], "https://example.com/v1/responses")
+    XCTAssertEqual(editor.profileValues?["max-output-tokens"], "128")
+    XCTAssertNil(editor.profileValues?["credential-env"])
 
     let localAgent = try store.create(name: "Local profile agent", maximumActionsPerResponse: 8)
     let localProfile = try AIProfile(
@@ -476,7 +543,11 @@ final class WebCurrentValueTests: XCTestCase {
         .agents
         .first { $0.id == localAgent.id }
     )
-    XCTAssertEqual(localRow.profileValues?["working-directory"], root.path)
+    XCTAssertNil(localRow.profileValues)
+    let localEditor = try XCTUnwrap(projections.profileEditor(agentID: localAgent.id))
+    XCTAssertNil(localEditor.profileValues?["working-directory"])
+    XCTAssertNil(localEditor.profileValues?["endpoint"])
+    XCTAssertNil(try projections.profileEditor(agentID: String(repeating: "0", count: 32)))
   }
 
   func testCanonicalInventoryAndTemplateWiresDoNotReintroducePackageColumns() throws {
@@ -619,12 +690,78 @@ final class WebCurrentValueTests: XCTestCase {
   func testWorldInspectorUsesOverviewAndGenericUsingPresentation() throws {
     let asset = try XCTUnwrap(WebAssetStore().asset(for: "/app.js"))
     let script = try XCTUnwrap(String(data: asset.data, encoding: .utf8))
+    let markupAsset = try XCTUnwrap(WebAssetStore().asset(for: "/"))
+    let markup = try XCTUnwrap(String(data: markupAsset.data, encoding: .utf8))
+    let stylesAsset = try XCTUnwrap(WebAssetStore().asset(for: "/styles.css"))
+    let styles = try XCTUnwrap(String(data: stylesAsset.data, encoding: .utf8))
 
     XCTAssertTrue(script.contains("{ id: \"overview\", label: \"Overview\""))
     XCTAssertTrue(script.contains("id: \"using\""))
+    XCTAssertTrue(markup.contains("class=\"inspector-tabs\""))
+    XCTAssertTrue(markup.contains("aria-orientation=\"horizontal\""))
+    XCTAssertFalse(markup.contains("class=\"inspector-layout\""))
+    XCTAssertFalse(markup.contains("class=\"inspector-nav\""))
+    XCTAssertTrue(styles.contains("grid-template-rows: auto auto minmax(0, 1fr)"))
+    XCTAssertTrue(
+      styles.contains(
+        "grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr)"
+      )
+    )
+    XCTAssertTrue(styles.contains(".inspector-tabs"))
+    XCTAssertTrue(
+      script.contains(
+        "elements.inspectorIdentity.hidden = section.id !== \"overview\""
+      )
+    )
+    XCTAssertTrue(script.contains("if (event.key === \"ArrowRight\")"))
+    XCTAssertTrue(script.contains("if (event.key === \"ArrowLeft\")"))
     XCTAssertTrue(script.contains("strictWebManagementPresentation"))
     XCTAssertTrue(script.contains("populateManagementPresentation"))
     XCTAssertTrue(script.contains("presentationResolvedValues"))
+    XCTAssertTrue(script.contains("function presentationRegionLabel(region)"))
+    XCTAssertTrue(script.contains("return formatKey(region?.id || \"region\")"))
+    XCTAssertFalse(script.contains("return \"Contacts\""))
+    XCTAssertTrue(
+      script.contains("function presentationItems(payload, region, declaredView = null)")
+    )
+    XCTAssertTrue(script.contains("Array.isArray(payload[region.id])"))
+    XCTAssertTrue(script.contains("const result = declaredView?.result"))
+    XCTAssertTrue(
+      script.contains(
+        "const matchingKeys = resultKeys.filter((key) => "
+          + "Array.isArray(payload[key]))"
+      )
+    )
+    XCTAssertTrue(script.contains("if (matchingKeys.length !== 1) return []"))
+    XCTAssertTrue(script.contains("payload[matchingKeys[0]].slice(0, 256)"))
+    XCTAssertTrue(script.contains("presentationItems(payload, region, declaredView)"))
+    XCTAssertFalse(script.contains("Object.values(payload).find(Array.isArray)"))
+    XCTAssertTrue(script.contains("function presentationActionIsReady(regions, index)"))
+    XCTAssertTrue(script.contains("function presentationRegionUsesSelector(region)"))
+    XCTAssertTrue(script.contains("function appendPresentationSelector(card"))
+    XCTAssertTrue(
+      script.contains(
+        "item.summary || item.preview || item.description || item.sender"
+      )
+    )
+    XCTAssertTrue(script.contains("typeof item?.read === \"boolean\""))
+    XCTAssertTrue(script.contains("item.read ? \"Read\" : \"Delivered\""))
+    XCTAssertTrue(script.contains("object-workspace-item-status"))
+    XCTAssertTrue(script.contains("name: `presentation-${region.id}`"))
+    XCTAssertTrue(script.contains("preserveCurrentLabel: false"))
+    XCTAssertTrue(script.contains("selector.input.dataset.presentationSelector"))
+    XCTAssertTrue(
+      script.contains(
+        "const selectorStack = node(\"div\", \"object-workspace-selector-stack\")"
+      )
+    )
+    XCTAssertTrue(
+      script.contains("const mainSurface = node(\"div\", \"object-workspace-main\")")
+    )
+    XCTAssertTrue(script.contains("object-workspace-vertical"))
+    XCTAssertTrue(script.contains("object-workspace-action-trigger"))
+    XCTAssertTrue(script.contains("objectSubtitle(object)"))
+    XCTAssertTrue(script.contains("icon(index === 0 ? \"info\" : \"cube\")"))
     XCTAssertTrue(
       script.contains("return { root, input, control: input }"),
       "dynamic ObjectSDK fields must satisfy the shared management-control contract"
@@ -635,6 +772,48 @@ final class WebCurrentValueTests: XCTestCase {
     XCTAssertTrue(script.contains("region.action_id"))
     XCTAssertFalse(script.contains("MessengerLayout"))
     XCTAssertFalse(script.contains("MarketplaceForm"))
+    XCTAssertTrue(markup.contains("id=\"webOverlayPortal\""))
+    XCTAssertTrue(styles.contains(".web-overlay-portal"))
+    XCTAssertTrue(script.contains("event.key === \"Escape\" && state.webCombobox"))
+    XCTAssertTrue(script.contains("event.key === \"Escape\" && state.webAutocomplete"))
+    XCTAssertTrue(script.contains("closeWebCombobox({ restoreFocus: true })"))
+    XCTAssertTrue(script.contains("closeWebAutocomplete({ restoreFocus: true })"))
+    XCTAssertTrue(styles.contains("grid-template-columns: minmax(168px, 0.72fr)"))
+    XCTAssertTrue(styles.contains(".workspace-region-detail .object-workspace-items"))
+    XCTAssertTrue(styles.contains(".object-workspace-grid.object-workspace-vertical"))
+    XCTAssertTrue(styles.contains(".object-workspace-vertical .object-workspace-selector-stack"))
+    XCTAssertTrue(styles.contains(".object-workspace-vertical .object-workspace-main"))
+    XCTAssertTrue(styles.contains("grid-template-columns: repeat(3, minmax(0, 1fr))"))
+    XCTAssertTrue(styles.contains(".object-workspace-selector-action.is-expanded"))
+    XCTAssertTrue(script.contains("selectorHost: selectorRegion ? selectorStack : null"))
+    XCTAssertTrue(styles.contains("flex: 1 1 48px"))
+    XCTAssertTrue(styles.contains("min-height: 48px"))
+    XCTAssertTrue(styles.contains(".object-workspace-composer .web-textarea"))
+    XCTAssertTrue(styles.contains("min-height: 64px"))
+    XCTAssertTrue(styles.contains(".object-workspace-composer .inline-status"))
+    XCTAssertTrue(styles.contains(".workspace-message"))
+    XCTAssertTrue(styles.contains("message-detail message-time message-status"))
+  }
+
+  func testWorldSidebarInventoryOpensTheConcreteObjectIndexWithoutDuplicateEntry() throws {
+    let markupAsset = try XCTUnwrap(WebAssetStore().asset(for: "/"))
+    let markup = try XCTUnwrap(String(data: markupAsset.data, encoding: .utf8))
+    let scriptAsset = try XCTUnwrap(WebAssetStore().asset(for: "/app.js"))
+    let script = try XCTUnwrap(String(data: scriptAsset.data, encoding: .utf8))
+
+    XCTAssertTrue(markup.contains("id=\"inventoryShortcut\""))
+    XCTAssertFalse(markup.contains("id=\"worldObjectIndexButton\""))
+    XCTAssertTrue(markup.contains(">All world objects<"))
+    XCTAssertTrue(markup.contains("id=\"spaceObjects\""))
+    XCTAssertTrue(script.contains("option.dataset.appView = view"))
+    XCTAssertTrue(script.contains("link.dataset.view = view"))
+    XCTAssertTrue(script.contains("function renderWorldInventoryShortcut(snapshot)"))
+    XCTAssertTrue(script.contains("void openWorldObjectIndex(elements.inventoryShortcut)"))
+    XCTAssertTrue(script.contains("resetDialogFrame(\n    \"All world objects\""))
+    XCTAssertTrue(script.contains("void openObject(object.id, row)"))
+    XCTAssertFalse(
+      script.contains("switchWebView(\"inventory\");\n  });\n  elements.settingsButton")
+    )
   }
 
   func testWorldCellMenusUseDedicatedTransactionalAddDeleteFlow() throws {
@@ -682,7 +861,9 @@ final class WebCurrentValueTests: XCTestCase {
     let asset = try XCTUnwrap(WebAssetStore().asset(for: "/app.js"))
     let script = try XCTUnwrap(String(data: asset.data, encoding: .utf8))
 
-    XCTAssertTrue(script.contains("validInventoryComposition"))
+    let catalog = try XCTUnwrap(WebAssetStore().asset(for: "/catalog.js"))
+    XCTAssertTrue(
+      String(decoding: catalog.data, as: UTF8.self).contains("validInventoryComposition"))
     XCTAssertTrue(script.contains("Definition composition"))
     XCTAssertTrue(
       script.contains(

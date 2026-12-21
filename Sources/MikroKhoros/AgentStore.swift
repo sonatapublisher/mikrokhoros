@@ -196,6 +196,15 @@ public final class AgentStore: @unchecked Sendable {
   public let url: URL
   public let maximumBytes: Int
   public private(set) var document: AgentStoreDocument
+
+  /// A read projection can outlive its product lock. Restrict it permanently
+  /// before it escapes so a later lock cannot turn stale data into a write.
+  package private(set) var isReadOnlySnapshot = false
+
+  package func restrictToReadOnlySnapshot() {
+    isReadOnlySnapshot = true
+  }
+
   private let identityProvider: () -> String
   private let dateProvider: () -> Date
 
@@ -368,6 +377,10 @@ public final class AgentStore: @unchecked Sendable {
   }
 
   public func save() throws {
+    guard !isReadOnlySnapshot else {
+      throw MikroKhorosError.runtime(
+        "product.read_only_snapshot", "a read-only catalog snapshot cannot be persisted")
+    }
     try validateStorage()
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]

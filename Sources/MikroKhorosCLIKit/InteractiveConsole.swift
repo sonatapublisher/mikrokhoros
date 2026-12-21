@@ -2288,26 +2288,6 @@ enum CompletionResolver {
     return try WorldCatalogStore(maximumBytes: configuration.runtime.maximumWorldBytes)
   }
 
-  private static func treasuryAuthority(for configuration: RuntimeConfiguration) throws
-    -> TreasuryAuthorityState
-  {
-    let treasuryAuthorityStore = try TreasuryAuthorityStore(
-      maximumBytes: configuration.runtime.maximumWorldBytes
-    )
-    do {
-      return try treasuryAuthorityStore.load()
-    } catch {
-      guard (error as? MikroKhorosError)?.issue.code == "treasury.authority_not_found" else {
-        throw error
-      }
-      let agents = try AgentStore(maximumBytes: configuration.runtime.maximumAgentStoreBytes)
-      let worlds = try WorldCatalogStore(maximumBytes: configuration.runtime.maximumWorldBytes)
-      return try treasuryAuthorityStore.bootstrap(
-        confirmNoExistingEconomy: agents.allAgents().isEmpty && worlds.document.worlds.isEmpty
-      )
-    }
-  }
-
   private static func runtime(
     globals: CommandGlobalOptions,
     configuration: RuntimeConfiguration,
@@ -2320,25 +2300,13 @@ enum CompletionResolver {
         return try context.worldRuntime(worldID: record.id)
       }
     }
-    guard
-      let inventory = inventory(configuration),
-      let catalog = try? WorldCatalogStore(maximumBytes: configuration.runtime.maximumWorldBytes),
-      let record = try? catalog.selected(globals.worldID),
-      let url = try? WorldStore.url(for: record.id),
-      let document = try? WorldStore.loadMigratingIfNeeded(
-        from: url,
-        maximumBytes: configuration.runtime.maximumWorldBytes
-      )
-    else {
-      return nil
-    }
-    let treasuryAuthority = try Self.treasuryAuthority(for: configuration)
-    return try? WorldRuntime(
-      document: document,
-      configuration: configuration,
-      inventory: inventory,
-      treasuryAuthority: treasuryAuthority
+    let layout = ProductLayout(
+      canonicalRoot: MikroKhorosPaths.root,
+      configurationURL: globals.configurationPath.map { URL(fileURLWithPath: $0) }
     )
+    let context = try ProductReadContext(layout: layout)
+    let record = try context.catalog().selected(globals.worldID)
+    return try context.worldRuntime(worldID: record.id)
   }
 
   private static func filesystemValues(source: String, limit: Int) -> [String] {

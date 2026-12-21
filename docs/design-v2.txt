@@ -1,6 +1,6 @@
 mikrokhoros Web design v2
 
-Status: canonical browser-interface brief
+Archived v2 brief. The current browser contract is in web-interface.md.
 Command: khoros web
 Platforms: macOS, Linux, and native Windows
 Runtime authority: ../README.md, design.md, security.md, and the exhaustive
@@ -66,6 +66,11 @@ command results and do not expose persistence files, credentials, private histor
 administrative snapshots, or executable behavior. Mutations continue through the
 contextual action gateway described below.
 
+Each route initializes its own typed projection. A direct Agent Manager, Inventory,
+Templates, or Settings route does not depend on World loading first. If a World
+refresh fails, the last usable exact-world snapshot remains visible with a scoped
+recoverable status and retry action; unrelated catalogs remain interactive.
+
 
 2. APPLICATION SHELL
 
@@ -79,6 +84,11 @@ The sidebar has three independently laid-out zones:
 - fixed header: product name, sidebar toggle, and app-view dropdown;
 - scrollable middle: content belonging to the active app view; and
 - fixed footer: Settings.
+
+At narrow widths the sidebar becomes a temporary expanded drawer over a separate
+backdrop. Opening the drawer restores complete labels, statuses, and hit targets;
+activating the backdrop dismisses it and returns focus to the invoking control. The
+drawer and its backdrop have one cleanup lifecycle and never cover a sidebar row.
 
 The visible product name is always lowercase mikrokhoros.
 
@@ -597,6 +607,15 @@ Every selected Inventory source and selected concrete World object uses one host
 owned interface shell. The selected entity supplies structured management metadata
 and current/effective values.
 
+The Object Management Interface is a strict portable protocol. It contains bounded
+field descriptors, ordered typed action inputs, declared view metadata, bounded
+Notification metadata/payloads, and recursively typed result schemas. The host
+renders result schemas recursively within bounded object, array, scalar, and null
+limits. Unknown or oversized keys and collections, secret-bearing scalar results,
+and over-deep schemas are omitted atomically. `usingOperationID`, when present, is
+opaque transport metadata only: it is not a rendered object field or a browser
+authority.
+
 The shell contains:
 
 - deterministic SVG identity symbol;
@@ -648,10 +667,12 @@ Supported management field controls:
   path       CLI-only declared field; the browser displays its contract but accepts no value
   secret     write-only secure field
 
-A contract containing any declared `path` field or `path` action input remains
-visible as contract metadata, but all of its actions and views are labelled CLI
-only. A view sourced from configuration is also CLI only. The browser never offers
-set or unset controls for the path field itself.
+A contract carrying a filesystem path anywhere—field, action input or result, view
+result schema, or Notification payload—remains visible as contract metadata, but all
+of its actions and views are labelled CLI only. A view sourced from configuration is
+also CLI only. The rule applies recursively to bounded result schemas and payloads;
+the browser never offers a host filesystem value or a set/unset control for a path
+field.
 
 SDK artifacts supply bounded structured management data. The host supplies all
 controls, layout, icons, encoding, focus behavior, validation presentation,
@@ -746,6 +767,9 @@ Monospace
 - Search fields use the plain Phosphor Magnifying Glass; the Plus and Minus variants
   are reserved for explicit World zoom controls.
 - Controls grow horizontally for content and retain their 32px height.
+- Boolean and file-selection affordances retain native checkbox and file-picker
+  behavior; the host styles their labels and surrounding layout without replacing
+  the platform interaction model.
 - Clipped 32px glass controls use a 20px label line box so rounded Google Sans Flex
   descenders remain complete while one-line ellipsis behavior is preserved.
 - Headers are content-tight with 6px vertical inset around 32px controls.
@@ -804,6 +828,13 @@ Controls use no conventional drop shadow.
   the available pane and uses an opaque enough surface to keep underlying rows from
   competing with its labels.
 - Dividers appear only between distinct command groups and remain short and soft.
+
+Required custom choices use visible trigger-level validation. A missing choice keeps
+the action surface open, exposes its message, and returns focus to the trigger.
+Portaled menus, dialogs, inspectors, and the mobile drawer are owned by the active
+surface and are removed when dismissed; focusable controls remain within the active
+modal scope. Generated fields, actions, views, panels, and presentation regions use
+unique page-scoped IDs for unambiguous labels and ARIA relationships.
 
 
 6. CONTEXTUAL ACTION AND HELP MAP
@@ -1010,6 +1041,8 @@ stay internal to lineage and diagnostics.
 - App-view selection is one button and one dropdown.
 - World selection appears as persistent chrome only in World.
 - User-global catalogs remain complete and unfiltered by a hidden world context.
+- Each non-World route initializes independently, and a failed World refresh keeps
+  the last usable scoped snapshot available with a recoverable status.
 - Exact-world action forms make their target world explicit.
 - Templates renders trusted definitions and chooses a world inside status/apply.
 - Agents follows exact assignment semantics.
@@ -1025,6 +1058,11 @@ stay internal to lineage and diagnostics.
   immediate deficit refill, and human Notifications for exhaustion.
 - Every object-specific form, action, and view comes from the typed management
   contract plus the runtime-owned base interface.
+- Object contracts are bounded and host-rendered: fields, ordered typed action
+  inputs, views, Notifications, and recursive result schemas are data only. A path
+  anywhere in a contract—field, action input/result, view schema, or Notification
+  payload—keeps metadata visible but makes actions and views CLI-only. Optional
+  `usingOperationID` is transport metadata only.
 - Every routine interactive target retains the 32px height.
 - Only designated standalone controls use the `--pill-radius` Project Genie capsule; repeated
   navigation, menu, Notification, and tab rows remain flat.
@@ -1061,3 +1099,6 @@ stay internal to lineage and diagnostics.
 - khoros web remains native on macOS, Linux, and Windows.
 - Browser actions preserve existing security, locking, transaction, confirmation,
   capability, credential, and error semantics.
+- Required custom choices show visible trigger-level validation; portaled surfaces
+  clean up with their owner, retain modal focus scope, and use unique presentation
+  IDs.

@@ -254,6 +254,29 @@ assert_absent "$manifest_path"
 assert_file "$install_directory/unrelated.txt"
 assert_file "$install_directory/Unrelated.bundle/asset"
 
+# A Linux release can have no .bundle at all. Keep the v1 manifest
+# portable and reject ambiguous outputs without replacing installed data.
+linux_release="$test_root/linux-release"
+linux_web=MikroKhoros_MikroKhorosWeb
+mkdir -p "$linux_release/$linux_web.resources" "$linux_release/Unrelated.resources"
+cp "$fake_release/khoros" "$linux_release/khoros"
+printf 'linux web\n' > "$linux_release/$linux_web.resources/index.html"
+PATH="$fake_bin:$PATH" FAKE_RELEASE="$linux_release" \
+  KHOROS_INSTALL_ROOT="$install_root" "$project_root/scripts/install.sh" \
+  > "$test_root/linux-install.out"
+khoros_install_manifest_owns_bundle "$manifest_path" "$linux_web.bundle" \
+  || fail 'the installed Linux Web bundle must have a v1 manifest entry'
+assert_file "$install_directory/$linux_web.bundle/index.html"
+assert_absent "$install_directory/Unrelated.resources"
+mkdir "$linux_release/$linux_web.bundle"
+assert_rejected env PATH="$fake_bin:$PATH" FAKE_RELEASE="$linux_release" \
+  KHOROS_INSTALL_ROOT="$install_root" "$project_root/scripts/install.sh" \
+  > "$test_root/ambiguous-bundle.out" 2>&1
+assert_file "$install_directory/$linux_web.bundle/index.html"
+KHOROS_INSTALL_ROOT="$install_root" "$project_root/scripts/uninstall.sh" \
+  > "$test_root/linux-uninstall.out"
+assert_absent "$install_directory/$linux_web.bundle"
+
 # A legacy installation has no ownership record. It is safe to remove the
 # executable, but adjacent bundles remain for manual review.
 legacy_root="$test_root/legacy"

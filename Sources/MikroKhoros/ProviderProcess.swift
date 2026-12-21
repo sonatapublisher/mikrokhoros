@@ -15,12 +15,6 @@
 import Foundation
 import Subprocess
 
-#if canImport(System)
-  import System
-#else
-  import SystemPackage
-#endif
-
 #if os(Windows)
   @preconcurrency import WinSDK
 #endif
@@ -123,10 +117,10 @@ public struct ProviderProcessRunner: ProviderInteractiveProcessRunning, Sendable
 
     do {
       let outcome = try await Subprocess.run(
-        .path(FilePath(request.executablePath)),
+        .path(.init(request.executablePath)),
         arguments: Arguments(request.arguments),
         environment: Environment.inherit.updating(environmentUpdates),
-        workingDirectory: FilePath(request.workingDirectory),
+        workingDirectory: .some(.init(request.workingDirectory)),
         platformOptions: platformOptions,
         preferredBufferSize: 16 * 1_024
       ) { execution, inputWriter, outputSequence, errorSequence in
@@ -196,10 +190,10 @@ public struct ProviderProcessRunner: ProviderInteractiveProcessRunning, Sendable
     )
     do {
       let outcome = try await Subprocess.run(
-        .path(FilePath(request.executablePath)),
+        .path(.init(request.executablePath)),
         arguments: Arguments(request.arguments),
         environment: Environment.inherit.updating(environmentUpdates),
-        workingDirectory: FilePath(request.workingDirectory),
+        workingDirectory: .some(.init(request.workingDirectory)),
         platformOptions: Self.platformOptions(),
         preferredBufferSize: 16 * 1_024
       ) { execution, inputWriter, outputSequence, errorSequence in
@@ -537,6 +531,10 @@ private actor ProviderDialogueWriter {
 private struct ProviderDialogueFramer {
   let maximumFrameBytes: Int
   private var buffer = Data()
+
+  init(maximumFrameBytes: Int) {
+    self.maximumFrameBytes = maximumFrameBytes
+  }
 
   mutating func ingest(_ data: Data) throws -> [Data] {
     buffer.append(data)

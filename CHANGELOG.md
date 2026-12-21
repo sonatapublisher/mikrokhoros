@@ -3,7 +3,83 @@
 The project is in pre-release development. These notes describe the public
 runtime and the capabilities available in the current source tree.
 
-## Unreleased
+## 0.1.0-beta.1 (release candidate)
+
+### Installing and upgrading
+
+- Follow [two moves in a fresh world](README.md#start-a-local-world).
+  The same experiment runs in the CLI, the local browser and the tests.
+- The PowerShell installer recognizes the SwiftPM Web `.resources` directory,
+  checks ownership at its portable `.bundle` destination and rejects
+  ambiguous builds before changing the existing installation.
+- Check the installed build with `khoros --version` or record its revision
+  and storage formats with `khoros --output json version`.
+- Back up the whole product directory before running `khoros init` on a
+  private copy. The beta recognizes the original alpha facilities and
+  preserves their identities and history. Read-only commands point to
+  the upgrade when needed. See [compatibility](docs/human-guide.md#compatibility-boundary).
+- The package reader accepts the historical report spelling in older
+  manifests and still checks the action's arguments and exact content.
+
+### Experiment storage and concurrent work
+
+- Each interactive agent turn commits before its result is printed. An idle
+  prompt releases the product lock. The next turn checks the original world
+  and agent assignment again.
+- Status and catalog reads no longer initialize Inventory, signers or worlds.
+  A malformed sibling world leaves unrelated reads usable. Product read
+  snapshots cannot persist changes after another client has written.
+- Recovery preserves the commit decision across cleanup failures. Selection,
+  rename, deletion and assignment updates check the exact product and world.
+  A failed agent placement restores the open runtime as well as the files.
+  Following notifications releases the lock between reads and stops on reset.
+- Package acquisition and pending provider calls release the product lock
+  while waiting. Returning work checks current limits, identity and reset
+  generation. Duplicate provider requests for one agent are rejected.
+- Long worlds now store immutable history pages beside an atomic head.
+  Replay indexes operation identities, checks the full ordered history and
+  preserves the last 10,000 activities for display. Existing worlds convert
+  on a qualifying write. Back up the whole root before upgrading. Older
+  builds cannot open the segmented format.
+- `shell <agent> --batch-size 512` reads independent turns from local stdin
+  and prints one JSON progress line per committed group. The optional
+  `--expect-operations` checks the starting count. Long JSON exports stream
+  the complete schema-9 document. See [long experiments](docs/long-experiments.md).
+- Retrying after a failed transaction keeps the runtime and the reconstructed
+  agent graph on the same source of recorded IDs and dates. Multi-action
+  replay restores visible activity in action order while preserving the
+  signed effect order.
+- A stale snapshot cannot overwrite a newer journal after direct edits to
+  its public history arrays. Capacity errors report `world.journal_limit`
+  with the exhausted limit. Replay checks sealed invocation IDs against
+  operation and invocation IDs across pages.
+- Repeating `init` on a segmented world validates template plans without
+  materializing a full export. Linux builds locate SwiftPM's adjacent Web
+  resources both in the build directory and after installation.
+- Restarting the Web host retries the exact loopback address with the
+  platform policy documented in [security](docs/security.md#loopback-browser-boundary).
+
+### Web interface for observing agent behavior
+
+- The top bar opens World, Agent Manager, Inventory and Templates directly on
+  desktop. A compact menu offers the same views on narrow screens. Help and
+  Settings stay in the header.
+- World now shows labeled positions on a coordinate grid, a list of placed
+  objects in the selected space and explicit zoom and recenter controls. The
+  resizable console has its own space below the map. Agent and Object retain
+  the last inspected cell when the pointer moves to the console.
+- The header, grid, controls and focus states have a shared visual treatment.
+  Inventory shows setup readiness. Object overviews use stable field order.
+- Agent, source and template lists support bounded server search, exact
+  selection and page navigation. Large compositions and template placements
+  have separate detail pages. The map's agent and object menus can reach
+  choices beyond the first 256. Escape dismisses the focused menu first.
+- An agent list omits profile values. **Edit profile** requests a single
+  record. Working directories and credential environment references are
+  configured through the CLI only.
+- A direct management link can open World on demand. A delayed initial World
+  response preserves newer navigation. Incompatible responses are identified
+  within the affected view.
 
 ### Human object surfaces and World Using
 
@@ -29,6 +105,19 @@ runtime and the capabilities available in the current source tree.
   with contextual Open, Pin/Unpin, and `Delete object` actions. General selection
   atomically duplicates/installs the source into the World; the human is not asked
   for a redundant confirmation. The universal pin points to the exact instance ID.
+- **All world objects** opens the selected World’s concrete-object index,
+  including placed, nested, held and attached instances. **Inventory** opens
+  reusable sources and their saved configuration.
+- Exact Messenger Using now presents a compact three-up desktop selector strip:
+  a **Contact** dropdown for one exact Agent or World Object, a dependent
+  **Conversation** dropdown with only that contact’s persistent threads, and the
+  declared **New conversation** action. The authoritative conversation history
+  and conditional message composer remain one full-width surface below; narrow
+  clients stack the same controls in dependency order rather than creating three
+  competing panes. Changing contacts clears downstream selections; empty
+  Messengers no longer invent a `Messages` thread, durable Athena broadcasts never
+  appear as Sol conversations, and message sent/delivered/read state is shown only
+  from authoritative persisted receipts.
 - Marketplace starts with an empty Merchant stock. World Using stock entries define
   price, target stock (the replenishment level), and total cap (the lifetime number
   of concrete instances). Initial fill and purchase-triggered deficits are bounded

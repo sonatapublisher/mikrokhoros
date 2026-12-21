@@ -94,9 +94,8 @@ public struct LegacyProductTransactionBoundary: ProductTransactionBoundary, Send
     do {
       try transaction.commit()
     } catch let commitError {
-      // A commit can fail after writing its committed marker.  In that case
-      // rollback is intentionally attempted and any inability to restore is
-      // surfaced as recovery-required rather than swallowed.
+      // Only failure before the durable commit decision can reach here.
+      // Cleanup after a decision is retried by recovery under the next lock.
       do {
         try transaction.rollback()
       } catch let rollbackError {
@@ -164,32 +163,80 @@ public struct LegacyInventorySourceInstallationService: Sendable {
     self.layout = layout
   }
 
-  /// Standalone composition-root entry point.  It owns lock acquisition and
-  /// loads the authoritative Inventory only after reset/transaction recovery.
+  /// Acquire bytes with no product lock. The initial read supplies a budget
+  /// and a reset generation. Authority and limits are rechecked at publication.
   public func install(
     _ request: InventorySourceInstallationRequest
   ) async throws -> InventorySourceInstallationResult {
+    try await install(request, validateBeforeCommit: {})
+  }
+
+  package func install(
+    _ request: InventorySourceInstallationRequest,
+    validateBeforeCommit: () throws -> Void
+  ) async throws -> InventorySourceInstallationResult {
+    let source = try await acquire(request)
+    return try publish(source, validateBeforeCommit: validateBeforeCommit)
+  }
+
+  /// Only acquisition can construct this value. No store, product lock or
+  /// credentials cross the network wait. The caller may cancel at any point
+  /// before the transaction begins.
+  struct AcquiredSource {
+    fileprivate let request: InventorySourceInstallationRequest
+    fileprivate let root: URL
+    fileprivate let generation: String
+    fileprivate let data: Data
+  }
+
+  func acquire(_ request: InventorySourceInstallationRequest) async throws -> AcquiredSource {
+    let budget = try acquisitionBudget()
+    try Task.checkCancellation()
+    let data = try await acquireData(
+      request.source, policy: request.acquisitionPolicy, maximumBytes: budget.maximumBytes)
+    return AcquiredSource(
+      request: request, root: layout.canonicalRoot, generation: budget.generation, data: data)
+  }
+
+  func publish(
+    _ source: AcquiredSource,
+    validateBeforeCommit: () throws -> Void
+  ) throws -> InventorySourceInstallationResult {
+    try Task.checkCancellation()
     let lock = try ProductStateLock(root: layout.canonicalRoot)
     defer { withExtendedLifetime(lock) {} }
     try recoverPending(whileHolding: lock)
-    let configuration = try ConfigurationStore.load(from: layout.configurationURL)
+    try Task.checkCancellation()
+    guard source.root == layout.canonicalRoot,
+      try source.generation == ProductDataResetService.generation(whileHolding: lock)
+    else {
+      throw MikroKhorosError.runtime(
+        "inventory.acquisition_expired",
+        "the product changed during acquisition",
+        suggestions: ["review the selected product and retry the installation"])
+    }
+    let request = source.request
+    try validateBeforeCommit()
+    try request.acquisitionPolicy.validate(source: request.source)
+    let configuration = try ProductMigrationService(layout: layout).requireCurrentInventory(
+      whileHolding: lock)
     let inventory = try InventoryStore(
       url: layout.inventoryURL,
       packageDirectory: layout.packagesDirectoryURL,
       limits: configuration.runtime,
       runtimeRegistry: .installedCLI()
     )
-    return try await install(
-      request,
-      inventory: inventory,
-      whileHolding: lock
-    )
+    return try commit(source.data, inventory: inventory, whileHolding: lock)
   }
 
-  /// Entry point for a host that already loaded Inventory under its startup
-  /// lock.  Passing the lock explicitly prevents CLI/Web from accidentally
-  /// acquiring a second product lock and makes the authority proof visible at
-  /// the callsite.
+  private func acquisitionBudget() throws -> (maximumBytes: Int, generation: String) {
+    let context = try ProductReadContext(layout: layout, acquisitionTimeout: 30)
+    return try (context.configuration().runtime.maximumPackageBytes, context.resetGeneration())
+  }
+
+  /// Compatibility for callers that already own a lock and supply local data.
+  /// A caller-owned lock cannot be dropped here. A network request must use
+  /// the standalone entry point above.
   public func install(
     _ request: InventorySourceInstallationRequest,
     inventory: InventoryStore,
@@ -197,13 +244,30 @@ public struct LegacyInventorySourceInstallationService: Sendable {
   ) async throws -> InventorySourceInstallationResult {
     try productLock.validate(protecting: layout.canonicalRoot)
     try recoverPending(whileHolding: productLock)
-    try validateInventoryPaths(inventory)
+    try request.acquisitionPolicy.validate(source: request.source)
+    if let scheme = URL(string: request.source)?.scheme?.lowercased(),
+      scheme == "http" || scheme == "https"
+    {
+      throw MikroKhorosError.runtime(
+        "inventory.acquisition_requires_unlocked_host",
+        "use install(request) without a product lock to acquire a remote source")
+    }
+    let data = try localData(request.source, maximumBytes: inventory.limits.maximumPackageBytes)
+    return try commit(data, inventory: inventory, whileHolding: productLock)
+  }
 
-    let data = try await acquireData(
-      request.source,
-      policy: request.acquisitionPolicy,
-      maximumBytes: inventory.limits.maximumPackageBytes
-    )
+  private func commit(
+    _ data: Data,
+    inventory: InventoryStore,
+    whileHolding lock: ProductStateLock
+  ) throws -> InventorySourceInstallationResult {
+    try lock.validate(protecting: layout.canonicalRoot)
+    try inventory.requireWritable()
+    try validateInventoryPaths(inventory)
+    guard data.count <= inventory.limits.maximumPackageBytes else {
+      throw MikroKhorosError.runtime(
+        "object_package.too_large", "the source exceeds the current package byte limit")
+    }
     let hash = Self.sha256Hex(data)
     let artifactURL = inventory.packageDirectory
       .appendingPathComponent("\(hash).json", isDirectory: false)
@@ -319,10 +383,6 @@ public struct LegacyInventorySourceInstallationService: Sendable {
     maximumBytes: Int
   ) async throws -> Data {
     try policy.validate(source: source)
-    if source.hasPrefix("builtin:") {
-      let name = String(source.dropFirst("builtin:".count))
-      return try FirstPartyPackageCatalog.data(named: name)
-    }
     if let remote = URL(string: source), let scheme = remote.scheme?.lowercased(),
       scheme == "https" || scheme == "http"
     {
@@ -331,6 +391,13 @@ public struct LegacyInventorySourceInstallationService: Sendable {
         maximumBytes: maximumBytes,
         acquisitionPolicy: policy
       )
+    }
+    return try localData(source, maximumBytes: maximumBytes)
+  }
+
+  private func localData(_ source: String, maximumBytes: Int) throws -> Data {
+    if source.hasPrefix("builtin:") {
+      return try FirstPartyPackageCatalog.data(named: String(source.dropFirst("builtin:".count)))
     }
     return try readLocal(source, maximumBytes: maximumBytes)
   }
@@ -436,7 +503,7 @@ public enum ProductApplicationMutation: Equatable, Sendable {
     includesInventory: Bool
   )
 
-  fileprivate func transactionScope(in layout: ProductLayout) throws
+  func transactionScope(in layout: ProductLayout) throws
     -> (targets: [URL], affectedWorldIDs: Set<String>)
   {
     var targets: [URL]
@@ -651,9 +718,9 @@ public struct ProductApplicationTransactionCoordinator: Sendable,
     }
   }
 
-  /// Async counterpart used by agent turns. The product transaction is begun
-  /// before provider work can mutate the live World and remains under the
-  /// caller's startup lock until the resulting Inventory/World save commits.
+  /// Async counterpart for local work such as consuming a captured provider
+  /// response. Network and provider acquisition must finish before entering
+  /// this lock-confined commit boundary.
   public func run<T>(
     _ mutation: ProductApplicationMutation,
     whileHolding productLock: ProductStateLock,

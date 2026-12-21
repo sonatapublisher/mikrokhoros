@@ -563,6 +563,57 @@ final class ObjectSDKTests: XCTestCase {
     XCTAssertTrue(result.didInstall)
   }
 
+  func testGenericHumanHostConformsToTypedUsingProviderBoundary() throws {
+    let host = ObjectHumanHostService(
+      listGeneralObjects: { [] },
+      forkAndInstall: { request in
+        try ObjectForkAndInstallResult(
+          generalObjectID: request.generalObjectID,
+          forkedObjectID: "example.fork",
+          installedObjectID: "example.instance",
+          worldID: request.worldID
+        )
+      },
+      performUsingAction: { request in
+        .object(["action": .string(request.actionID)])
+      },
+      renderUsingView: { request in
+        .object(["view": .string(request.viewID)])
+      },
+      resolveManagementOptions: { request in
+        [try ObjectManagementOption(value: request.query)]
+      }
+    )
+    let provider: any ObjectHumanUsingProvider = host
+    let action = try ObjectHumanUsingActionRequest(
+      worldID: "world-a",
+      objectID: "object-a",
+      actionID: "send"
+    )
+    let view = try ObjectHumanUsingViewRequest(
+      worldID: "world-a",
+      objectID: "object-a",
+      viewID: "conversation"
+    )
+    let options = try ObjectManagementOptionRequest(
+      worldID: "world-a",
+      objectID: "object-a",
+      actionID: "send",
+      fieldID: "contact",
+      query: "Sol"
+    )
+
+    XCTAssertEqual(
+      try provider.performUsingAction(action),
+      .object(["action": .string("send")])
+    )
+    XCTAssertEqual(
+      try provider.renderUsingView(view),
+      .object(["view": .string("conversation")])
+    )
+    XCTAssertEqual(try provider.resolveManagementOptions(options).map(\.value), ["Sol"])
+  }
+
   func testNotificationIsCanonicalWhileLegacyReportDecodes() throws {
     let action = try DeclarativeAction(kind: .notification, key: "status")
     let encodedAction =

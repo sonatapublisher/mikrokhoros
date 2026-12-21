@@ -301,8 +301,8 @@ test.describe("local Web reliability contract", () => {
       await expect(page.locator("#workspaceContent")).not.toBeEmpty();
     }
 
-    await page.locator("#appViewTrigger").click();
-    await page.locator('#appViewMenu [data-app-view="world"]').click();
+    await page.getByRole("navigation", { name: "Main views" })
+      .getByRole("button", { name: "World", exact: true }).click();
     await expect(page.locator("#worldMain")).toBeVisible();
     await expect(page.locator("#workspaceMain")).toBeHidden();
     await expect(page.locator("#worldStatus")).toBeHidden();

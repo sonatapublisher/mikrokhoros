@@ -1,6 +1,6 @@
 mikrokhoros browser UI design specification
 
-Status: Canonical visual and interaction contract
+Archived v2 visual contract. See the [current Web interface](web-interface.md).
 Version: 2.0
 Command: khoros web
 Platforms: macOS, Linux, and native Windows
@@ -39,8 +39,9 @@ same rules as the CLI.
 Only object interfaces are generated from structured contracts. The host owns their
 controls, layout, validation, confirmation, encoding, focus behavior, and service
 calls. SDK/artifact identity selects data and runtime behavior while the shared
-contracts generate the selected object surface; artifact internals are not a human
-navigation destination.
+contract generates the selected object surface; artifact internals are not a human
+navigation destination. Object-provided fields, actions, views, and Notification
+declarations are bounded data, never host markup or executable behavior.
 
 
 2. COLOR SYSTEM
@@ -200,6 +201,9 @@ Rules:
 - The domain search control is a complete capsule. Editable fields and content
   surfaces keep the local-radius treatment unless they are a closed selector trigger.
 - Labels can make a control wider while its height remains fixed.
+- Boolean and file-selection affordances retain the platform-native checkbox and
+  file-picker behavior inside the host shell; their surrounding layout and labels
+  follow the shared visual contract.
 - Clipped 32px glass controls use a 20px label line box. This preserves complete
   Google Sans Flex descenders while retaining one-line horizontal ellipsis.
 - Icon-to-label gaps are 4px or 6px.
@@ -237,6 +241,11 @@ World interactions use an equal-width, equal-height rounded-square target with a
 width apart, so adjacent cells touch without gaps. Zoom scales the complete cell
 grammar together: target, empty dot, identity shape, outline, count, and label.
 Ordinary border-radius remains the fallback when corner-shape is unavailable.
+
+Every non-World route initializes its own typed projection. A route does not require
+the World projection to load first, and a World refresh failure does not clear the
+last usable exact-world snapshot. The affected scope shows a recoverable status and
+retry action while unrelated catalogs remain interactive.
 
 
 5. TRANSPARENT-GLASS CONTROLS
@@ -313,6 +322,13 @@ and use an opaque surface that keeps underlying list rows visually separate.
 One dropdown or popover is open at a time. Escape and outside activation close it.
 Choosing an item closes it and restores focus to the trigger.
 
+Required custom choices participate in the same visible validation as native
+controls. Submitting with no choice marks the trigger and its message, keeps the
+surface open, and returns focus to the trigger; no hidden input can bypass the
+requirement. Every generated presentation, field, action, view, and panel receives
+a unique page-scoped identifier so labels, controls, and `aria-*` relationships
+remain unambiguous when the same declaration appears in more than one region.
+
 Short, soft separators appear only between distinct action groups. Ordinary menu
 rows use spacing and selection treatment.
 
@@ -355,6 +371,12 @@ web workspace has its own single scroll owner, so an item detail can scroll
 without moving its sidebar header, search/filter controls, contextual action strip,
 or Settings footer. A view or selected entity may restore its current page-memory
 scroll position while open; scroll position is never a persistent preference.
+
+At narrow widths the sidebar becomes a temporary expanded drawer. Its backdrop is a
+separate dismiss target, the drawer restores complete labels and metadata when open,
+and the active domain workspace keeps its own scroll owner. The backdrop, drawer,
+menus, dialogs, and inspector surfaces are mounted and removed as one lifecycle;
+focus returns to the invoking control after dismissal.
 
 The expanded desktop sidebar defaults to 240px and can be resized from 208px to a
 dynamic maximum of 352px while preserving at least 480px of main workspace. Pointer
@@ -933,6 +955,15 @@ Every selected Inventory source and selected concrete World object uses one host
 owned interface shell. The selected entity supplies structured management metadata
 and persisted/effective current values.
 
+The management protocol is intentionally strict and portable. A contract may expose
+only bounded field descriptors, ordered typed action inputs, declared view metadata,
+bounded Notification metadata/payloads, and typed result schemas. Result schemas are
+rendered recursively by the host within the supported object, array, scalar, and
+null bounds; unknown fields, secret-bearing scalars, unbounded depth, and oversized
+keys or collections are omitted atomically. `usingOperationID`, when supplied, is
+opaque transport metadata for the host and is never rendered as an object field or
+used as a browser authority.
+
 The shell includes:
 
 - deterministic identity symbol;
@@ -979,10 +1010,13 @@ url        Validated URL field
 path       CLI-only contract row; browser supplies no host filesystem value
 secret     Write-only secure field
 
-If the selected contract contains any declared `path` field or `path` action input,
-all of its actions and views remain visible with `CLI only` status and have no
-browser execution control. A view sourced from configuration is also CLI only. The
-path field itself has no browser set or unset control.
+If any part of the selected management contract carries a filesystem path—field,
+action input or result, view result schema, or Notification payload—the contract's
+metadata remains visible but all actions and views are `CLI only` and have no browser
+execution control. A view sourced from configuration is also CLI only. The path
+field itself has no browser set or unset control. This rule applies recursively to
+bounded result schemas and payloads; the browser never accepts a host filesystem
+value from object data.
 
 Inventory Config changes one source revision. World Using changes one exact concrete
 instance or World-Using revision. Both scopes render the action only in the applicable

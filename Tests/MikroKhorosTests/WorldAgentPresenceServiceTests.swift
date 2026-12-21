@@ -108,6 +108,50 @@ final class WorldAgentPresenceServiceTests: XCTestCase {
     XCTAssertEqual(projected?.coordinate, WorldCoordinateSnapshot(coordinate))
   }
 
+  func testFailedFinalAssignmentWriteRestoresFilesAndAllowsRetryOnTheSameRuntime() throws {
+    let fixture = try presenceFixture()
+    defer { try? FileManager.default.removeItem(at: fixture.root) }
+    let actions = PersistentWorldActions(layout: fixture.layout, worldID: fixture.worldID)
+    let lock = try actions.recoveredLock()
+    defer { withExtendedLifetime(lock) {} }
+    let url = fixture.layout.agentURL
+    let agents = try AgentStore(url: url)
+    let source = try agents.create(name: "Retry", maximumActionsPerResponse: 6)
+    try agents.save()
+
+    // The original record fits exactly. Only the final save of the new
+    // assignment fails, after the Inventory and World have been written.
+    let limited = try AgentStore(url: url, maximumBytes: Data(contentsOf: url).count)
+    let runtime = try actions.loadRuntime(whileHolding: lock)
+    let inventory = try XCTUnwrap(runtime.inventory)
+    let before = inventory.document
+    let events = runtime.document.events.count
+    let credit = runtime.creditService.snapshot()
+    let targets = [url, fixture.layout.inventoryURL, fixture.worldURL]
+    let files = try fileSnapshot(urls: targets)
+    func place(using catalog: AgentStore) throws -> WorldAgentAdditionResult {
+      try fixture.service.addAgent(
+        worldID: fixture.worldID, agentID: source.id, coordinate: .origin,
+        autoAdapt: false, runtime: runtime, agents: catalog, inventory: inventory,
+        worldURL: fixture.worldURL, whileHolding: lock)
+    }
+
+    XCTAssertThrowsError(try place(using: limited)) { error in
+      XCTAssertEqual((error as? MikroKhorosError)?.issue.code, "agent.store_too_large")
+    }
+    XCTAssertEqual(try fileSnapshot(urls: targets), files)
+    XCTAssertNil(try limited.resolve(source.id).worldAssignment)
+    XCTAssertEqual(inventory.document, before)
+    XCTAssertEqual(runtime.document.events.count, events)
+    XCTAssertNil(runtime.harness.findAgent(source.id))
+    XCTAssertEqual(runtime.creditService.snapshot(), credit)
+
+    XCTAssertEqual(try place(using: agents).agentID, source.id)
+    let reopened = try actions.loadRuntime(whileHolding: lock)
+    XCTAssertTrue(reopened.harness.findAgent(source.id)?.isInWorld == true)
+    XCTAssertEqual(reopened.harness.agents.count, 1)
+  }
+
   func testAddAgentRejectsAlreadyPresentWithoutMutatingState() throws {
     let fixture = try presenceFixture()
     defer { try? FileManager.default.removeItem(at: fixture.root) }

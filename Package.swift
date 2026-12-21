@@ -51,9 +51,6 @@ let package = Package(
         .product(name: "Crypto", package: "swift-crypto"),
         .product(name: "Subprocess", package: "swift-subprocess"),
         "MikroKhorosApplication",
-        "MikroKhorosInventory",
-        "MikroKhorosObjectSDK",
-        "MikroKhorosWorld",
       ],
       swiftSettings: projectSwiftSettings
     ),
@@ -128,6 +125,8 @@ let package = Package(
       dependencies: [
         "MikroKhoros",
         "MikroKhorosApplication",
+        "MikroKhorosDomain",
+        "MikroKhorosObjectSDK",
         "MikroKhorosTemplates",
         .product(name: "Crypto", package: "swift-crypto"),
       ],
@@ -140,7 +139,6 @@ let package = Package(
         "MikroKhorosServices",
         "MikroKhorosTemplates",
         "MikroKhorosApplication",
-        "MikroKhorosPresentation",
         .product(name: "NIOCore", package: "swift-nio"),
         .product(name: "NIOHTTP1", package: "swift-nio"),
         .product(name: "NIOPosix", package: "swift-nio"),
@@ -154,7 +152,6 @@ let package = Package(
         "MikroKhoros",
         "MikroKhorosServices",
         "MikroKhorosApplication",
-        "MikroKhorosPresentation",
         "MikroKhorosDomain",
         "MikroKhorosTemplates",
         .product(name: "Crypto", package: "swift-crypto"),
@@ -166,9 +163,6 @@ let package = Package(
       dependencies: [
         "MikroKhorosCLIKit",
         "MikroKhorosWeb",
-        "MikroKhorosApplication",
-        "MikroKhorosArtifacts",
-        "MikroKhorosPersistence",
       ],
       swiftSettings: projectSwiftSettings
     ),
@@ -176,6 +170,11 @@ let package = Package(
       name: "MikroKhorosTests",
       dependencies: [
         "MikroKhoros",
+        "MikroKhorosApplication",
+        "MikroKhorosDomain",
+        "MikroKhorosTemplates",
+        .product(name: "NIOCore", package: "swift-nio"),
+        .product(name: "NIOPosix", package: "swift-nio"),
         "MikroKhorosServices",
         "MikroKhorosWeb",
         "MikroKhorosCLIKit",

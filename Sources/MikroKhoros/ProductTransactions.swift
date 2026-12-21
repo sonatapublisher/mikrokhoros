@@ -144,10 +144,15 @@ public final class ProductStateTransaction: @unchecked Sendable {
           : nil
         return updated
       }
-      manifest.state = .committed
-      try Self.writeManifest(manifest, in: directory)
-      try FileManager.default.removeItem(at: directory)
+      var decision = manifest
+      decision.state = .committed
+      try Self.writeManifest(decision, in: directory)
+      // The durable marker is the point of no return. A cleanup failure
+      // must never send the caller down a rollback path after this write.
+      manifest = decision
       finished = true
+      Self.collectWorldPages(manifest, in: directory)
+      try? Self.retire(in: directory)
     } catch let error as MikroKhorosError {
       throw error
     } catch {
@@ -158,8 +163,34 @@ public final class ProductStateTransaction: @unchecked Sendable {
   public func rollback() throws {
     guard !finished else { return }
     try Self.restore(manifest, from: directory)
-    try FileManager.default.removeItem(at: directory)
+    Self.collectWorldPages(manifest, in: directory)
+    try Self.retire(in: directory)
     finished = true
+  }
+
+  private static func collectWorldPages(_ manifest: Manifest, in directory: URL) {
+    guard let worlds = manifest.affectedWorldIDs, !worlds.isEmpty else { return }
+    var priorHeads: [String: URL] = [:]
+    if manifest.state == .committed {
+      for entry in manifest.entries {
+        if let name = entry.backupName {
+          priorHeads[entry.targetPath] = directory.appendingPathComponent(name)
+        }
+      }
+    }
+    WorldJournalRecovery.collect(
+      worldIDs: worlds, targetPaths: Set(manifest.entries.map(\.targetPath)),
+      root: directory.deletingLastPathComponent().deletingLastPathComponent(),
+      committedBackups: priorHeads)
+  }
+
+  /// Only retire a decision after the corresponding files are final. Never
+  /// recursively delete a prepared journal with a live manifest. An interrupted
+  /// deletion could otherwise remove the very backups needed on the next run.
+  private static func retire(in directory: URL) throws {
+    let manager = FileManager.default
+    try manager.removeItem(at: directory.appendingPathComponent(manifestName))
+    try? manager.removeItem(at: directory)
   }
 
   /// Completes or rolls back any transaction left by an interrupted process.
@@ -181,9 +212,11 @@ public final class ProductStateTransaction: @unchecked Sendable {
           continue
         }
         let manifestURL = directory.appendingPathComponent(manifestName, isDirectory: false)
-        guard manager.fileExists(atPath: manifestURL.path) else {
-          // begin() exposes no product mutation until this manifest exists.
-          try manager.removeItem(at: directory)
+        let files = try manager.contentsOfDirectory(atPath: directory.path)
+        guard files.contains(manifestName) else {
+          // No mutation is exposed before preparation. After retirement
+          // these are also just leftover backups. Retry collection later.
+          try? manager.removeItem(at: directory)
           continue
         }
         let manifest = try readManifest(from: manifestURL, directory: directory)
@@ -193,7 +226,9 @@ public final class ProductStateTransaction: @unchecked Sendable {
         case .committed:
           try validateCommitted(manifest)
         }
-        try manager.removeItem(at: directory)
+        collectWorldPages(manifest, in: directory)
+        // A live marker must be retired before the next writer is admitted.
+        try retire(in: directory)
       }
       if (try? manager.contentsOfDirectory(atPath: transactions.path).isEmpty) == true {
         try? manager.removeItem(at: transactions)
@@ -267,6 +302,7 @@ public final class ProductStateTransaction: @unchecked Sendable {
           guard SHA256Digest.hex(data) == entry.priorHash else {
             throw recoveryFailure("a product transaction backup failed integrity validation")
           }
+          try WorldJournalRecovery.verify(data, at: target)
           try AtomicFileStore.write(
             data,
             to: target,
@@ -295,6 +331,7 @@ public final class ProductStateTransaction: @unchecked Sendable {
         guard SHA256Digest.hex(data) == stagedHash else {
           throw recoveryFailure("a committed product transaction failed integrity validation")
         }
+        try WorldJournalRecovery.verify(data, at: target)
       }
     }
   }

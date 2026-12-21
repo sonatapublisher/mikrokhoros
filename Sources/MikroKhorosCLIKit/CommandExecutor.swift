@@ -37,6 +37,7 @@ public struct CommandExecutionTranscript: Equatable, Sendable {
 
 public enum CommandExecutionRoute: Equatable, Sendable {
   case help
+  case version
   case web
   case adapters
   case configuration
@@ -48,6 +49,7 @@ public enum CommandExecutor {
   public static func route(for kind: CommandKind) -> CommandExecutionRoute {
     switch kind {
     case .help: .help
+    case .version: .version
     case .web: .web
     case .adapters: .adapters
     case .dataReset: .dataReset
@@ -209,7 +211,10 @@ public enum CommandExecutor {
         outputTruncated: captured.outputTruncated || captured.errorTruncated
       )
     }
-    let configuration = CommandPresentation.configuration(for: globals)
+    // Version probes must not open product data or trigger reset recovery.
+    let configuration: RuntimeConfiguration =
+      (try? CommandParser.parse(arguments).kind) == .version
+      ? .defaults : CommandPresentation.configuration(for: globals)
     let presentation = PresentationEnvironment.resolve(
       globals: globals,
       configuration: configuration,
@@ -228,6 +233,16 @@ public enum CommandExecutor {
     let capture = CapturingCommandIO(base: io, maximumBytes: maximumCaptureBytes)
     let status = await executeResolved(arguments: arguments, io: capture, webHost: webHost)
     let captured = capture.captured()
+    if status == 0, let document = capture.worldExport {
+      do {
+        let truncated = try WorldExportStream.write(
+          document, to: io, environment: presentation, maximumBytes: maximumCaptureBytes)
+        return CommandExecutionOutcome(status: status, outputTruncated: truncated)
+      } catch {
+        io.writeStandardError("could not finish writing the world export\n")
+        return CommandExecutionOutcome(status: 1)
+      }
+    }
     let kind = try? CommandParser.parse(arguments).kind
     let result = CommandPresentation.result(
       rawOutput: captured.output,

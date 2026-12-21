@@ -49,7 +49,7 @@ public final class WebAssetStore: @unchecked Sendable {
   }
 
   private static let maximumAssetBytes = 2 * 1_024 * 1_024
-  private static let shellFiles = ["index.html", "styles.css", "app.js"]
+  private static let shellFiles = ["index.html", "styles.css", "app.js", "catalog.js"]
   private static let resourceBundleName = "MikroKhoros_MikroKhorosWeb"
 
   private static let phosphorIcons: [String: String] = [
@@ -119,7 +119,7 @@ public final class WebAssetStore: @unchecked Sendable {
     self.bundle = bundle
   }
 
-  /// Whether the three files required to start the browser shell can be read.
+  /// Whether all files required to start the browser shell can be read.
   /// No hash, version, or API-binary comparison is involved.
   public var isAvailable: Bool {
     guard let root = selectedRoot() else { return false }
@@ -151,6 +151,10 @@ public final class WebAssetStore: @unchecked Sendable {
       return Resource(relativePath: "styles.css", contentType: "text/css; charset=utf-8")
     case "/app.js":
       return Resource(relativePath: "app.js", contentType: "text/javascript; charset=utf-8")
+    case "/brand.svg":
+      return Resource(relativePath: "brand.svg", contentType: "image/svg+xml")
+    case "/catalog.js":
+      return Resource(relativePath: "catalog.js", contentType: "text/javascript; charset=utf-8")
     case "/fonts/google-sans-flex.woff2", "/fonts/google-sans-flex-latin.woff2":
       return Resource(
         relativePaths: [
@@ -286,6 +290,13 @@ public final class WebAssetStore: @unchecked Sendable {
     }
     candidates.append(Bundle.main.bundleURL)
 
+    // SwiftPM on Linux produces a sibling .resources directory. Installed
+    // builds use the existing .bundle name recorded by the installer.
+    #if os(Linux) || os(Windows)
+      let suffixes = [".bundle", ".resources"]
+    #else
+      let suffixes = [".bundle"]
+    #endif
     var visited = Set<String>()
     for candidate in candidates {
       let standardized = candidate.standardizedFileURL
@@ -297,19 +308,19 @@ public final class WebAssetStore: @unchecked Sendable {
         return bundle
       }
 
-      let bundleURL = standardized.appendingPathComponent(
-        resourceBundleName + ".bundle",
-        isDirectory: true
-      )
-      guard visited.insert(bundleURL.standardizedFileURL.path).inserted,
-        let values = try? bundleURL.resourceValues(
-          forKeys: [.isDirectoryKey, .isSymbolicLinkKey]
-        ),
-        values.isDirectory == true,
-        values.isSymbolicLink != true,
-        let bundle = Bundle(url: bundleURL)
-      else { continue }
-      return bundle
+      for suffix in suffixes {
+        let bundleURL = standardized.appendingPathComponent(
+          resourceBundleName + suffix, isDirectory: true)
+        guard visited.insert(bundleURL.standardizedFileURL.path).inserted,
+          let values = try? bundleURL.resourceValues(
+            forKeys: [.isDirectoryKey, .isSymbolicLinkKey]
+          ),
+          values.isDirectory == true,
+          values.isSymbolicLink != true,
+          let bundle = Bundle(url: bundleURL)
+        else { continue }
+        return bundle
+      }
     }
     return nil
   }

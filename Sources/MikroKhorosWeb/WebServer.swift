@@ -559,6 +559,7 @@ public final class KhorosWebRouter: @unchecked Sendable {
     guard target.path.hasPrefix("/api/v1/") else { return failure(404) }
     guard
       target.query.isEmpty || target.path == "/api/v1/world"
+        || ["/api/v1/agents", "/api/v1/inventory", "/api/v1/templates"].contains(target.path)
         || target.path == "/api/v1/object" || target.path == "/api/v1/world-agents"
         || target.path == "/api/v1/world-objects"
     else { return failure(400) }
@@ -567,8 +568,7 @@ public final class KhorosWebRouter: @unchecked Sendable {
       return webCapabilityCatalog(headOnly: headOnly)
     case "/api/v1/agents", "/api/v1/inventory", "/api/v1/templates",
       "/api/v1/settings":
-      guard target.query.isEmpty else { return failure(400) }
-      return webProjection(target.path, headOnly: headOnly)
+      return webProjection(target, headOnly: headOnly)
     case "/api/v1/settings/data-reset":
       guard target.query.isEmpty else { return failure(400) }
       return productDataResetStatus(headOnly: headOnly)
@@ -710,18 +710,61 @@ public final class KhorosWebRouter: @unchecked Sendable {
     }
   }
 
+  private func catalogRequest(_ target: ParsedTarget) -> WebCatalogRequest? {
+    let params = target.queryValues
+    let allowed: Set<String> = ["offset", "limit", "focus", "partOffset", "q"]
+    guard params.allSatisfy({ allowed.contains($0.key) && $0.value.count == 1 }) else { return nil }
+    func number(_ key: String, default value: Int, range: ClosedRange<Int>) -> Int? {
+      guard let raw = params[key]?.first else { return value }
+      guard let parsed = Int(raw), String(parsed) == raw, range.contains(parsed) else { return nil }
+      return parsed
+    }
+    let query = params["q"]?.first ?? ""
+    let focus = params["focus"]?.first
+    guard let offset = number("offset", default: 0, range: 0...Int.max),
+      let partOffset = number("partOffset", default: 0, range: 0...Int.max),
+      let limit = number("limit", default: 1_024, range: 1...1_024),
+      query.count <= 128, query.utf8.count <= 512,
+      !query.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+      params["partOffset"] == nil || (focus != nil && target.path != "/api/v1/agents")
+    else { return nil }
+    if let focus {
+      guard params["offset"] == nil else { return nil }
+      if target.path == "/api/v1/templates" {
+        guard !focus.isEmpty, focus.utf8.count <= 1_154,
+          focus.utf8.allSatisfy({ (0x21...0x7E).contains($0) })
+        else { return nil }
+      } else {
+        guard InventoryIdentity.isValid(focus), focus == focus.lowercased() else { return nil }
+      }
+    }
+    return WebCatalogRequest(
+      offset: offset, limit: limit, focus: focus, partOffset: partOffset, query: query
+    )
+  }
+
   private func webProjection(
-    _ path: String,
+    _ target: ParsedTarget,
     headOnly: Bool
   ) -> KhorosWebResponse {
     do {
-      switch path {
+      if target.path == "/api/v1/agents", let values = target.queryValues["profile"] {
+        guard target.queryValues.count == 1, values.count == 1, let id = values.first,
+          InventoryIdentity.isValid(id), id == id.lowercased()
+        else { return failure(400) }
+        guard let editor = try webProjections.profileEditor(agentID: id) else {
+          return failure(404)
+        }
+        return try json(editor, headOnly: headOnly)
+      }
+      guard let page = catalogRequest(target) else { return failure(400) }
+      switch target.path {
       case "/api/v1/agents":
-        return try json(webProjections.agents(), headOnly: headOnly)
+        return try json(webProjections.agents(request: page), headOnly: headOnly)
       case "/api/v1/inventory":
-        return try json(webProjections.inventory(), headOnly: headOnly)
+        return try json(webProjections.inventory(request: page), headOnly: headOnly)
       case "/api/v1/templates":
-        return try json(webProjections.templates(), headOnly: headOnly)
+        return try json(webProjections.templates(request: page), headOnly: headOnly)
       case "/api/v1/settings":
         return try json(webProjections.settings(), headOnly: headOnly)
       default:
@@ -983,7 +1026,9 @@ public final class KhorosWebRouter: @unchecked Sendable {
         guard let worldID = body.worldID else { return failure(400) }
         return try withWorldCellMutationRead(bootstrap: true) { service in
           let options = try service.sourceOptions(for: worldID)
-          return try json(WebWorldCellSourceOptionsResponse(worldID: worldID, options: options))
+          return try json(
+            WebWorldCellSourceOptionsResponse(
+              worldID: worldID, options: options, offset: body.offset))
         }
       case "add_preview", "preview_add":
         guard let worldID = body.worldID,
@@ -1962,13 +2007,15 @@ public final class KhorosWebRouter: @unchecked Sendable {
     target: ParsedTarget,
     headOnly: Bool
   ) -> KhorosWebResponse {
-    guard target.allowedQueryKeys == ["world"],
-      target.queryValues["world"]?.count == 1,
+    let rawOffset = target.queryValues["offset"]?.first ?? "0"
+    guard target.allowedQueryKeys == ["world"] || target.allowedQueryKeys == ["offset", "world"],
+      target.queryValues["world"]?.count == 1, (target.queryValues["offset"]?.count ?? 1) == 1,
+      let offset = Int(rawOffset), offset >= 0, String(offset) == rawOffset,
       let worldID = target.queryValues["world"]?.first,
       InventoryIdentity.isValid(worldID)
     else { return failure(400) }
     do {
-      return try json(agentPresence.options(worldID: worldID), headOnly: headOnly)
+      return try json(agentPresence.options(worldID: worldID, offset: offset), headOnly: headOnly)
     } catch WorldAgentPresenceError.invalidSelector {
       return failure(400)
     } catch let error as WebProjectionFailure {
@@ -2158,7 +2205,7 @@ public final class KhorosWebRouter: @unchecked Sendable {
   private func diagnosticRoute(for uri: String) -> String {
     guard let path = parseTarget(uri)?.path else { return "invalid" }
     switch path {
-    case "/", "/styles.css", "/app.js", "/favicon.svg":
+    case "/", "/styles.css", "/app.js", "/catalog.js", "/brand.svg", "/favicon.svg":
       return path
     case "/api/v1/agents", "/api/v1/inventory",
       "/api/v1/templates", "/api/v1/settings", "/api/v1/settings/data-reset", "/api/v1/world",
@@ -2323,6 +2370,8 @@ private func projectionDiagnosticCause(_ failure: WebProjectionFailure) -> Strin
     "projection_not_initialized"
   case .invalidRequiredState:
     "projection_invalid_required_state"
+  case .migrationRequired:
+    "projection_migration_required"
   case .missingRequiredResource:
     "projection_missing_required_resource"
   case .internalFailure:
@@ -2683,6 +2732,7 @@ private struct StrictInventoryScopeMoveBody {
 /// product-level request.
 private struct StrictWorldCellMutationBody {
   let action: String
+  private(set) var offset: Int = 0
   let worldID: String?
   let sourceID: String?
   let objectID: String?
@@ -2701,19 +2751,13 @@ private struct StrictWorldCellMutationBody {
 
     switch action {
     case "source_options", "options":
-      guard Set(object.keys) == ["action", "world_id"],
-        let worldID = exactIdentity(object["world_id"])
+      guard Set(object.keys).isSubset(of: ["action", "world_id", "offset"]),
+        let worldID = exactIdentity(object["world_id"]),
+        case .integer(let offset) = object["offset"] ?? .integer(0), offset >= 0
       else { return nil }
       return StrictWorldCellMutationBody(
-        action: "source_options",
-        worldID: worldID,
-        sourceID: nil,
-        objectID: nil,
-        x: nil,
-        y: nil,
-        autoAdapt: false,
-        token: nil
-      )
+        action: "source_options", offset: offset, worldID: worldID, sourceID: nil,
+        objectID: nil, x: nil, y: nil, autoAdapt: false, token: nil)
     case "add_preview", "preview_add", "add":
       let required: Set<String> = ["action", "source_id", "world_id", "x", "y"]
       guard Set(object.keys).isSubset(of: required.union(["auto_adapt"])),
@@ -2834,17 +2878,21 @@ private struct WebWorldCellSourceOptionsResponse: Encodable {
   let state: String
   let worldID: String
   let sources: [WebWorldCellSourceOptionResponse]
+  let page: WebCatalogPage?
 
   enum CodingKeys: String, CodingKey {
     case state
     case worldID = "world_id"
     case sources
+    case page
   }
 
-  init(worldID: String, options: [WorldCellSourceOption]) {
+  init(worldID: String, options: [WorldCellSourceOption], offset: Int) {
     state = "source_options"
     self.worldID = worldID
-    sources = Array(options.prefix(256)).map(WebWorldCellSourceOptionResponse.init)
+    let window = WebCatalogPage(total: options.count, offset: offset, limit: 256)
+    page = options.count > window.limit || offset > 0 ? window : nil
+    sources = window.slice(options).map(WebWorldCellSourceOptionResponse.init)
   }
 }
 
@@ -5440,9 +5488,21 @@ public final class KhorosWebServer: KhorosWebServing, WebResourceDiagnosing, @un
       case .available:
         desiredPort = 0
       }
-      func makeBootstrap() -> ServerBootstrap {
-        ServerBootstrap(group: eventGroup)
-          .serverChannelOption(.backlog, value: 128)
+      func makeBootstrap(retryingReleasedAddress: Bool) -> ServerBootstrap {
+        let listener = ServerBootstrap(group: eventGroup).serverChannelOption(.backlog, value: 128)
+        // Linux needs address reuse on both generations. On macOS keep the
+        // first bind exclusive and opt in only after the bounded probe found
+        // no listener. Windows has different semantics and stays exclusive.
+        // Never enable SO_REUSEPORT or fall back to a different fixed port.
+        #if os(Linux)
+          _ = listener.serverChannelOption(.socketOption(.so_reuseaddr), value: 1)
+        #elseif !os(Windows)
+          if retryingReleasedAddress {
+            _ = listener.serverChannelOption(.socketOption(.so_reuseaddr), value: 1)
+          }
+        #endif
+        return
+          listener
           .childChannelInitializer { channel in
             guard connectionRegistry.register(channel) else {
               return channel.close()
@@ -5534,13 +5594,13 @@ public final class KhorosWebServer: KhorosWebServing, WebResourceDiagnosing, @un
   }
 
   private func bind(
-    bootstrap: () -> ServerBootstrap,
+    bootstrap: (Bool) -> ServerBootstrap,
     host: String,
     port: Int,
     group: EventLoopGroup
   ) async throws -> Channel {
     do {
-      return try await bootstrap().bind(host: host, port: port).get()
+      return try await bootstrap(false).bind(host: host, port: port).get()
     } catch {
       let originalFailure = WebBindDiagnostic(
         stage: .initialBind,
@@ -5577,7 +5637,7 @@ public final class KhorosWebServer: KhorosWebServing, WebResourceDiagnosing, @un
           throw WebServerError.portReleasing(port: port)
         }
         do {
-          return try await bootstrap().bind(host: host, port: port).get()
+          return try await bootstrap(true).bind(host: host, port: port).get()
         } catch {
           let retryFailure = WebBindDiagnostic(
             stage: .retryBind,

@@ -89,7 +89,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-14, ubuntu-24.04, windows-2022]
+        os: [macos-15, ubuntu-24.04, windows-2022]
     runs-on: ${{ matrix.os }}
     # Windows performs separate cold debug-test and optimized-release builds;
     # keep every validation step while allowing hosted-runner variance. The
@@ -139,6 +139,26 @@ jobs:
         run: make test-terminal SWIFT_BUILD_FLAGS="-c release"
       - name: Smoke-test CLI product
         run: swift run -c release khoros --help
+      - name: Exercise the README and four tours in a disposable product
+        if: runner.os != 'Windows'
+        shell: bash
+        run: python3 scripts/test-tours.py "$(swift build -c release --show-bin-path)/khoros"
+      - name: Check out the last published alpha for migration tests
+        if: runner.os == 'Linux'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: b6d82949ca58c84006eeaf441cb4534b54e7cb91 # v0.1.0-alpha.2
+          path: .alpha-compat
+          persist-credentials: false
+      - name: Check real alpha data and replay after upgrade
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          swift build --package-path .alpha-compat --product khoros
+          python3 scripts/test-alpha-upgrade.py \
+            "$(swift build --package-path .alpha-compat --show-bin-path)/khoros" \
+            "$(swift build -c release --show-bin-path)/khoros"
       - name: Exercise POSIX installation manifest
         if: runner.os != 'Windows'
         shell: bash
@@ -174,7 +194,27 @@ jobs:
         shell: bash
         working-directory: Tests/WebBrowser
         run: npm test
+      - name: Check PowerShell installation and resource ownership
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: pwsh -NoProfile -File ./Tests/windows-install.ps1
       - name: Exercise Windows console-control Web lifecycle
         if: runner.os == 'Windows'
         shell: pwsh
         run: pwsh -NoProfile -File .\Tests\windows-web-lifecycle.ps1
+
+  # Protect main still requires this historical check name. A skipped, failed
+  # or cancelled platform job must fail it. Remove this bridge after the
+  # required check in the repository ruleset has moved to macos-15.
+  required-platforms:
+    name: Swift 6.1 / macos-14
+    needs: test
+    if: always()
+    runs-on: ubuntu-24.04
+    permissions: {}
+    timeout-minutes: 2
+    steps:
+      - name: Require successful macOS 15, Linux and Windows jobs
+        env:
+          PLATFORM_RESULT: ${{ needs.test.result }}
+        run: test "$PLATFORM_RESULT" = success

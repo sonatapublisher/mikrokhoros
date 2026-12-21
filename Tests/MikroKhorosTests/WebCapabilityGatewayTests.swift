@@ -848,6 +848,175 @@ final class WebCapabilityGatewayTests: XCTestCase {
     XCTAssertEqual(structuredWorldView["content"] as? String, "browser-safe")
   }
 
+  func testBrowserCreatesMessengerThreadForTheSelectedExactContact() async throws {
+    let root = temporaryRoot("messenger-thread-create")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let layout = ProductLayout(canonicalRoot: root)
+    let world = try WorldCreationService(layout: layout).createBareWorld(name: "Messenger")
+    let configuration = try ConfigurationStore.load(from: layout.configurationURL)
+    let agents = try AgentStore(
+      url: layout.agentURL,
+      maximumBytes: configuration.runtime.maximumAgentStoreBytes
+    )
+    let sol = try agents.create(name: "Sol", maximumActionsPerResponse: 6)
+    try agents.save()
+    _ = try WorldAgentPresenceService(layout: layout).addAgent(
+      worldID: world.id,
+      agentID: sol.id,
+      coordinate: .origin,
+      autoAdapt: false
+    )
+
+    let projection = try WorldProjectionService(layout: layout).snapshotExact(world: world.id)
+    let messengerID = try XCTUnwrap(
+      projection.objectIndex.first(where: { $0.type == "messager.object" })?.id
+    )
+    let gateway = CLIWebCapabilityGateway()
+    let session = String(repeating: "d", count: 64)
+    let context = capabilityContext(root: root, session: session)
+    let contact = "agent:\(sol.id)"
+
+    let created = try await gateway.execute(
+      WebCapabilityRequest(
+        capabilityID: CommandKind.worldObjectActionRun.rawValue,
+        fields: [
+          "world-object-id": [messengerID],
+          "action": ["thread-create"],
+          "input": ["contact=\(contact)", "title=Planning"],
+        ],
+        exactWorldID: world.id,
+        sessionID: session,
+        interaction: .form
+      ),
+      in: context
+    )
+
+    XCTAssertTrue(created.accepted, created.standardError)
+    let persisted = try WorldStore.load(from: layout.worldURL(for: world.id))
+    XCTAssertTrue(
+      persisted.events.contains { event in
+        guard
+          case .messengerThreadCreated(
+            _, _, let title, let persistedContact
+          ) = event
+        else { return false }
+        return title == "Planning" && persistedContact == .agent(sol.id)
+      },
+      "The accepted browser mutation must durably append the exact Messenger thread event."
+    )
+    let reloadedRuntime = try ProductReadContext(layout: layout).worldRuntime(worldID: world.id)
+    let reloadedMessenger = try reloadedRuntime.harness.messenger(
+      for: reloadedRuntime.harness.resolveAgent(sol.id)
+    )
+    XCTAssertEqual(
+      reloadedMessenger.threads(for: .agent(sol.id)).map(\.title),
+      ["Planning"],
+      "Replay must restore the created thread on the selected contact's exact Messenger."
+    )
+    let threadID = try XCTUnwrap(
+      persisted.events.reversed().compactMap { event -> String? in
+        guard
+          case .messengerThreadCreated(
+            let persistedMessengerID, let persistedThreadID, _, let persistedContact
+          ) = event,
+          persistedMessengerID == messengerID,
+          persistedContact == .agent(sol.id)
+        else { return nil }
+        return persistedThreadID
+      }.first
+    )
+    let messageBody = "Hello from the browser"
+    let sent = try await gateway.execute(
+      WebCapabilityRequest(
+        capabilityID: CommandKind.worldObjectActionRun.rawValue,
+        fields: [
+          "world-object-id": [messengerID],
+          "action": ["send"],
+          "input": [
+            "contact=\(contact)",
+            "thread=\(threadID)",
+            "message=\(messageBody)",
+            "priority=none",
+          ],
+        ],
+        exactWorldID: world.id,
+        sessionID: session,
+        interaction: .form
+      ),
+      in: context
+    )
+    XCTAssertTrue(sent.accepted, sent.standardError)
+
+    let persistedAfterSend = try WorldStore.load(from: layout.worldURL(for: world.id))
+    XCTAssertTrue(
+      persistedAfterSend.events.contains { event in
+        guard
+          case .message(
+            let persistedMessengerID, _, let body, _, _, let persistedThreadID, _, _
+          ) = event
+        else { return false }
+        return persistedMessengerID == messengerID
+          && persistedThreadID == threadID
+          && body == messageBody
+      },
+      "The generic send must append an exact contact-thread message event."
+    )
+    let threads = try await gateway.execute(
+      WebCapabilityRequest(
+        capabilityID: CommandKind.worldObjectViewShow.rawValue,
+        fields: [
+          "world-object-id": [messengerID],
+          "view": ["threads"],
+          "input": ["contact=\(contact)"],
+        ],
+        exactWorldID: world.id,
+        sessionID: session,
+        interaction: .projection
+      ),
+      in: context
+    )
+    XCTAssertTrue(threads.accepted, threads.standardError)
+    let payload = try XCTUnwrap(
+      JSONSerialization.jsonObject(with: Data(threads.standardOutput.utf8))
+        as? [String: Any]
+    )
+    let rows = try XCTUnwrap(payload["threads"] as? [[String: Any]])
+    XCTAssertEqual(rows.count, 1)
+    XCTAssertEqual(rows.first?["title"] as? String, "Planning")
+
+    let conversation = try await gateway.execute(
+      WebCapabilityRequest(
+        capabilityID: CommandKind.worldObjectViewShow.rawValue,
+        fields: [
+          "world-object-id": [messengerID],
+          "view": ["conversation"],
+          "input": ["contact=\(contact)", "thread=\(threadID)"],
+        ],
+        exactWorldID: world.id,
+        sessionID: session,
+        interaction: .projection
+      ),
+      in: context
+    )
+    XCTAssertTrue(conversation.accepted, conversation.standardError)
+    let conversationPayload = try XCTUnwrap(
+      JSONSerialization.jsonObject(with: Data(conversation.standardOutput.utf8))
+        as? [String: Any]
+    )
+    let messages = try XCTUnwrap(conversationPayload["messages"] as? [[String: Any]])
+    XCTAssertTrue(messages.contains { $0["body"] as? String == messageBody })
+
+    let replayedAfterSend = try ProductReadContext(layout: layout).worldRuntime(worldID: world.id)
+    let replayedAgent = try replayedAfterSend.harness.resolveAgent(sol.id)
+    let replayedMessenger = try replayedAfterSend.harness.messenger(for: replayedAgent)
+    XCTAssertTrue(
+      replayedMessenger.messages.contains {
+        $0.threadID == threadID && $0.body == messageBody && $0.sender == "human"
+      },
+      "Replay must restore the generic send in the exact selected contact thread."
+    )
+  }
+
   func testNotificationStreamConcurrencyIsBounded() async throws {
     let root = temporaryRoot("notification-stream-cap")
     let layout = ProductLayout(canonicalRoot: root)

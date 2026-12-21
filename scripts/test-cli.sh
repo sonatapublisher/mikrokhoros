@@ -167,27 +167,38 @@ MIKROKHOROS_HOME="$test_root" "$khoros_binary" doctor >"$test_root/doctor.out"
 grep -Fq 'status: ok' "$test_root/doctor.out"
 grep -Fq 'agents: 1' "$test_root/doctor.out"
 
-MIKROKHOROS_HOME="$test_root" "$khoros_binary" \
-  inventory package available >"$test_root/packages.out"
-grep -Fq 'org.mikrokhoros.user-workspace' "$test_root/packages.out"
+# General sources are seeded by the preceding mutations. Retired commands
+# remain errors and must not be required for the successful lifecycle.
+for removed in package folder; do
+  if MIKROKHOROS_HOME="$test_root" "$khoros_binary" \
+    inventory "$removed" list >"$test_root/removed-$removed.out" 2>&1
+  then
+    printf 'removed inventory %s unexpectedly succeeded\n' "$removed" >&2
+    exit 1
+  fi
+  grep -Fq 'command.removed' "$test_root/removed-$removed.out"
+done
 
-workspace_install=$(MIKROKHOROS_HOME="$test_root" "$khoros_binary" \
-  inventory install builtin:user-workspace)
-workspace_template=$(printf '%s\n' "$workspace_install" \
-  | yaml_value inventory_object_id)
+workspace_source=$(MIKROKHOROS_HOME="$test_root" "$khoros_binary" \
+  inventory show 'User Workspace')
+workspace_template=$(printf '%s\n' "$workspace_source" | yaml_top_value id)
 test -n "$workspace_template"
+printf '%s\n' "$workspace_source" | grep -Fq 'world_binding: null'
 
-MIKROKHOROS_HOME="$test_root" "$khoros_binary" \
-  inventory folder create projects >"$test_root/folder-parent.out"
-MIKROKHOROS_HOME="$test_root" "$khoros_binary" \
-  inventory folder create projects/world-a >"$test_root/folder.out"
-
-fork_output=$(MIKROKHOROS_HOME="$test_root" "$khoros_binary" \
-  --world "$world_id" inventory fork "$workspace_template" \
-  --name World-A-Workspace --folder projects/world-a)
-workspace_fork=$(printf '%s\n' "$fork_output" \
-  | yaml_top_value id)
+duplicate_output=$(MIKROKHOROS_HOME="$test_root" "$khoros_binary" \
+  --world "$world_id" inventory duplicate "$workspace_template" \
+  --name World-A-Workspace)
+workspace_fork=$(printf '%s\n' "$duplicate_output" | yaml_top_value id)
 test -n "$workspace_fork"
+test "$workspace_fork" != "$workspace_template"
+printf '%s\n' "$duplicate_output" | grep -Fq "parent_inventory_object_id: $workspace_template"
+MIKROKHOROS_HOME="$test_root" "$khoros_binary" \
+  --world "$world_id" inventory list >"$test_root/world-sources.out"
+grep -Fq "id: $workspace_fork" "$test_root/world-sources.out"
+if grep -Fq "id: $workspace_template" "$test_root/world-sources.out"; then
+  printf 'General source unexpectedly listed as a World source\n' >&2
+  exit 1
+fi
 
 mkdir "$test_root/host-folder"
 printf 'hello\n' >"$test_root/host-folder/note.txt"
@@ -202,11 +213,13 @@ MIKROKHOROS_HOME="$test_root" "$khoros_binary" \
   >"$test_root/grant.out"
 
 deployment_output=$(MIKROKHOROS_HOME="$test_root" "$khoros_binary" \
-  inventory deploy "$workspace_fork" --auto-adapt)
+  --world "$world_id" inventory deploy "$workspace_fork" --auto-adapt)
 workspace_object=$(printf '%s\n' "$deployment_output" \
   | yaml_value object_id)
 test -n "$workspace_object"
-printf '%s\n' "$deployment_output" | grep -Fq 'inventory_folder:'
+test "$workspace_object" != "$workspace_fork"
+test "$workspace_object" != "$workspace_template"
+printf '%s\n' "$deployment_output" | grep -Fq "duplicate_parent: $workspace_template"
 printf '%s\n' "$deployment_output" | grep -Fq "world_binding: $world_id"
 
 MIKROKHOROS_HOME="$test_root" "$khoros_binary" \
@@ -226,6 +239,10 @@ grep -Fq '(40,40)' "$test_root/world-object-move.out"
 MIKROKHOROS_HOME="$test_root" "$khoros_binary" \
   inventory copies show "$workspace_object" >"$test_root/copy.out"
 grep -Fq 'inventory_source:' "$test_root/copy.out"
+grep -q "^id: $workspace_object" "$test_root/copy.out"
+MIKROKHOROS_HOME="$test_root" "$khoros_binary" \
+  inventory show "$workspace_template" >"$test_root/general-after.out"
+printf '%s\n' "$workspace_source" | cmp -s - "$test_root/general-after.out"
 
 init_root="$test_root/init-home"
 mkdir "$init_root"
@@ -269,5 +286,7 @@ grep -Fq 'state: selection_required' "$test_root/status-without-current.out"
 MIKROKHOROS_HOME="$test_root" "$khoros_binary" doctor \
   >"$test_root/doctor-without-current.out"
 grep -Fq 'status: ok' "$test_root/doctor-without-current.out"
+
+python3 "$project_root/scripts/test-journal.py" "$khoros_binary"
 
 printf 'CLI lifecycle test passed\n'

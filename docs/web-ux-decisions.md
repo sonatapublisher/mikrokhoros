@@ -1,6 +1,7 @@
 # mikrokhoros Web UX decisions
 
-Status: canonical rationale for the implemented mikrokhoros Web interface
+Archived August rationale. See the [current Web interface](web-interface.md).
+Reviewed: 2026-08-30
 
 This document records why mikrokhoros Web is organized as it is. Product
 behavior remains authoritative in `design.md`, security boundaries in `security.md`,
@@ -29,7 +30,7 @@ exist only to prevent mutation replay; they are not Web access credentials.
 | Home Assistant distinguishes devices from their entities and organizes large user-owned collections with explicit areas, labels, filters, and selectors. | Agent identities, Inventory sources, SDK artifacts, templates, deployed objects, and exact worlds have different ownership and lifecycle scopes. | Agent Manager remains a user-global identity catalog. Inventory remains a user-global source catalog with explicit General and World scopes. World presence never replaces either global catalog. |
 | Backstage presents a centralized catalog of typed entities and their relationships, while a template describes both parameters and steps. | SDK artifacts and trusted templates are global definitions; applying or deploying them creates or changes exact-world state. | Templates is the human-facing global catalog. Package artifacts remain internal runtime material and are not a Web destination. A world selector appears inside an action only when that action needs an exact target. Neither view owns a persistent world picker. |
 | Grafana alert history combines a scoped event list, filters, expandable detail, and a live operational view. | Runtime events belong to one exact world and can be listed, inspected, or followed. | Human Notifications are a quick exact-world preview. The World interface exposes notification history and an explicit follow mode with bounded output and clear start/stop state; legacy report records are storage compatibility only. |
-| A property inspector distinguishes declared affordances from live private state. | Object SDK artifacts declare field/action/view/notification metadata while Inventory holds source configuration, credential references, readiness, and capability grants. | The generic interface appears only after selecting one exact source or World object. Inventory exposes Config; World exposes Using. Host controls render declared types, bounds, choices, browser-safe ordered action inputs, result schemas, and notification contracts; source values and credentials remain absent. A path-bearing contract keeps metadata visible while its actions and views are CLI-only. |
+| A property inspector distinguishes declared affordances from live private state. | Object SDK artifacts declare field/action/view/notification metadata while Inventory holds source configuration, credential references, readiness, and capability grants. | The generic interface appears only after selecting one exact source or World object. Inventory exposes Config; World exposes Using. Host controls render only bounded declared types, bounds, choices, browser-safe ordered action inputs, recursively typed result schemas, and Notification contracts; source values and credentials remain absent. A path-bearing contract keeps metadata visible while its actions and views are CLI-only. |
 | Operational dashboards expose a safe retry only when the system can prove work is pending. | Agent notifications and provider state are private runtime data. | Agent Manager receives only a bounded content-free pending-work count and a derived retry availability flag. The Retry control appears only for an active profiled agent with pending work. |
 
 ## Shared web workspace frame
@@ -52,7 +53,7 @@ Project Genie layers. The three semantic circle/dot selectors use `round`; origi
 Identity Shape SVGs and masks preserve their project-owned
 silhouettes.
 
-The interaction references are the official [VS Code user-interface guide](https://code.visualstudio.com/docs/editing/userinterface), [VS Code custom-layout guide](https://code.visualstudio.com/docs/configure/custom-layout), [Command Palette guidance](https://code.visualstudio.com/api/ux-guidelines/command-palette), [Blender Areas](https://docs.blender.org/manual/en/4.5/interface/window_system/areas.html) and [Regions](https://docs.blender.org/manual/en/4.5/interface/window_system/regions.html), [Godot Inspector](https://docs.godotengine.org/en/stable/tutorials/editor/inspector_dock.html), [Home Assistant organization](https://www.home-assistant.io/docs/organizing/) and [entity model](https://www.home-assistant.io/docs/configuration/entities_domains/), [Grafana alert history](https://grafana.com/docs/grafana/latest/alerting/monitor-status/view-alert-state-history/), and the [Backstage catalog](https://backstage.io/docs/features/software-catalog/) and [system model](https://backstage.io/docs/features/software-catalog/system-model/). These sources were reviewed on 2026-08-23.
+The interaction references are the official [VS Code user-interface guide](https://code.visualstudio.com/docs/editing/userinterface), [VS Code custom-layout guide](https://code.visualstudio.com/docs/configure/custom-layout), [Command Palette guidance](https://code.visualstudio.com/api/ux-guidelines/command-palette), [Blender Areas](https://docs.blender.org/manual/en/4.5/interface/window_system/areas.html) and [Regions](https://docs.blender.org/manual/en/4.5/interface/window_system/regions.html), [Godot Inspector](https://docs.godotengine.org/en/stable/tutorials/editor/inspector_dock.html), [Home Assistant organization](https://www.home-assistant.io/docs/organizing/) and [entity model](https://www.home-assistant.io/docs/configuration/entities_domains/), [Grafana alert history](https://grafana.com/docs/grafana/latest/alerting/monitor-status/view-alert-state-history/), the [Backstage catalog](https://backstage.io/docs/features/software-catalog/) and [system model](https://backstage.io/docs/features/software-catalog/system-model/), [Unity Scene view](https://docs.unity3d.com/Manual/UsingTheSceneView.html), [Unreal Editor modes](https://dev.epicgames.com/documentation/en-us/unreal-engine/level-editor-modes-in-unreal-engine), [Raycast menu bar commands](https://developers.raycast.com/api-reference/user-interface), [Kubernetes Dashboard](https://kubernetes.io/docs/tasks/access-application-cluster/web-ui-dashboard/), and [Headlamp plugins](https://headlamp.dev/docs/latest/development/plugins/). These sources were reviewed on 2026-08-30. They provide association patterns for spatial work, persistent context, typed inspection, scoped status, catalog-versus-instance separation, and bounded extension surfaces; mikrokhoros adopts the interaction relationships while retaining its own object protocol and visual language.
 
 ## Product information architecture
 
@@ -137,6 +138,13 @@ Each non-World destination reads a purpose-built bounded projection at
 an action is chosen. They contain only renderable summaries; command results are not
 reused as the browser’s source of truth.
 
+Each route initializes its own projection and remains usable when another domain is
+loading or unavailable. A failed World refresh retains the last usable exact-world
+snapshot, marks that World scope as stale, and offers retry without clearing
+unrelated catalogs. This keeps the user's durable context tuple—World, container,
+camera, focus, inspector tab, and panel state—stable while new authoritative data is
+requested.
+
 ## Contextual actions and command reference
 
 Every live `CommandKind` has one explicit browser policy and one Help reference.
@@ -149,11 +157,20 @@ paths, output/color globals, or an executable shell command.
 
 `inventory show` and commands whose terminal output contains a raw administrative
 object snapshot are disabled reference entries. Their browser workflows use bounded
-domain and exact-object projections instead. If a selected management contract
-declares any filesystem-path field or path-typed action input, its actions and views
-are CLI-only; configuration-backed views are always CLI-only. Browser mutation
+domain and exact-object projections instead. If any part of a selected management
+contract carries a filesystem path—field, action input or result, view result
+schema, or Notification payload—its metadata remains visible while all actions and
+views are CLI-only. Configuration-backed views are always CLI-only. Browser mutation
 results expose only configuration-key presence, while path-free typed actions and
-non-configuration views remain operational.
+non-configuration views remain operational. `usingOperationID` is optional opaque
+transport metadata and is not a rendered field or browser authority.
+
+The host accepts only bounded field descriptors, ordered typed action inputs, view
+metadata, Notification metadata/payloads, and recursively typed result schemas.
+Unsupported or oversized keys, collections, secret-bearing scalar results, and
+over-deep schemas are omitted atomically. The host supplies all markup, controls,
+validation, and encoding, so an object can port its protocol to the CLI and Web
+without supplying HTML, CSS, scripts, or browser-specific layout.
 
 Every typed form opens with the persisted or effective current value. `Keep current
 value` is the first completion choice, so leaving a field unchanged does not clear or
@@ -175,7 +192,16 @@ plain loopback access: no launch token, browser session, or cookie is required.
 
 Custom comboboxes follow the WAI-ARIA [Combobox Pattern](https://www.w3.org/WAI/ARIA/apg/patterns/combobox/): the trigger has an accessible name and value, the popup is collapsed by default, arrow keys navigate options, Enter commits, and Escape closes without changing the previous value.
 
+Required custom choices use visible trigger-level validation. A missing value keeps
+the action surface open, exposes its message, and returns focus to the trigger; the
+browser never relies on an inaccessible hidden control to enforce the requirement.
+
 Modal surfaces follow the [Modal Dialog Pattern](https://www.w3.org/WAI/ARIA/apg/patterns/dialog-modal/): background content is inert and visually receded, focus enters the dialog, Tab and Shift-Tab remain contained, Escape closes where safe, a visible close or cancel action is present, and focus returns to the invoking control.
+
+Portaled menus, dialogs, inspectors, and the mobile drawer share the same ownership
+and cleanup lifecycle as their invoking surface. Detached portal nodes are removed,
+focusable controls stay within the active modal scope, and dismissal restores focus
+without leaving an orphaned overlay.
 
 Output, Agent, and Object follow the WAI-ARIA [Tabs Pattern](https://www.w3.org/WAI/ARIA/apg/patterns/tabs/): one tab is active, its panel is labelled, arrow keys move within the tab list, and a keyboard shortcut can select each tab. Context can be frozen so pointer movement does not erase information needed for reading or keyboard operation.
 
@@ -186,6 +212,11 @@ Output, Agent, and Object follow the WAI-ARIA [Tabs Pattern](https://www.w3.org/
 - Verify the typed Agent Manager, Inventory, Templates, and Settings
   projections render domain data without parsing action output or revealing omitted
   private fields.
+- Verify every non-World route initializes independently, a failed World refresh
+  retains usable scoped data, and unrelated catalogs remain interactive.
+- Verify generic object surfaces accept only bounded fields, ordered typed actions,
+  declared views/Notifications, and recursive result schemas; path-bearing values
+  anywhere in a contract force CLI-only actions and views.
 - Verify keyboard-only app navigation, comboboxes, dialogs, tabs, command completion,
   confirmation, notification-follow start/stop, panel/sidebar resizing, minimization, and
   focus restoration.

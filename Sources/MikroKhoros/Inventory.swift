@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import Crypto
 import Foundation
 
 #if canImport(FoundationNetworking)
@@ -1129,6 +1130,15 @@ public final class InventoryStore: @unchecked Sendable {
   public let limits: RuntimeLimits
   public let runtimeRegistry: ObjectRuntimeRegistry
   public private(set) var document: InventoryDocument
+
+  /// A read projection can outlive its product lock. Restrict it permanently
+  /// before it escapes so a later lock cannot turn stale data into a write.
+  package private(set) var isReadOnlySnapshot = false
+
+  package func restrictToReadOnlySnapshot() {
+    isReadOnlySnapshot = true
+  }
+
   /// A legacy document was decoded into the current in-memory representation
   /// and still needs an explicit, locked persistence migration. Loading an
   /// Inventory remains read-only; bootstrap or another application use case
@@ -1189,14 +1199,15 @@ public final class InventoryStore: @unchecked Sendable {
   /// checked by content hash before the single Inventory save.
   @discardableResult
   public func ensureBuiltInSources(date: Date = Date()) throws -> [InventoryObjectRecord] {
+    try requireWritable()
     guard !FirstPartyPackageID.all.isEmpty else { return [] }
 
     var manifests: [(manifest: ObjectPackageManifest, data: Data, hash: String)] = []
     manifests.reserveCapacity(FirstPartyPackageID.all.count)
     for packageID in FirstPartyPackageID.all {
-      let manifest = try FirstPartyPackageCatalog.manifest(named: packageID)
+      let data = try builtInPackageData(named: packageID)
+      let manifest = try JSONDecoder().decode(ObjectPackageManifest.self, from: data)
       try runtimeRegistry.validate(manifest)
-      let data = try FirstPartyPackageCatalog.data(named: packageID)
       manifests.append((manifest, data, SHA256Digest.hex(data)))
     }
 
@@ -1273,6 +1284,69 @@ public final class InventoryStore: @unchecked Sendable {
             && object.forkProvenance == nil
             && object.templateSource == nil
         }
+
+        // Messenger 1.1 replaces the first generic Human Using projection
+        // with exact Agent/Object contacts and contact-scoped threads. Keep
+        // the deterministic General source identity and the user's saved
+        // source state by rebinding only the exact trusted 1.0 built-in in
+        // place. The retained 1.0 artifact remains available for historical
+        // concrete lineage and replay.
+        var hasCompatibleLegacyMessengerGeneral = false
+        if entry.manifest.id == FirstPartyPackageID.messenger,
+          entry.manifest.version == "1.1.0"
+        {
+          let legacyHash = try FirstPartyPackageCatalog.legacyMessengerV1ContentHash()
+          if let legacyGeneralIndex = document.objects.firstIndex(where: { object in
+            !object.deleted
+              && isGeneral(object)
+              && object.packageID == FirstPartyPackageID.messenger
+              && object.packageVersion == "1.0.0"
+              && object.packageHash == legacyHash
+          }) {
+            let legacy = document.objects[legacyGeneralIndex]
+            // A completed scope move is durable authentication for old World
+            // cleanup events. Its package tuple must remain the historical
+            // 1.0 tuple, so never rewrite that evidence just to refresh the
+            // human management surface. The exact retained 1.0 Messenger is
+            // a compatible built-in source and receives the current Contacts
+            // interface through the runtime adapter's narrow legacy overlay.
+            if !legacy.scopeMoveHistory.isEmpty {
+              hasCompatibleLegacyMessengerGeneral = true
+            } else {
+              guard legacy.revision < Int.max else {
+                throw MikroKhorosError.runtime(
+                  "inventory.revision_exhausted",
+                  "the Messenger source revision cannot be increased further"
+                )
+              }
+              var upgraded = InventoryObjectRecord(
+                id: legacy.id,
+                name: legacy.name,
+                packageID: legacy.packageID,
+                packageVersion: entry.manifest.version,
+                packageHash: entry.hash,
+                revision: legacy.revision + 1,
+                configuration: legacy.configuration,
+                credentialHandles: legacy.credentialHandles,
+                credentialInheritance: legacy.credentialInheritance,
+                requestedCapabilities: legacy.requestedCapabilities,
+                grantedCapabilities: legacy.grantedCapabilities,
+                managementState: legacy.managementState,
+                folderID: legacy.folderID,
+                forkProvenance: nil,
+                worldBinding: nil,
+                templateSource: nil,
+                createdAt: legacy.createdAt,
+                updatedAt: date,
+                deleted: false,
+                configurationOverrides: [:]
+              )
+              upgraded.scopeMoveHistory = legacy.scopeMoveHistory
+              document.objects[legacyGeneralIndex] = upgraded
+              changed = true
+            }
+          }
+        }
         let hasGeneralSource = document.objects.contains { object in
           !object.deleted
             && isGeneral(object)
@@ -1280,7 +1354,7 @@ public final class InventoryStore: @unchecked Sendable {
             && object.packageVersion == entry.manifest.version
             && object.packageHash == entry.hash
         }
-        if hasGeneralSource { continue }
+        if hasGeneralSource || hasCompatibleLegacyMessengerGeneral { continue }
 
         if let tombstonedGeneralIndex = document.objects.firstIndex(where: { object in
           object.deleted
@@ -2101,6 +2175,34 @@ public final class InventoryStore: @unchecked Sendable {
     return package
   }
 
+  /// Keep a published facility under its original version, including when
+  /// reactivating a hidden source. Never synthesize a missing alpha artifact.
+  func builtInPackageData(named name: String) throws -> Data {
+    let canonical = try FirstPartyPackageCatalog.manifest(named: name)
+    guard
+      let retained = document.packages.first(where: {
+        $0.manifest.id == canonical.id && $0.manifest.version == canonical.version
+          && PublishedFacility.matches(
+            id: canonical.id, version: canonical.version, hash: $0.contentHash
+          )
+      })
+    else {
+      return try FirstPartyPackageCatalog.data(named: name)
+    }
+    let data = try BoundedPackageFile.read(
+      packageDirectory.appendingPathComponent("\(retained.contentHash).json"),
+      maximumBytes: limits.maximumPackageBytes
+    )
+    guard SHA256Digest.hex(data) == retained.contentHash,
+      try JSONDecoder().decode(ObjectPackageManifest.self, from: data) == retained.manifest
+    else {
+      throw MikroKhorosError.runtime(
+        "object_package.content_corrupt", "the retained facility artifact does not match Inventory"
+      )
+    }
+    return data
+  }
+
   /// Resolves a retained package by hash and verifies that the bytes retained
   /// on disk still hash to the same immutable package identity.  Hidden
   /// packages are deliberately included: old template lineages may retain an
@@ -2177,6 +2279,7 @@ public final class InventoryStore: @unchecked Sendable {
 
   @discardableResult
   public func install(data: Data) throws -> PackageInstallationResult {
+    try requireWritable()
     guard data.count <= limits.maximumPackageBytes else {
       throw MikroKhorosError.runtime(
         "object_package.too_large",
@@ -2194,6 +2297,7 @@ public final class InventoryStore: @unchecked Sendable {
     }
     try runtimeRegistry.validate(manifest)
     let hash = SHA256Digest.hex(data)
+    try PublishedFacility.validateBinding(manifest, hash: hash)
     if let existingIndex = document.packages.firstIndex(where: {
       $0.manifest.id == manifest.id && $0.manifest.version == manifest.version
     }) {
@@ -2684,6 +2788,7 @@ public final class InventoryStore: @unchecked Sendable {
   public func setSecret(id: String, fieldID: String, value: Data) throws
     -> InventoryObjectRecord
   {
+    try requireWritable()
     let current = try resolve(id)
     let package = try package(contentHash: current.packageHash)
     guard let field = package.manifest.management.fields.first(where: { $0.id == fieldID }),
@@ -3183,6 +3288,7 @@ public final class InventoryStore: @unchecked Sendable {
   }
 
   public func garbageCollectUnreferencedCredentials() {
+    guard !isReadOnlySnapshot else { return }
     let retainedCredentials = Set(
       document.objects.filter { !$0.deleted }.flatMap {
         $0.credentialHandles.values
@@ -3193,7 +3299,15 @@ public final class InventoryStore: @unchecked Sendable {
     try? credentialStore.garbageCollect(retaining: retainedCredentials)
   }
 
+  package func requireWritable() throws {
+    guard !isReadOnlySnapshot else {
+      throw MikroKhorosError.runtime(
+        "product.read_only_snapshot", "a read-only Inventory snapshot cannot be persisted")
+    }
+  }
+
   private func saveDocument() throws {
+    try requireWritable()
     try validateDocument()
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
@@ -3567,7 +3681,10 @@ public final class InventoryStore: @unchecked Sendable {
       throw MikroKhorosError.persistence("Inventory contains duplicate package versions")
     }
     do {
-      for package in document.packages { try runtimeRegistry.validate(package.manifest) }
+      for package in document.packages {
+        try runtimeRegistry.validate(package.manifest)
+        try PublishedFacility.validateBinding(package.manifest, hash: package.contentHash)
+      }
     } catch {
       throw MikroKhorosError.persistence("Inventory contains a package with no trusted runtime")
     }
@@ -4402,33 +4519,44 @@ public enum AtomicFileStore {
   private static let legacyLockStaleAge: TimeInterval = 300
 
   public static func write(_ data: Data, to url: URL, lockURL: URL) throws {
+    try withWriter(to: url, lockURL: lockURL) { publish in try publish(data) }
+  }
+
+  /// Keep validation, staging and publication under the same per-file lock.
+  /// A journal writer can also discard its own unpublished pages before the
+  /// next writer obtains this lock. Product callers still hold the outer lock.
+  static func withWriter<T>(
+    to url: URL, lockURL: URL, _ body: (_ publish: (Data) throws -> Void) throws -> T
+  ) throws -> T {
     let manager = FileManager.default
     let directory = url.deletingLastPathComponent()
     do {
       try manager.createDirectory(at: directory, withIntermediateDirectories: true)
-      try withLock(lockURL) {
-        let temporary = directory.appendingPathComponent(
-          ".\(url.lastPathComponent).\(InventoryIdentity.make()).tmp",
-          isDirectory: false
-        )
-        defer { try? manager.removeItem(at: temporary) }
-        try data.write(to: temporary, options: [])
-        let handle = try FileHandle(forWritingTo: temporary)
-        try handle.synchronize()
-        try handle.close()
-        #if !os(Windows)
-          try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: temporary.path)
-        #endif
-        if manager.fileExists(atPath: url.path) {
-          #if os(Windows)
-            try replaceWindowsFile(temporary, at: url)
-          #elseif os(Linux)
-            try replaceLinuxFile(temporary, at: url)
-          #else
-            _ = try manager.replaceItemAt(url, withItemAt: temporary)
+      return try withLock(lockURL) {
+        try body { data in
+          let temporary = directory.appendingPathComponent(
+            ".\(url.lastPathComponent).\(InventoryIdentity.make()).tmp",
+            isDirectory: false
+          )
+          defer { try? manager.removeItem(at: temporary) }
+          try data.write(to: temporary, options: [])
+          let handle = try FileHandle(forWritingTo: temporary)
+          try handle.synchronize()
+          try handle.close()
+          #if !os(Windows)
+            try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: temporary.path)
           #endif
-        } else {
-          try manager.moveItem(at: temporary, to: url)
+          if manager.fileExists(atPath: url.path) {
+            #if os(Windows)
+              try replaceWindowsFile(temporary, at: url)
+            #elseif os(Linux)
+              try replaceLinuxFile(temporary, at: url)
+            #else
+              _ = try manager.replaceItemAt(url, withItemAt: temporary)
+            #endif
+          } else {
+            try manager.moveItem(at: temporary, to: url)
+          }
         }
       }
     } catch let error as MikroKhorosError {
@@ -4552,84 +4680,7 @@ public enum AtomicFileStore {
 }
 
 enum SHA256Digest {
-  private static let constants: [UInt32] = [
-    0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1,
-    0x923f_82a4, 0xab1c_5ed5, 0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3,
-    0x72be_5d74, 0x80de_b1fe, 0x9bdc_06a7, 0xc19b_f174, 0xe49b_69c1, 0xefbe_4786,
-    0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f, 0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da,
-    0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7, 0xc6e0_0bf3, 0xd5a7_9147,
-    0x06ca_6351, 0x1429_2967, 0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc, 0x5338_0d13,
-    0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85, 0xa2bf_e8a1, 0xa81a_664b,
-    0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070,
-    0x19a4_c116, 0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a,
-    0x5b9c_ca4f, 0x682e_6ff3, 0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208,
-    0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7, 0xc671_78f2,
-  ]
-
   static func hex(_ data: Data) -> String {
-    var message = [UInt8](data)
-    let bitLength = UInt64(message.count) * 8
-    message.append(0x80)
-    while message.count % 64 != 56 { message.append(0) }
-    message.append(contentsOf: withUnsafeBytes(of: bitLength.bigEndian, Array.init))
-    var hash: [UInt32] = [
-      0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a,
-      0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19,
-    ]
-    for start in stride(from: 0, to: message.count, by: 64) {
-      var words = [UInt32](repeating: 0, count: 64)
-      for index in 0..<16 {
-        let offset = start + index * 4
-        words[index] =
-          UInt32(message[offset]) << 24 | UInt32(message[offset + 1]) << 16
-          | UInt32(message[offset + 2]) << 8 | UInt32(message[offset + 3])
-      }
-      for index in 16..<64 {
-        let s0 =
-          rotate(words[index - 15], 7) ^ rotate(words[index - 15], 18)
-          ^ (words[index - 15] >> 3)
-        let s1 =
-          rotate(words[index - 2], 17) ^ rotate(words[index - 2], 19)
-          ^ (words[index - 2] >> 10)
-        words[index] = words[index - 16] &+ s0 &+ words[index - 7] &+ s1
-      }
-      var a = hash[0]
-      var b = hash[1]
-      var c = hash[2]
-      var d = hash[3]
-      var e = hash[4]
-      var f = hash[5]
-      var g = hash[6]
-      var h = hash[7]
-      for index in 0..<64 {
-        let s1 = rotate(e, 6) ^ rotate(e, 11) ^ rotate(e, 25)
-        let choice = (e & f) ^ ((~e) & g)
-        let t1 = h &+ s1 &+ choice &+ constants[index] &+ words[index]
-        let s0 = rotate(a, 2) ^ rotate(a, 13) ^ rotate(a, 22)
-        let majority = (a & b) ^ (a & c) ^ (b & c)
-        let t2 = s0 &+ majority
-        h = g
-        g = f
-        f = e
-        e = d &+ t1
-        d = c
-        c = b
-        b = a
-        a = t1 &+ t2
-      }
-      hash[0] &+= a
-      hash[1] &+= b
-      hash[2] &+= c
-      hash[3] &+= d
-      hash[4] &+= e
-      hash[5] &+= f
-      hash[6] &+= g
-      hash[7] &+= h
-    }
-    return hash.map { String(format: "%08x", $0) }.joined()
-  }
-
-  private static func rotate(_ value: UInt32, _ amount: UInt32) -> UInt32 {
-    (value >> amount) | (value << (32 - amount))
+    SHA256.hash(data: data).hexString
   }
 }

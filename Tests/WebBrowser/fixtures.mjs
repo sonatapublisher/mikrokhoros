@@ -39,8 +39,14 @@ export async function selectWebView(page, view) {
   if (view === "settings") {
     await page.locator("#settingsButton").click();
   } else {
-    await page.locator("#appViewTrigger").click();
-    await page.locator(`#appViewMenu [data-app-view="${view}"]`).click();
+    const primary = page.locator(`#primaryNavigation [data-view="${view}"]`);
+    if (await primary.isVisible()) {
+      await primary.click();
+      await expect(primary).toHaveAttribute("aria-current", "page");
+    } else {
+      await page.locator("#appViewTrigger").click();
+      await page.locator(`#appViewMenu [data-app-view="${view}"]`).click();
+    }
   }
   await expect(page.locator("#workspaceTitle")).toHaveText({
     agentManager: "Agent Manager",

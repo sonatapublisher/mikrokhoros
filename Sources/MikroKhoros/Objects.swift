@@ -400,13 +400,62 @@ public struct MessengerMessage: Codable, Equatable, Sendable {
   public var preview: String { String(body.prefix(255)) }
 }
 
+public enum MessengerContactKind: String, Codable, CaseIterable, Sendable {
+  case agent
+  case object
+}
+
+/// The exact world identity a persistent Messenger thread addresses.
+///
+/// Contacts deliberately do not use display names or structural paths as
+/// identity. Agents and objects occupy separate namespaces and both may move
+/// or be renamed while the conversation remains attached to the same exact
+/// recipient.
+public struct MessengerContact: Codable, Equatable, Hashable, Sendable {
+  public let kind: MessengerContactKind
+  public let id: String
+
+  public init(kind: MessengerContactKind, id: String) {
+    self.kind = kind
+    self.id = id
+  }
+
+  public static func agent(_ id: String) -> MessengerContact {
+    MessengerContact(kind: .agent, id: id)
+  }
+
+  public static func object(_ id: String) -> MessengerContact {
+    MessengerContact(kind: .object, id: id)
+  }
+
+  public var selectionValue: String { "\(kind.rawValue):\(id)" }
+
+  public static func parse(selectionValue: String) throws -> MessengerContact {
+    let parts = selectionValue.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+    guard parts.count == 2, let kind = MessengerContactKind(rawValue: String(parts[0])),
+      !parts[1].isEmpty
+    else {
+      throw MikroKhorosError.runtime(
+        "object.human_using_contact_invalid",
+        "the selected Messenger contact is invalid"
+      )
+    }
+    return MessengerContact(kind: kind, id: String(parts[1]))
+  }
+}
+
 public struct MessengerThread: Codable, Equatable, Sendable {
   public let id: String
   public var title: String
+  /// Nil is accepted only for persisted compatibility channels created before
+  /// exact contact identity was recorded. New human conversations always set
+  /// an exact Agent or Object contact.
+  public var contact: MessengerContact?
 
-  public init(id: String, title: String) {
+  public init(id: String, title: String, contact: MessengerContact? = nil) {
     self.id = id
     self.title = title
+    self.contact = contact
   }
 }
 
@@ -455,14 +504,14 @@ public final class MessengerObject: MikroObject, BroadcastSource {
 
   public init(
     name: String = "messager",
-    threads: [MessengerThread] = [MessengerThread(id: "#1", title: "Messages")],
+    threads: [MessengerThread] = [],
     messages: [MessengerMessage] = [],
     readReceipts: [MessengerReadReceipt] = [],
     origin: ObjectOrigin = .genesis,
     lineage: ObjectLineage? = nil,
     hash: String? = nil
   ) throws {
-    self.threads = threads.isEmpty ? [MessengerThread(id: "#1", title: "Messages")] : threads
+    self.threads = threads
     self.messages = messages
     self.readReceipts = readReceipts
     try super.init(
@@ -494,7 +543,10 @@ public final class MessengerObject: MikroObject, BroadcastSource {
     ) { context, arguments in
       try expect(arguments, minimum: 1)
       let object = context.object as! MessengerObject
-      let thread = try object.createThread(title: arguments[0])
+      let thread = try object.createThread(
+        title: arguments[0],
+        contact: .agent(context.agent.hash)
+      )
       return "created thread \(thread.id)"
     }
     try registerFunction(
@@ -540,28 +592,65 @@ public final class MessengerObject: MikroObject, BroadcastSource {
   }
 
   @discardableResult
-  public func createThread(title: String) throws -> MessengerThread {
+  public func createThread(
+    title: String,
+    contact: MessengerContact
+  ) throws -> MessengerThread {
     guard !title.isEmpty, title.count <= 255, !title.contains(where: { $0.isNewline }) else {
       throw MikroKhorosError.function("thread title must be one line of at most 255 characters")
     }
     let next = (threads.compactMap { Int($0.id.dropFirst()) }.max() ?? 0) + 1
-    let thread = MessengerThread(id: "#\(next)", title: title)
+    let thread = MessengerThread(id: "#\(next)", title: title, contact: contact)
     threads.append(thread)
     return thread
   }
 
   @discardableResult
-  func ensureThread(id: String, title: String) throws -> MessengerThread {
-    if let existing = threads.first(where: { $0.id == id }) { return existing }
+  func ensureThread(
+    id: String,
+    title: String,
+    contact: MessengerContact? = nil
+  ) throws -> MessengerThread {
+    if let index = threads.firstIndex(where: { $0.id == id }) {
+      if let contact {
+        if let existingContact = threads[index].contact, existingContact != contact {
+          throw MikroKhorosError.persistence(
+            "messenger thread contact conflicts with its persisted identity"
+          )
+        }
+        threads[index].contact = contact
+      }
+      return threads[index]
+    }
     guard !id.isEmpty, id.count <= 64, !id.contains(where: { $0.isNewline }),
       !title.isEmpty, title.count <= 255, !title.contains(where: { $0.isNewline })
     else {
       throw MikroKhorosError.function(
         "thread identity and title must be bounded single-line values")
     }
-    let thread = MessengerThread(id: id, title: title)
+    let thread = MessengerThread(id: id, title: title, contact: contact)
     threads.append(thread)
     return thread
+  }
+
+  public func threads(for contact: MessengerContact) -> [MessengerThread] {
+    threads.filter { $0.contact == contact && $0.id != "#athena" }
+  }
+
+  /// Records an already-authorized message exactly as supplied by the World
+  /// event layer. This is used for human-to-object transcripts, where no Agent
+  /// cognition or destination Messenger is fabricated.
+  @discardableResult
+  func recordPersisted(_ message: MessengerMessage) throws -> MessengerMessage {
+    try validateMessage(body: message.body, sender: message.sender, threadID: message.threadID)
+    if let existing = messages.first(where: { $0.id == message.id }) {
+      guard existing == message else {
+        throw MikroKhorosError.persistence("message identity has conflicting replay content")
+      }
+      return existing
+    }
+    messages.append(message)
+    return message
   }
 
   @discardableResult
@@ -574,7 +663,7 @@ public final class MessengerObject: MikroObject, BroadcastSource {
     priority: BroadcastPriority? = nil,
     timestamp: Date = Date()
   ) throws -> MessengerMessage {
-    try validateMessage(body: body, sender: sender, threadID: threadID)
+    try Self.validateEnvelope(body: body, sender: sender)
     let message = MessengerMessage(
       id: id,
       threadID: threadID,
@@ -589,7 +678,24 @@ public final class MessengerObject: MikroObject, BroadcastSource {
       guard existing == message else {
         throw MikroKhorosError.persistence("message identity has conflicting replay content")
       }
+      if !threads.contains(where: { $0.id == threadID }) {
+        _ = try ensureThread(
+          id: threadID,
+          title: threadID == "#1" ? "Messages" : "Conversation with \(sender)"
+        )
+      }
       return existing
+    }
+    if !threads.contains(where: { $0.id == threadID }) {
+      // A Messenger begins with no synthetic conversation. The first real
+      // inbound message is the durable evidence that creates its compatibility
+      // thread. Agent-to-agent and human Using paths pre-create contact-scoped
+      // threads, so this fallback remains unscoped rather than trusting an
+      // arbitrary sender identity supplied to the low-level receive API.
+      _ = try ensureThread(
+        id: threadID,
+        title: threadID == "#1" ? "Messages" : "Conversation with \(sender)"
+      )
     }
     messages.append(message)
     return message

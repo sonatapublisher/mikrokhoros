@@ -495,17 +495,20 @@ public final class PersistentWorldTemplateProductService: @unchecked Sendable {
     try ProductStateTransaction.recoverPending(root: layout.canonicalRoot)
 
     let configuration = try ConfigurationStore.load(from: layout.configurationURL)
+    let worlds = try WorldCatalogStore(
+      url: layout.catalogURL, maximumBytes: configuration.runtime.maximumWorldBytes)
+    guard let record = worlds.document.worlds.first(where: { $0.id == request.worldID.rawValue })
+    else {
+      throw MikroKhorosError.runtime(
+        "world.not_found", "the template source is no longer registered")
+    }
+    let worldDocument = try ProductMigrationService(layout: layout).worldForMutation(
+      record, maximumBytes: configuration.runtime.maximumWorldBytes, whileHolding: lock)
     let inventory = try InventoryStore(
       url: layout.inventoryURL,
       packageDirectory: layout.packagesDirectoryURL,
       limits: configuration.runtime,
       runtimeRegistry: .installedCLI()
-    )
-    let worldURL = try layout.worldURL(for: request.worldID.rawValue)
-    let worldDocument = try WorldStore.loadMigratingIfNeeded(
-      from: worldURL,
-      maximumBytes: configuration.runtime.maximumWorldBytes,
-      root: layout.canonicalRoot
     )
     let runtime = try WorldRuntime(
       document: worldDocument,

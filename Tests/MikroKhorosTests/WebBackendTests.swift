@@ -834,9 +834,31 @@ final class WebBackendTests: XCTestCase {
       Set(presence.lifecycle.map(\.role)),
       ["backpack", "wallet", "eye", "scratchpad", "messenger", "calculator"]
     )
-    XCTAssertEqual(agent.profileValues?["model"], "private-projection-model")
-    XCTAssertEqual(agent.profileValues?["endpoint"], "https://profiles.example.invalid/v1")
-    XCTAssertEqual(agent.profileValues?["credential-env"], "PROJECTION_PRIVATE_CREDENTIAL")
+    XCTAssertNil(agent.profileValues)
+    let listJSON = String(decoding: agentResponse.body, as: UTF8.self)
+    for field in [
+      "profileValues", "private-projection-model", "profiles.example.invalid",
+      "PROJECTION_PRIVATE_CREDENTIAL",
+    ] {
+      XCTAssertFalse(listJSON.contains(field))
+    }
+    let profileResponse = endpoint("/api/v1/agents?profile=\(source.id)")
+    XCTAssertEqual(profileResponse.statusCode, 200)
+    let editor = try projectionDecoder.decode(
+      NativeAgentProfileEditor.self, from: profileResponse.body)
+    XCTAssertEqual(editor.agentID, source.id)
+    XCTAssertEqual(editor.profileValues?["model"], "private-projection-model")
+    XCTAssertEqual(editor.profileValues?["endpoint"], "https://profiles.example.invalid/v1")
+    XCTAssertNil(editor.profileValues?["credential-env"])
+    XCTAssertFalse(
+      String(decoding: profileResponse.body, as: UTF8.self).contains(
+        "PROJECTION_PRIVATE_CREDENTIAL"))
+    XCTAssertEqual(endpoint("/api/v1/agents?profile=short").statusCode, 400)
+    XCTAssertEqual(endpoint("/api/v1/agents?profile=\(source.id)&offset=0").statusCode, 400)
+    XCTAssertEqual(
+      endpoint("/api/v1/agents?profile=\(source.id)&profile=\(source.id)").statusCode, 400)
+    XCTAssertEqual(
+      endpoint("/api/v1/agents?profile=" + String(repeating: "0", count: 32)).statusCode, 404)
     XCTAssertFalse(
       String(decoding: agentResponse.body, as: UTF8.self).contains(
         "PROJECTION_PRIVATE_NOTIFICATION_BODY"
@@ -1756,8 +1778,10 @@ final class WebBackendTests: XCTestCase {
       )
     )
     XCTAssertTrue(code.contains("shortcutTarget.matches(\"input, textarea, select\")"))
-    XCTAssertTrue(code.contains("state.consoleHover = state.consoleLiveCoordinate"))
-    XCTAssertTrue(code.contains("state.consoleHover?.coordinate || state.consoleLastCoordinate"))
+    XCTAssertTrue(code.contains("for (const tab of [\"agent\", \"object\"])"))
+    XCTAssertTrue(
+      code.contains("const coordinate = context.hover?.coordinate || context.lastCoordinate")
+    )
 
     let styleResponse = router.route(
       KhorosWebRequest(method: "GET", uri: "/styles.css", headers: headers)
@@ -2209,7 +2233,7 @@ final class WebBackendTests: XCTestCase {
     )
     XCTAssertEqual(
       markup.components(separatedBy: "/icons/phosphor/magnifying-glass-plus.svg").count - 1,
-      1
+      2
     )
     XCTAssertTrue(markup.contains("/icons/phosphor/arrow-elbow-down-left.svg"))
     XCTAssertFalse(markup.contains(">↵<"))
@@ -2277,17 +2301,21 @@ final class WebBackendTests: XCTestCase {
     XCTAssertTrue(script.contains("snapshot?.focusedAgentID !== state.followedAgentID"))
     XCTAssertTrue(script.contains("updateStructuralPath();"))
     XCTAssertFalse(script.contains("if (state.following) recenterOnFollow();"))
-    XCTAssertTrue(
-      script.contains(
-        "const availableHeight = Math.max(0, rect.height - consoleOcclusionHeight());"
-      )
-    )
-    XCTAssertTrue(
-      script.contains("const startY = Math.ceil(state.cameraY - halfUsableRows + 0.5);")
-    )
-    XCTAssertTrue(
-      script.contains("const endY = Math.floor(state.cameraY + halfUsableRows - 0.5);")
-    )
+    XCTAssertTrue(script.contains("const availableHeight = rect.height;"))
+    XCTAssertFalse(script.contains("consoleOcclusionHeight"))
+    XCTAssertTrue(script.contains("const startY = Math.floor(state.cameraY - halfUsableRows);"))
+    XCTAssertTrue(script.contains("const endY = Math.ceil(state.cameraY + halfUsableRows);"))
+    XCTAssertTrue(script.contains("renderAxes(rect, cell, startX, endX, startY, endY)"))
+    XCTAssertTrue(script.contains("applyViewAction(button.dataset.mapAction)"))
+    XCTAssertTrue(script.contains("for (const view of PRIMARY_WEB_VIEWS)"))
+    XCTAssertTrue(markup.contains("id=\"primaryNavigation\""))
+    XCTAssertTrue(markup.contains("aria-label=\"Main views\""))
+    XCTAssertTrue(markup.contains("id=\"appViewMenu\""))
+    XCTAssertTrue(markup.contains("aria-label=\"Map controls\""))
+    XCTAssertTrue(markup.contains("aria-checked=\"true\" data-view-action=\"labels\""))
+    for action in ["zoom-out", "zoom-in", "recenter"] {
+      XCTAssertTrue(markup.contains("data-map-action=\"\(action)\""))
+    }
     XCTAssertTrue(script.contains("consumeNextEmptyCellActivation: false"))
     XCTAssertTrue(script.contains("function shouldConsumeEmptyCellDismissal"))
     XCTAssertTrue(script.contains("activeSurface?.panel === elements.cellQuickMenu"))
@@ -2425,225 +2453,51 @@ final class WebBackendTests: XCTestCase {
     XCTAssertTrue(script.contains("switchWebView(initial.view, { historyMode: null })"))
     XCTAssertTrue(script.contains("if (isCompactSidebarViewport()) setSidebarCollapsed(true)"))
 
+    // The browser suite checks the rendered treatment, resizing and keyboard
+    // interactions. Keep these guards about the resources shipped by the host.
     let styles = try resource("/styles.css")
-    XCTAssertTrue(styles.contains("--cell-size: 48px"))
-    XCTAssertTrue(styles.contains("--workspace-column-max: 1080px"))
-    XCTAssertTrue(styles.contains("--workspace-inline-gutter: clamp(18px, 2.4vw, 36px)"))
-    XCTAssertTrue(styles.contains("--smooth-corner: superellipse(1.78)"))
-    let workspaceHeaderStyles = try XCTUnwrap(
-      cssBlocks(named: ".workspace-header", in: styles).first(where: {
-        $0.contains("var(--workspace-column-max)")
-      })
-    )
-    XCTAssertTrue(workspaceHeaderStyles.contains("var(--workspace-column-max)"))
-    XCTAssertTrue(workspaceHeaderStyles.contains("var(--workspace-inline-gutter)"))
-    XCTAssertTrue(workspaceHeaderStyles.contains("margin-inline: auto"))
-    XCTAssertTrue(workspaceHeaderStyles.contains("padding: 10px 0 8px"))
-    let workspaceScrollRegionStyles = try XCTUnwrap(
-      cssBlocks(named: ".workspace-scroll-region", in: styles).first(where: {
-        $0.contains("overflow-y: auto")
-      })
-    )
-    XCTAssertTrue(
-      workspaceScrollRegionStyles.contains(
-        "padding: 0 var(--workspace-inline-gutter) 32px"
-      )
-    )
-    let workspaceContentStyles = try XCTUnwrap(
-      cssBlocks(named: ".workspace-content", in: styles).first
-    )
-    XCTAssertTrue(workspaceContentStyles.contains("gap: 16px"))
-    XCTAssertTrue(workspaceContentStyles.contains("width: 100%"))
-    XCTAssertTrue(workspaceContentStyles.contains("max-width: var(--workspace-column-max)"))
-    XCTAssertTrue(workspaceContentStyles.contains("margin-inline: auto"))
-    let workspaceStateStyles = try XCTUnwrap(cssBlock(named: ".workspace-state", in: styles))
-    XCTAssertTrue(workspaceStateStyles.contains("width: 100%"))
-    XCTAssertTrue(workspaceStateStyles.contains("max-width: var(--workspace-column-max)"))
-    let nativeDetailSectionStyles = try XCTUnwrap(
-      cssBlock(named: ".native-detail-section", in: styles)
-    )
-    XCTAssertTrue(nativeDetailSectionStyles.contains("gap: 8px"))
-    XCTAssertTrue(nativeDetailSectionStyles.contains("padding: 0"))
-    let nativeSectionTitleStyles = try XCTUnwrap(
-      cssBlock(named: ".native-section-title", in: styles)
-    )
-    XCTAssertTrue(nativeSectionTitleStyles.contains("margin: 0"))
-    let nativeDetailCopyStyles = try XCTUnwrap(
-      cssBlock(named: ".native-detail-copy", in: styles)
-    )
-    XCTAssertTrue(nativeDetailCopyStyles.contains("margin: 0"))
-    XCTAssertTrue(styles.contains("@container web-workspace (max-width: 820px)"))
-    XCTAssertTrue(styles.contains(".app-shell[data-sidebar=\"expanded\"] .domain-sidebar"))
-    XCTAssertTrue(
-      cssBlocks(named: ".domain-sidebar", in: styles).contains(where: {
-        $0.contains("display: none")
-      })
-    )
-    XCTAssertEqual(styles.components(separatedBy: "corner-shape: round").count - 1, 3)
-    for roundedBlock in styles.components(separatedBy: "}")
-    where roundedBlock.contains("border-radius:") && !roundedBlock.contains("border-radius: 0") {
-      XCTAssertTrue(
-        roundedBlock.contains("corner-shape: var(--smooth-corner)")
-          || roundedBlock.contains("corner-shape: inherit")
-          || (roundedBlock.contains("border-radius: 50%")
-            && roundedBlock.contains("corner-shape: round")),
-        roundedBlock
-      )
+    let shell = try XCTUnwrap(cssBlock(named: ".app-shell", in: styles))
+    XCTAssertTrue(shell.contains("--sidebar-rendered-width: clamp("))
+    XCTAssertTrue(shell.contains("var(--sidebar-preferred-width)"))
+    XCTAssertTrue(shell.contains("grid-template-rows: var(--masthead) minmax(0, 1fr)"))
+    XCTAssertTrue(styles.contains(".primary-view[aria-current=\"page\"]"))
+    XCTAssertTrue(styles.contains(".compact-navigation"))
+    XCTAssertTrue(styles.contains(".sidebar-backdrop"))
+    XCTAssertTrue(styles.contains(".world-viewport:focus-visible .world-cell.is-keyboard-active"))
+    XCTAssertTrue(styles.contains(".labels-hidden .entity-label"))
+    XCTAssertTrue(styles.contains("scale(var(--world-zoom))"))
+    XCTAssertTrue(styles.contains("var(--grid-x) var(--grid-y)"))
+    XCTAssertTrue(styles.contains("@media (prefers-reduced-motion: reduce)"))
+    XCTAssertTrue(styles.contains("@media (forced-colors: active)"))
+    for selector in [".sidebar-resize-handle", ".console-resize-handle", ".world-viewport"] {
+      let block = try XCTUnwrap(cssBlock(named: selector, in: styles))
+      XCTAssertTrue(block.contains("touch-action: none"), selector)
     }
-    let glassControlStyles = try XCTUnwrap(
-      styles.components(separatedBy: ".glass-control {").dropFirst().first?
-        .components(separatedBy: "}").first
-    )
-    XCTAssertTrue(glassControlStyles.contains("height: var(--control-height)"))
-    XCTAssertTrue(glassControlStyles.contains("min-height: var(--control-height)"))
-    XCTAssertTrue(glassControlStyles.contains("line-height: 20px"))
-    XCTAssertFalse(glassControlStyles.contains("line-height: 1;"))
-    let controlLabelStyles = try XCTUnwrap(
-      styles.components(separatedBy: ".control-label {").dropFirst().first?
-        .components(separatedBy: "}").first
-    )
-    XCTAssertTrue(controlLabelStyles.contains("overflow: hidden"))
-    XCTAssertTrue(controlLabelStyles.contains("text-overflow: ellipsis"))
-    let domainSearchStyles = try XCTUnwrap(cssBlock(named: ".domain-search-wrap", in: styles))
-    XCTAssertTrue(domainSearchStyles.contains("height: var(--control-height)"))
-    XCTAssertTrue(domainSearchStyles.contains("border-radius: var(--pill-radius)"))
-    XCTAssertTrue(domainSearchStyles.contains("corner-shape: var(--smooth-corner)"))
-    let domainEntityStyles = try XCTUnwrap(cssBlock(named: ".domain-entity-row", in: styles))
-    XCTAssertTrue(domainEntityStyles.contains("border-radius: 12px"))
-    XCTAssertFalse(domainEntityStyles.contains("var(--pill-radius)"))
-    let nativeButtonStyles = try XCTUnwrap(cssBlock(named: ".native-button", in: styles))
-    XCTAssertTrue(nativeButtonStyles.contains("height: var(--control-height)"))
-    XCTAssertTrue(nativeButtonStyles.contains("min-height: var(--control-height)"))
-    XCTAssertTrue(nativeButtonStyles.contains("border-radius: var(--pill-radius)"))
-    XCTAssertTrue(nativeButtonStyles.contains("corner-shape: var(--smooth-corner)"))
-    let comboboxTriggerStyles = try XCTUnwrap(
-      cssBlock(named: ".web-combobox-trigger", in: styles)
-    )
-    XCTAssertTrue(comboboxTriggerStyles.contains("height: var(--control-height)"))
-    XCTAssertTrue(comboboxTriggerStyles.contains("min-height: var(--control-height)"))
-    XCTAssertTrue(comboboxTriggerStyles.contains("border-radius: var(--pill-radius)"))
-    XCTAssertTrue(comboboxTriggerStyles.contains("corner-shape: var(--smooth-corner)"))
-    let modalControlStyles = try XCTUnwrap(cssBlock(named: ".modal-control", in: styles))
-    XCTAssertTrue(modalControlStyles.contains("height: var(--control-height)"))
-    XCTAssertTrue(modalControlStyles.contains("border-radius: var(--pill-radius)"))
-    XCTAssertTrue(modalControlStyles.contains("corner-shape: var(--smooth-corner)"))
-    let dialogButtonStyles = try XCTUnwrap(cssBlock(named: ".dialog-button", in: styles))
-    XCTAssertTrue(dialogButtonStyles.contains("height: var(--control-height)"))
-    XCTAssertTrue(dialogButtonStyles.contains("border-radius: var(--pill-radius)"))
-    XCTAssertTrue(dialogButtonStyles.contains("corner-shape: var(--smooth-corner)"))
-    let actionButtonBlock = styles.components(
-      separatedBy: ".action-button,\n.secondary-button,\n.copy-button {"
-    )
-    .dropFirst()
-    .first?
-    .components(separatedBy: "}")
-    .first
-    let actionButtonStyles = try XCTUnwrap(actionButtonBlock)
-    XCTAssertTrue(actionButtonStyles.contains("height: var(--control-height)"))
-    XCTAssertTrue(actionButtonStyles.contains("min-height: var(--control-height)"))
-    XCTAssertTrue(actionButtonStyles.contains("border-radius: var(--pill-radius)"))
-    XCTAssertTrue(actionButtonStyles.contains("corner-shape: var(--smooth-corner)"))
-    let closeButtonStyles = try XCTUnwrap(
-      cssBlock(named: ".native-action-dialog .dialog-close", in: styles)
-    )
-    XCTAssertTrue(closeButtonStyles.contains("width: 32px"))
-    XCTAssertTrue(closeButtonStyles.contains("height: 32px"))
-    XCTAssertTrue(closeButtonStyles.contains("border-radius: var(--pill-radius)"))
-    XCTAssertTrue(closeButtonStyles.contains("corner-shape: var(--smooth-corner)"))
-    let worldDetailActionStyles = try XCTUnwrap(cssBlock(named: ".world-detail-action", in: styles))
-    XCTAssertTrue(worldDetailActionStyles.contains("height: var(--control-height)"))
-    XCTAssertTrue(worldDetailActionStyles.contains("min-height: var(--control-height)"))
-    XCTAssertTrue(worldDetailActionStyles.contains("border-radius: var(--pill-radius)"))
-    XCTAssertTrue(worldDetailActionStyles.contains("corner-shape: var(--smooth-corner)"))
-    let selectorTriggerStyles = try XCTUnwrap(
-      cssBlock(named: ".text-field.select-field", in: styles)
-    )
-    XCTAssertTrue(selectorTriggerStyles.contains("border-radius: var(--pill-radius)"))
-    XCTAssertTrue(selectorTriggerStyles.contains("corner-shape: var(--smooth-corner)"))
-    let agentFilterAnchorStyles = try XCTUnwrap(cssBlock(named: ".agent-filter-anchor", in: styles))
-    XCTAssertTrue(agentFilterAnchorStyles.contains("width: fit-content"))
-    let agentFilterMenuStyles = try XCTUnwrap(cssBlock(named: ".agent-filter-menu", in: styles))
-    XCTAssertTrue(agentFilterMenuStyles.contains("left: 0"))
-    XCTAssertTrue(agentFilterMenuStyles.contains("right: auto"))
-    XCTAssertTrue(agentFilterMenuStyles.contains("width: fit-content"))
-    XCTAssertTrue(agentFilterMenuStyles.contains("min-width: 100%"))
-    XCTAssertTrue(agentFilterMenuStyles.contains("background: rgba(255, 255, 255, 0.96)"))
-    let textOnlyMenuRowStyles = try XCTUnwrap(cssBlock(named: ".menu-row-text-only", in: styles))
-    XCTAssertTrue(textOnlyMenuRowStyles.contains("grid-template-columns: minmax(0, 1fr) auto"))
-    let menuRowStyles = try XCTUnwrap(cssBlock(named: ".menu-row", in: styles))
-    XCTAssertTrue(menuRowStyles.contains("grid-template-columns: 16px minmax(0, 1fr) auto"))
-    XCTAssertTrue(menuRowStyles.contains("border-radius: var(--row-radius)"))
-    XCTAssertFalse(menuRowStyles.contains("var(--pill-radius)"))
-    let worldCellStyles = try XCTUnwrap(cssBlock(named: ".world-cell", in: styles))
-    XCTAssertTrue(worldCellStyles.contains("border-radius: 15px"))
-    XCTAssertTrue(worldCellStyles.contains("corner-shape: var(--smooth-corner)"))
-    XCTAssertFalse(worldCellStyles.contains("var(--pill-radius)"))
-    let formOptionStyles = try XCTUnwrap(cssBlock(named: ".form-option", in: styles))
-    XCTAssertTrue(formOptionStyles.contains("height: var(--control-height)"))
-    XCTAssertTrue(formOptionStyles.contains("min-height: var(--control-height)"))
-    XCTAssertTrue(formOptionStyles.contains("border-radius: var(--pill-radius)"))
-    XCTAssertTrue(formOptionStyles.contains("corner-shape: var(--smooth-corner)"))
-    XCTAssertTrue(styles.contains("scale(var(--world-zoom, 1))"))
-    XCTAssertTrue(styles.contains(".genie-glass-wrapper.is-top-left"))
-    XCTAssertTrue(styles.contains("right: -12px"))
-    XCTAssertFalse(styles.contains("right: -36px"))
-    XCTAssertFalse(styles.contains("right: -18px"))
-    XCTAssertFalse(styles.contains("rgba(37, 34, 31, 0.2)"))
-    XCTAssertFalse(styles.contains("rgba(37, 34, 31, 0.16)"))
-    XCTAssertTrue(styles.contains("background: rgba(43, 38, 34, 0.08);"))
-    XCTAssertFalse(styles.contains(".sidebar-row::after"))
-    XCTAssertFalse(styles.contains(".inspector-nav-button::after"))
-    XCTAssertTrue(styles.contains("--control-height: 32px"))
-    XCTAssertTrue(styles.contains("height: var(--control-height);"))
-    XCTAssertTrue(styles.contains("--sidebar-min-width: 208px"))
-    XCTAssertTrue(styles.contains("--sidebar-default-width: 240px"))
-    XCTAssertTrue(styles.contains("--sidebar-max-width: 352px"))
-    XCTAssertTrue(styles.contains("--sidebar-min-main-width: 480px"))
-    XCTAssertTrue(styles.contains("grid-template-columns: var(--sidebar-rendered-width)"))
-    let appShellStyles = try XCTUnwrap(cssBlock(named: ".app-shell", in: styles))
-    XCTAssertTrue(appShellStyles.contains("--sidebar-rendered-width: clamp("))
-    XCTAssertTrue(appShellStyles.contains("var(--sidebar-preferred-width)"))
-    let workspaceMainStyles = try XCTUnwrap(cssBlock(named: ".workspace-main", in: styles))
-    XCTAssertTrue(workspaceMainStyles.contains("min-height: 0"))
-    XCTAssertTrue(workspaceMainStyles.contains("height: 100%"))
-    XCTAssertTrue(workspaceMainStyles.contains("overflow: hidden"))
-    let sidebarResizeStyles = try XCTUnwrap(
-      cssBlock(named: ".sidebar-resize-handle", in: styles)
-    )
-    XCTAssertTrue(sidebarResizeStyles.contains("position: absolute"))
-    XCTAssertTrue(sidebarResizeStyles.contains("width: 16px"))
-    XCTAssertTrue(sidebarResizeStyles.contains("touch-action: none"))
-    XCTAssertTrue(sidebarResizeStyles.contains("background: transparent"))
-    XCTAssertTrue(sidebarResizeStyles.contains("border: 0"))
-    XCTAssertFalse(sidebarResizeStyles.contains("border-left"))
-    let sidebarResizeIndicatorStyles = try XCTUnwrap(
-      cssBlock(named: ".sidebar-resize-handle > span", in: styles)
-    )
-    XCTAssertTrue(sidebarResizeIndicatorStyles.contains("width: 2px"))
-    XCTAssertTrue(sidebarResizeIndicatorStyles.contains("height: 34px"))
-    XCTAssertTrue(sidebarResizeIndicatorStyles.contains("opacity: 0"))
-    let sidebarScrollStyles = try XCTUnwrap(cssBlock(named: ".sidebar-scroll", in: styles))
-    XCTAssertTrue(sidebarScrollStyles.contains("overflow-y: auto"))
-    XCTAssertTrue(sidebarScrollStyles.contains("overscroll-behavior: contain"))
-    XCTAssertTrue(sidebarScrollStyles.contains("scrollbar-gutter: stable"))
-    let domainSidebarStyles = try XCTUnwrap(cssBlock(named: ".domain-sidebar", in: styles))
-    XCTAssertTrue(domainSidebarStyles.contains("overflow: hidden"))
-    XCTAssertFalse(domainSidebarStyles.contains("overflow: hidden auto"))
-    let domainSidebarContentStyles = try XCTUnwrap(
-      cssBlock(named: ".domain-sidebar-content", in: styles)
-    )
-    XCTAssertTrue(domainSidebarContentStyles.contains("overflow-y: auto"))
-    XCTAssertTrue(domainSidebarContentStyles.contains("overscroll-behavior: contain"))
-    XCTAssertTrue(domainSidebarContentStyles.contains("scrollbar-gutter: stable"))
-    XCTAssertTrue(workspaceScrollRegionStyles.contains("min-height: 0"))
-    XCTAssertTrue(workspaceScrollRegionStyles.contains("overflow-x: hidden"))
-    XCTAssertTrue(workspaceScrollRegionStyles.contains("overflow-y: auto"))
-    XCTAssertTrue(workspaceScrollRegionStyles.contains("overscroll-behavior: contain"))
-    XCTAssertTrue(workspaceScrollRegionStyles.contains("scrollbar-gutter: stable"))
-    let dialogBlock = try XCTUnwrap(cssBlock(named: ".compact-dialog", in: styles))
-    XCTAssertTrue(dialogBlock.contains("border: 0;"))
-    XCTAssertFalse(dialogBlock.contains("border: 1px"))
-    XCTAssertFalse(dialogBlock.contains("var(--border"))
+    for selector in [".sidebar-scroll", ".domain-sidebar-content", ".workspace-scroll-region"] {
+      let scroll = try XCTUnwrap(
+        cssBlocks(named: selector, in: styles).first(where: { $0.contains("overflow-y: auto") })
+      )
+      XCTAssertTrue(scroll.contains("overscroll-behavior: contain"), selector)
+      XCTAssertTrue(scroll.contains("min-height: 0"), selector)
+    }
+    let workspace = try XCTUnwrap(cssBlock(named: ".workspace-content", in: styles))
+    XCTAssertTrue(workspace.contains("width: 100%"))
+    XCTAssertTrue(workspace.contains("max-width: var(--workspace-column-max)"))
+    XCTAssertTrue(workspace.contains("margin-inline: auto"))
+    let domainSidebar = try XCTUnwrap(cssBlock(named: ".domain-sidebar", in: styles))
+    XCTAssertTrue(domainSidebar.contains("overflow: hidden"))
+    let domainFilter = try XCTUnwrap(cssBlock(named: ".agent-filter-menu", in: styles))
+    XCTAssertTrue(domainFilter.contains("min-width: 100%"))
+    XCTAssertTrue(domainFilter.contains("left: 0"))
+    XCTAssertTrue(domainFilter.contains("right: auto"))
+    let textOnly = try XCTUnwrap(cssBlock(named: ".menu-row-text-only", in: styles))
+    XCTAssertTrue(textOnly.contains("grid-template-columns: minmax(0, 1fr) auto"))
+    let menu = try XCTUnwrap(cssBlock(named: ".menu-row", in: styles))
+    XCTAssertTrue(menu.contains("grid-template-columns: 16px minmax(0, 1fr) auto"))
+    XCTAssertTrue(styles.contains("@container web-workspace"))
+    XCTAssertTrue(styles.contains(".web-overlay-portal > .web-portal-surface"))
+    XCTAssertFalse(styles.contains(".genie-glass-wrapper"))
+    XCTAssertFalse(styles.contains("--console-occlusion"))
   }
 
   func testStableVisualIdentityProducesDeterministicShapeBucketsAndColorCycles() throws {

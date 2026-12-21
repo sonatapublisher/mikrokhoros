@@ -245,7 +245,26 @@ try {
   [void]$manifestLines.Add('executable khoros.exe')
   Copy-Item -LiteralPath $releaseBinary -Destination (Join-Path $payloadDirectory 'khoros.exe') -Force
 
-  $resourceBundles = @(Get-ChildItem -LiteralPath $releaseDirectory -Filter '*.bundle' -Directory | Sort-Object Name)
+  # SwiftPM may emit .resources on Windows. Only the known Web payload
+  # has a portable alias. Keep ownership checks on its installed name.
+  $webResources = 'MikroKhoros_MikroKhorosWeb.resources'
+  $webBundle = 'MikroKhoros_MikroKhorosWeb.bundle'
+  $destinations = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+  $resourceBundles = @(
+    foreach ($source in (Get-ChildItem -LiteralPath $releaseDirectory -Directory | Sort-Object Name)) {
+      if ($source.Name -ceq $webResources) {
+        $name = $webBundle
+      } elseif ($source.Name -clike '*.bundle') {
+        $name = $source.Name
+      } else {
+        continue
+      }
+      if (-not $destinations.Add($name)) {
+        Fail "release build produced two resource bundles for $name"
+      }
+      [pscustomobject]@{ Name = $name; FullName = $source.FullName; Attributes = $source.Attributes }
+    }
+  )
   if ($resourceBundles.Count -eq 0) {
     Fail 'release build produced no runtime resource bundles'
   }

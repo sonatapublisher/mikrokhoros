@@ -725,6 +725,14 @@ extension ProductDataResetService {
     }
   }
 
+  /// A delayed operation can outlive a reset, even if a backup later restores
+  /// the exact same payloads. Only the recovered, locked host may sample this.
+  package static func generation(whileHolding lock: ProductStateLock) throws -> String {
+    let root = lock.protectedRoot
+    try lock.validate(protecting: root)
+    return try readRootGeneration(at: root)
+  }
+
   /// Reads the durable reset generation stored beside the product root.
   /// Missing is the generation used by roots created before generation
   /// binding was introduced.

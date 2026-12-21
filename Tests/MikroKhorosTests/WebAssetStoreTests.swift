@@ -26,6 +26,8 @@ final class WebAssetStoreTests: XCTestCase {
     XCTAssertNotNil(store.asset(for: "/"))
     XCTAssertNotNil(store.asset(for: "/styles.css"))
     XCTAssertNotNil(store.asset(for: "/app.js"))
+    XCTAssertNotNil(store.asset(for: "/catalog.js"))
+    XCTAssertEqual(store.asset(for: "/brand.svg")?.contentType, "image/svg+xml")
   }
 
   func testChangedAssetIsReadOnTheNextRequestWithoutRestart() throws {
@@ -87,13 +89,13 @@ final class WebAssetStoreTests: XCTestCase {
 
   func testAdjacentBundleFallbackIsAvailable() throws {
     let testBundle = Bundle(for: WebAssetStoreTests.self)
-    let bundleURL = try XCTUnwrap(
-      testBundle.resourceURL?.appendingPathComponent(
-        "MikroKhoros_MikroKhorosWeb.bundle",
-        isDirectory: true
-      )
-    )
-    let bundle = try XCTUnwrap(Bundle(url: bundleURL))
+    let directory = try XCTUnwrap(testBundle.resourceURL)
+    let bundle = try XCTUnwrap(
+      ["bundle", "resources"].lazy.compactMap { suffix in
+        Bundle(
+          url: directory.appendingPathComponent(
+            "MikroKhoros_MikroKhorosWeb.\(suffix)", isDirectory: true))
+      }.first)
     let store = WebAssetStore(bundle: bundle)
 
     XCTAssertTrue(store.isAvailable)
@@ -134,6 +136,10 @@ final class WebAssetStoreTests: XCTestCase {
     )
     try Data("styles".utf8).write(
       to: root.appendingPathComponent("styles.css"),
+      options: .atomic
+    )
+    try Data("export {};".utf8).write(
+      to: root.appendingPathComponent("catalog.js"),
       options: .atomic
     )
     try Data(app.utf8).write(

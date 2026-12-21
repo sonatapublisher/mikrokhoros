@@ -63,6 +63,7 @@ public enum WebProjectionFailure: Error, Equatable, Sendable {
   case productBusy
   case notInitialized
   case invalidRequiredState
+  case migrationRequired
   case missingRequiredResource
   case internalFailure
 
@@ -73,7 +74,7 @@ public enum WebProjectionFailure: Error, Equatable, Sendable {
     // If this reaches the transport as a fatal error, keep the public
     // vocabulary bounded rather than introducing a sixth browser code.
     case .notInitialized: "projection_unavailable"
-    case .invalidRequiredState: "projection_unavailable"
+    case .invalidRequiredState, .migrationRequired: "projection_unavailable"
     case .missingRequiredResource: "projection_unavailable"
     case .internalFailure: "projection_unavailable"
     }
@@ -102,6 +103,10 @@ public final class WebProjectionService: @unchecked Sendable {
   private static let maximumManagementChoices = 64
   private static let maximumManagementCapabilities = 32
   private static let maximumManagementResults = 32
+  /// Result schemas are declarative package metadata. Keep their recursive
+  /// shape finite at the Web boundary even if a package was assembled in
+  /// memory rather than decoded from the bounded package file.
+  private static let maximumManagementSchemaDepth = 8
   /// An agent runtime itself constrains this queue, but projections retain an
   /// independent cap so a malformed persisted document cannot turn an agent
   /// list request into an unbounded response.
@@ -165,14 +170,15 @@ public final class WebProjectionService: @unchecked Sendable {
     self.templateManifestLoader = templateManifestLoader
   }
 
-  public func agents() throws -> NativeAgentManagerSnapshot {
+  public func agents(request: WebCatalogRequest = .init()) throws -> NativeAgentManagerSnapshot {
     try withReadContext { context in
-      try agents(readContext: context)
+      try agents(readContext: context, request: request)
     }
   }
 
   /// Projects agents within an existing read transaction.
-  public func agents(readContext context: ProductReadContext) throws
+  public func agents(readContext context: ProductReadContext, request: WebCatalogRequest = .init())
+    throws
     -> NativeAgentManagerSnapshot
   {
     guard context.layout == layout else {
@@ -180,7 +186,12 @@ public final class WebProjectionService: @unchecked Sendable {
     }
     let agentStore = try context.agentStore()
     let allAgents = agentStore.allAgents()
-    let sourceAgents = Array(allAgents.prefix(maximumAgents))
+    let matches = allAgents.filter { request.matches([$0.name, $0.id]) }
+    let page = request.window(
+      total: matches.count, maximum: maximumAgents,
+      selectedIndex: request.focus.flatMap { id in matches.firstIndex { $0.id == id } }
+    )
+    let sourceAgents = Array(page.slice(matches))
     var issues: [WebProjectionIssue] = []
 
     // The catalog is useful for labels, but an unavailable catalog should
@@ -224,7 +235,7 @@ public final class WebProjectionService: @unchecked Sendable {
         name: source.name,
         maximumActionsPerResponse: source.maximumActionsPerResponse,
         hasProfile: source.profile != nil,
-        profileValues: safeProfileValues(source.profile),
+        profileValues: nil,
         worldAssignment: source.worldAssignment.map {
           NativeAgentAssignment(
             worldID: $0.worldID,
@@ -242,18 +253,21 @@ public final class WebProjectionService: @unchecked Sendable {
     return NativeAgentManagerSnapshot(
       agents: rows,
       count: allAgents.count,
+      page: page,
       availability: WebProjectionAvailability(issues: issues)
     )
   }
 
-  public func inventory() throws -> NativeInventorySnapshot {
+  public func inventory(request: WebCatalogRequest = .init()) throws -> NativeInventorySnapshot {
     try withReadContext { context in
-      try inventory(readContext: context)
+      try inventory(readContext: context, request: request)
     }
   }
 
   /// Projects Inventory within an existing read transaction.
-  public func inventory(readContext context: ProductReadContext) throws
+  public func inventory(
+    readContext context: ProductReadContext, request: WebCatalogRequest = .init()
+  ) throws
     -> NativeInventorySnapshot
   {
     guard context.layout == layout else {
@@ -266,10 +280,16 @@ public final class WebProjectionService: @unchecked Sendable {
     // World sources so an upgraded default-khoros product does not show both
     // the current built-in source and its retained template source.
     let allSources = inventory.humanInventoryObjects()
-    let sources = Array(allSources.prefix(maximumSources))
+    let matches = allSources.filter { request.matches([$0.name, $0.id]) }
+    let page = request.window(
+      total: matches.count, maximum: maximumSources,
+      selectedIndex: request.focus.flatMap { id in matches.firstIndex { $0.id == id } }
+    )
+    let sources = Array(page.slice(matches))
     var issues: [WebProjectionIssue] = []
     let worldRows = inventoryWorldRows(
       sources: allSources,
+      visibleWorlds: Set(sources.compactMap { $0.scope.worldID }),
       context: context,
       issues: &issues
     )
@@ -341,6 +361,10 @@ public final class WebProjectionService: @unchecked Sendable {
           )
         }
         ?? NativeManagementContract(fields: [], actions: [], views: [], notifications: [])
+      let parts = request.parts(
+        total: package.map { $0.ownedObjects.count + 1 } ?? 0,
+        maximum: maximumComponents, selected: request.focus == source.id
+      )
       let composition =
         package.map { manifest -> [NativeInventoryCompositionNode] in
           let root = NativeInventoryCompositionNode(
@@ -350,20 +374,23 @@ public final class WebProjectionService: @unchecked Sendable {
             parentNodeKey: nil,
             kind: "source"
           )
-          let children = manifest.ownedObjects.prefix(max(0, maximumComponents - 1)).map {
-            NativeInventoryCompositionNode(
-              nodeKey: $0.id,
-              title: $0.object.name,
-              summary: $0.object.summary,
-              // Keep the graph edge explicit. A child owned directly by the
-              // source root still has `root` as its parent; collapsing that
-              // edge into nil makes it look like a second root in the human
-              // composition view.
-              parentNodeKey: $0.parent,
-              kind: "owned"
-            )
-          }
-          return [root] + children
+          let includeRoot = parts.offset == 0
+          let children = manifest.ownedObjects
+            .dropFirst(max(0, parts.offset - 1))
+            .prefix(parts.limit - (includeRoot ? 1 : 0)).map {
+              NativeInventoryCompositionNode(
+                nodeKey: $0.id,
+                title: $0.object.name,
+                summary: $0.object.summary,
+                // Keep the graph edge explicit. A child owned directly by the
+                // source root still has `root` as its parent; collapsing that
+                // edge into nil makes it look like a second root in the human
+                // composition view.
+                parentNodeKey: $0.parent,
+                kind: "owned"
+              )
+            }
+          return (includeRoot ? [root] : []) + children
         } ?? []
       return NativeInventorySourceRow(
         id: source.id,
@@ -393,6 +420,7 @@ public final class WebProjectionService: @unchecked Sendable {
         ),
         management: management,
         composition: composition,
+        partPage: parts,
         worldBindingID: source.worldBinding?.worldID,
         forkProvenance: source.forkProvenance.map {
           NativeInventoryForkProvenance(
@@ -427,6 +455,7 @@ public final class WebProjectionService: @unchecked Sendable {
         sources: allSources.count,
         readySources: readySourceCount
       ),
+      page: page,
       availability: WebProjectionAvailability(issues: issues)
     )
   }
@@ -438,6 +467,7 @@ public final class WebProjectionService: @unchecked Sendable {
   /// encountered.
   private func inventoryWorldRows(
     sources: [InventoryObjectRecord],
+    visibleWorlds: Set<String>,
     context: ProductReadContext,
     issues: inout [WebProjectionIssue]
   ) -> [NativeInventoryWorldRow] {
@@ -452,7 +482,12 @@ public final class WebProjectionService: @unchecked Sendable {
     var rows: [NativeInventoryWorldRow] = []
     var knownWorldIDs = Set<String>()
     do {
-      for world in try context.catalog().allWorlds().prefix(maximumSources) {
+      let catalog = try context.catalog().allWorlds()
+      // A later page must include its actual World labels, even when there
+      // are more Worlds than this projection can display at once.
+      let visible = catalog.filter { visibleWorlds.contains($0.id) }
+      let other = catalog.lazy.filter { !visibleWorlds.contains($0.id) }
+      for world in visible + other.prefix(max(0, maximumSources - visibleWorlds.count)) {
         knownWorldIDs.insert(world.id)
         rows.append(
           NativeInventoryWorldRow(
@@ -472,7 +507,7 @@ public final class WebProjectionService: @unchecked Sendable {
     // exact identity visible rather than silently dropping an installed
     // source; the degraded issue makes the missing world explicit.
     let staleWorldIDs = sourceCounts.keys
-      .filter { !knownWorldIDs.contains($0) }
+      .filter { visibleWorlds.contains($0) && !knownWorldIDs.contains($0) }
       .sorted()
     for worldID in staleWorldIDs.prefix(max(0, maximumSources - rows.count)) {
       rows.append(
@@ -579,24 +614,58 @@ public final class WebProjectionService: @unchecked Sendable {
     )
   }
 
-  public func templates() throws -> NativeTemplatesSnapshot {
+  public func templates(request: WebCatalogRequest = .init()) throws -> NativeTemplatesSnapshot {
     try withReadContext { context in
-      try templates(readContext: context)
+      try templates(readContext: context, request: request)
     }
   }
 
   /// Projects the template catalog within an existing read transaction.
-  public func templates(readContext context: ProductReadContext) throws
+  public func templates(
+    readContext context: ProductReadContext, request: WebCatalogRequest = .init()
+  ) throws
     -> NativeTemplatesSnapshot
   {
     guard context.layout == layout else {
       throw WebProjectionFailure.invalidRequiredState
     }
-    let definitions = Array(
-      WorldTemplateCatalog.installedCLI().definitions.prefix(maximumTemplates))
     var issues: [WebProjectionIssue] = []
-    let rows = definitions.map { definition in
-      let components = definition.components.prefix(maximumComponents).map {
+    let installed = WorldTemplateCatalog.installedCLI().definitions
+    let userStore: UserWorldTemplateStore?
+    do {
+      userStore = try context.templateStore()
+    } catch {
+      issues.append(WebProjectionIssue(code: "user_template_store_unavailable", scope: "templates"))
+      userStore = nil
+    }
+    let choices = userStore?.choices() ?? []
+    let definitions = installed.filter { request.matches([$0.displayName, $0.id, $0.version]) }
+    let userChoices = choices.filter {
+      request.matches([$0.displayName, $0.id.rawValue, $0.version.description])
+    }
+    // One ordered index covers both origins. Resolve only this page's user
+    // definitions and never let an unavailable row shift another page's offset.
+    let keys =
+      definitions.map { ($0.id, $0.version, $0.contentHash) }
+      + userChoices.map { ($0.id.rawValue, $0.version.description, $0.contentHash.rawValue) }
+    let selected = request.focus.flatMap { focus in
+      keys.firstIndex { key in
+        focus == key.0 || focus == "\(key.0)@\(key.1)" || focus == "\(key.0)@\(key.1)#\(key.2)"
+      }
+    }
+    let page = request.window(total: keys.count, maximum: maximumTemplates, selectedIndex: selected)
+    let builtIns = page.slice(Array(definitions))
+    var allRows: [NativeTemplateRow] = builtIns.indices.map { index in
+      let definition = builtIns[index]
+      let placementResult = templatePlacements(for: definition)
+      issues.append(contentsOf: placementResult.issues)
+      let parts = request.parts(
+        total: placementResult.placements.count, maximum: maximumComponents,
+        selected: selected == index
+      )
+      let placements = parts.slice(placementResult.placements)
+      let visible = Set(placements.map(\.componentKey))
+      let components = definition.components.filter { visible.contains($0.key) }.map {
         NativeTemplateComponentRow(
           key: $0.key,
           packageID: $0.packageID,
@@ -606,8 +675,6 @@ public final class WebProjectionService: @unchecked Sendable {
           ownedObjectKeys: Array($0.ownedObjectKeys.prefix(maximumComponents))
         )
       }
-      let placementResult = templatePlacements(for: definition)
-      issues.append(contentsOf: placementResult.issues)
       return NativeTemplateRow(
         id: definition.id,
         version: definition.version,
@@ -618,14 +685,16 @@ public final class WebProjectionService: @unchecked Sendable {
         origin: "built-in",
         isBuiltIn: true,
         components: components,
-        placements: placementResult.placements
+        placements: Array(placements),
+        partPage: parts,
+        componentCount: definition.components.count
       )
     }
-    var allRows = rows
-    do {
-      let userStore = try context.templateStore()
-      let userChoices = userStore.choices()
-      for choice in userChoices.prefix(max(0, maximumTemplates - allRows.count)) {
+    if let userStore {
+      let visibleChoices = userChoices.dropFirst(max(0, page.offset - definitions.count))
+        .prefix(page.limit - builtIns.count)
+      for index in visibleChoices.indices {
+        let choice = visibleChoices[index]
         guard
           let definition = try? userStore.resolve(
             id: choice.id,
@@ -643,14 +712,20 @@ public final class WebProjectionService: @unchecked Sendable {
           continue
         }
         let nodes = definition.nodes
+        let parts = request.parts(
+          total: nodes.count, maximum: maximumComponents,
+          selected: selected == definitions.count + index
+        )
+        let visibleNodes = parts.slice(nodes)
+        let visible = Set(visibleNodes.map(\.sourceID))
         let rootsBySource = Dictionary(
           grouping: nodes.filter { $0.parentID == nil }, by: \.sourceID)
-        let components = definition.sources.prefix(maximumComponents).map { source in
+        let components = definition.sources.filter { visible.contains($0.id) }.map { source in
           let root = rootsBySource[source.id]?.sorted {
             if $0.coordinate != $1.coordinate { return $0.coordinate < $1.coordinate }
             return $0.id.rawValue < $1.id.rawValue
           }.first
-          let nodeIDs = nodes.filter { $0.sourceID == source.id && $0.parentID != nil }
+          let nodeIDs = visibleNodes.filter { $0.sourceID == source.id && $0.parentID != nil }
             .map { $0.id.rawValue }
             .sorted()
           return NativeTemplateComponentRow(
@@ -665,7 +740,7 @@ public final class WebProjectionService: @unchecked Sendable {
             ownedObjectKeys: Array(nodeIDs.prefix(maximumComponents))
           )
         }
-        let placements = nodes.prefix(maximumComponents).map { node in
+        let placements = visibleNodes.map { node in
           NativeTemplatePlacementRow(
             componentKey: node.sourceID.rawValue,
             kind: node.parentID == nil ? "source" : "owned",
@@ -689,21 +764,17 @@ public final class WebProjectionService: @unchecked Sendable {
             origin: "user",
             isBuiltIn: false,
             components: Array(components),
-            placements: Array(placements)
+            placements: Array(placements),
+            partPage: parts,
+            componentCount: definition.sources.count
           )
         )
       }
-    } catch {
-      // Built-ins remain usable when the optional user store has not been
-      // initialized. A present but malformed user catalog is visible as a
-      // bounded degraded issue instead of being mistaken for an empty store.
-      issues.append(
-        WebProjectionIssue(code: "user_template_store_unavailable", scope: "templates")
-      )
     }
     return NativeTemplatesSnapshot(
       templates: allRows,
-      count: allRows.count,
+      count: installed.count + choices.count,
+      page: page,
       availability: WebProjectionAvailability(issues: issues)
     )
   }
@@ -1066,7 +1137,8 @@ public final class WebProjectionService: @unchecked Sendable {
             )
           ),
           scope: $0.scope.rawValue,
-          result: boundedKinds($0.result)
+          result: boundedKinds($0.result),
+          usingOperationID: boundedManagementOperationID($0.usingOperationID)
         )
       },
       views: management.views.prefix(maximumFields).map {
@@ -1075,7 +1147,8 @@ public final class WebProjectionService: @unchecked Sendable {
           summary: boundedMetadata($0.summary),
           source: boundedMetadata($0.source),
           scope: $0.scope.rawValue,
-          result: boundedKinds($0.result)
+          result: boundedKinds($0.result),
+          resultSchema: boundedManagementResultSchema($0.resultSchema)
         )
       },
       notifications: management.notifications.prefix(maximumFields).map {
@@ -1248,12 +1321,20 @@ public final class WebProjectionService: @unchecked Sendable {
     return result
   }
 
-  /// A browser-safe subset of a persisted AI profile used to reopen the
-  /// profile form. Raw credentials are never included. A working directory
-  /// and credential environment-variable name are ordinary non-secret
-  /// metadata and are included with their independent bounds; endpoint text
-  /// is safe only after the profile validator's URL/user-info constraints are
-  /// applied again here.
+  /// The editor is selected explicitly by full ID. Its values are never part
+  /// of a list response or a cached presence, notification or object row.
+  public func profileEditor(agentID: String) throws -> NativeAgentProfileEditor? {
+    guard InventoryIdentity.isValid(agentID) else { return nil }
+    return try withReadContext { context in
+      guard let record = try context.agentStore().document.agents.first(where: { $0.id == agentID })
+      else { return nil }
+      return NativeAgentProfileEditor(
+        agentID: agentID, profileValues: safeProfileValues(record.profile))
+    }
+  }
+
+  /// Only editable metadata is projected. Local directories, credential
+  /// references, URL parameters and provider state stay on the host.
   private func safeProfileValues(_ profile: AIProfile?) -> [String: String]? {
     guard let profile else { return nil }
     var values: [String: String] = [
@@ -1261,19 +1342,13 @@ public final class WebProjectionService: @unchecked Sendable {
       "model": boundedMetadata(profile.model),
       "name": boundedMetadata(profile.name),
     ]
-    if let workingDirectory = profile.workingDirectory {
-      values["working-directory"] = String(workingDirectory.prefix(4_096))
-    }
-    if let credentialEnvironmentVariable = profile.credentialEnvironmentVariable {
-      values["credential-env"] = boundedMetadata(credentialEnvironmentVariable, limit: 128)
-    }
     if let endpoint = profile.endpoint,
       endpoint.count <= 2_048,
       let url = URL(string: endpoint),
       let scheme = url.scheme?.lowercased(),
       ["http", "https"].contains(scheme),
       let host = url.host, !host.isEmpty,
-      url.user == nil, url.password == nil, url.fragment == nil
+      url.user == nil, url.password == nil, url.fragment == nil, url.query == nil
     {
       values["endpoint"] = endpoint
     }
@@ -1356,6 +1431,53 @@ public final class WebProjectionService: @unchecked Sendable {
     )
   }
 
+  /// Forwards the SDK's structured view result contract only when the
+  /// complete declaration remains safe and within the Web projection's
+  /// independent size/depth bounds. The SDK rejects secret result schemas;
+  /// repeating that guard here keeps this boundary safe if a value was
+  /// constructed in memory by a host adapter.
+  private func boundedManagementResultSchema(
+    _ schema: ManagementValueSchema?
+  ) -> ManagementValueSchema? {
+    guard let schema else { return nil }
+    return boundedManagementResultSchema(schema, depth: 0)
+  }
+
+  private func boundedManagementResultSchema(
+    _ schema: ManagementValueSchema,
+    depth: Int
+  ) -> ManagementValueSchema? {
+    guard depth <= Self.maximumManagementSchemaDepth else { return nil }
+    switch schema {
+    case .scalar(let kind):
+      guard kind != .secret else { return nil }
+      return .scalar(kind)
+    case .object(let fields):
+      guard fields.count <= Self.maximumManagementResults else { return nil }
+      var bounded: [String: ManagementValueSchema] = [:]
+      bounded.reserveCapacity(fields.count)
+      for key in fields.keys.sorted() {
+        guard !key.isEmpty, key.count <= 128,
+          let value = fields[key],
+          let safeValue = boundedManagementResultSchema(value, depth: depth + 1)
+        else { return nil }
+        bounded[key] = safeValue
+      }
+      return .object(bounded)
+    case .array(let element):
+      guard let safeElement = boundedManagementResultSchema(element, depth: depth + 1)
+      else { return nil }
+      return .array(safeElement)
+    }
+  }
+
+  private func boundedManagementOperationID(_ value: String?) -> String? {
+    guard let value, !value.isEmpty, value.count <= 128,
+      value.allSatisfy({ $0.isLetter || $0.isNumber || "-._".contains($0) })
+    else { return nil }
+    return value
+  }
+
   private func boundedMetadata(_ value: String, limit: Int? = nil) -> String {
     String(value.prefix(limit ?? Self.maximumMetadataCharacters))
   }
@@ -1426,7 +1548,7 @@ public final class WebProjectionService: @unchecked Sendable {
     for definition: WorldTemplateDefinition
   ) -> TemplatePlacementResult {
     var issues: [WebProjectionIssue] = []
-    let allRows = definition.components.prefix(maximumComponents).flatMap { component in
+    let allRows = definition.components.flatMap { component in
       var rows = [
         NativeTemplatePlacementRow(
           componentKey: component.key,
@@ -1456,7 +1578,7 @@ public final class WebProjectionService: @unchecked Sendable {
       let definitions =
         manifest?.ownedObjects.filter { component.ownedObjectKeys.contains($0.id) }
         ?? []
-      rows += definitions.prefix(maximumComponents).map {
+      rows += definitions.map {
         NativeTemplatePlacementRow(
           componentKey: component.key,
           kind: "owned",
@@ -1467,8 +1589,7 @@ public final class WebProjectionService: @unchecked Sendable {
         )
       }
       let known = Set(definitions.map(\.id))
-      rows += component.ownedObjectKeys.filter { !known.contains($0) }.prefix(maximumComponents).map
-      {
+      rows += component.ownedObjectKeys.filter { !known.contains($0) }.map {
         NativeTemplatePlacementRow(
           componentKey: component.key,
           kind: "owned",
@@ -1478,10 +1599,10 @@ public final class WebProjectionService: @unchecked Sendable {
           requestedCoordinate: nil
         )
       }
-      return Array(rows.prefix(maximumComponents))
+      return rows
     }
     return TemplatePlacementResult(
-      placements: Array(allRows.prefix(maximumComponents)),
+      placements: allRows,
       issues: issues
     )
   }
@@ -1538,19 +1659,22 @@ public final class WebProjectionService: @unchecked Sendable {
 public struct NativeAgentManagerSnapshot: Codable, Equatable, Sendable {
   public let agents: [NativeAgentRow]
   public let count: Int
+  public let page: WebCatalogPage?
   public let availability: WebProjectionAvailability
 
   private enum CodingKeys: String, CodingKey {
-    case agents, count, availability
+    case agents, count, availability, page
   }
 
   public init(
     agents: [NativeAgentRow],
     count: Int,
+    page: WebCatalogPage? = nil,
     availability: WebProjectionAvailability = .ready
   ) {
     self.agents = agents
     self.count = count
+    self.page = page
     self.availability = availability
   }
 
@@ -1558,6 +1682,7 @@ public struct NativeAgentManagerSnapshot: Codable, Equatable, Sendable {
     let container = try decoder.container(keyedBy: CodingKeys.self)
     agents = try container.decode([NativeAgentRow].self, forKey: .agents)
     count = try container.decode(Int.self, forKey: .count)
+    page = try container.decodeIfPresent(WebCatalogPage.self, forKey: .page)
     availability =
       try container.decodeIfPresent(
         WebProjectionAvailability.self,
@@ -1567,13 +1692,18 @@ public struct NativeAgentManagerSnapshot: Codable, Equatable, Sendable {
 
 }
 
+public struct NativeAgentProfileEditor: Codable, Equatable, Sendable {
+  public let agentID: String
+  public let profileValues: [String: String]?
+}
+
 public struct NativeAgentRow: Codable, Equatable, Sendable {
   public let id: String
   public let name: String
   public let maximumActionsPerResponse: Int
   public let hasProfile: Bool
-  /// Safe, persisted profile values used to reopen the profile editor. This
-  /// is absent when no profile is attached and never contains raw credentials.
+  /// Decode-only compatibility for older clients. New list projections
+  /// always omit the profile. See NativeAgentProfileEditor.
   public let profileValues: [String: String]?
   public let worldAssignment: NativeAgentAssignment?
   public let activePresence: NativeAgentPresence?
@@ -1650,10 +1780,11 @@ public struct NativeInventorySnapshot: Codable, Equatable, Sendable {
   /// here; each row represents one exact world and its direct/forked sources.
   public let worlds: [NativeInventoryWorldRow]
   public let counts: NativeInventoryCounts
+  public let page: WebCatalogPage?
   public let availability: WebProjectionAvailability
 
   private enum CodingKeys: String, CodingKey {
-    case folders, sources, worlds, counts, availability
+    case folders, sources, worlds, counts, availability, page
   }
 
   public init(
@@ -1661,12 +1792,14 @@ public struct NativeInventorySnapshot: Codable, Equatable, Sendable {
     sources: [NativeInventorySourceRow],
     worlds: [NativeInventoryWorldRow] = [],
     counts: NativeInventoryCounts,
+    page: WebCatalogPage? = nil,
     availability: WebProjectionAvailability = .ready
   ) {
     self.folders = folders
     self.sources = sources
     self.worlds = worlds
     self.counts = counts
+    self.page = page
     self.availability = availability
   }
 
@@ -1679,6 +1812,7 @@ public struct NativeInventorySnapshot: Codable, Equatable, Sendable {
     sources = try container.decode([NativeInventorySourceRow].self, forKey: .sources)
     worlds = try container.decodeIfPresent([NativeInventoryWorldRow].self, forKey: .worlds) ?? []
     counts = try container.decode(NativeInventoryCounts.self, forKey: .counts)
+    page = try container.decodeIfPresent(WebCatalogPage.self, forKey: .page)
     availability =
       try container.decodeIfPresent(
         WebProjectionAvailability.self,
@@ -1693,6 +1827,7 @@ public struct NativeInventorySnapshot: Codable, Equatable, Sendable {
     try container.encode(sources, forKey: .sources)
     try container.encode(worlds, forKey: .worlds)
     try container.encode(counts, forKey: .counts)
+    try container.encodeIfPresent(page, forKey: .page)
     try container.encode(availability, forKey: .availability)
   }
 }
@@ -1767,6 +1902,7 @@ public struct NativeInventorySourceRow: Codable, Equatable, Sendable {
   /// Root plus definition-owned child nodes. Children are composition of this
   /// source, never separate Inventory records.
   public let composition: [NativeInventoryCompositionNode]
+  public let partPage: WebCatalogPage?
   /// Explicit Inventory navigation scope (`general` or `world`).
   public let scope: String
   /// Explicit source origin (`general`, `world_direct`, or
@@ -1790,7 +1926,7 @@ public struct NativeInventorySourceRow: Codable, Equatable, Sendable {
   private enum CodingKeys: String, CodingKey {
     case id, name, folderID, revision
     case configurationFieldIDs, credentialFieldIDs, requestedCapabilityIDs
-    case grantedCapabilityIDs, readiness, management, composition, scope, origin, worldID
+    case grantedCapabilityIDs, readiness, management, composition, partPage, scope, origin, worldID
     case parentSourceID, inheritsFromGeneral, worldBindingID, forkProvenance
     case templateSource, visual, updatedAt
   }
@@ -1801,7 +1937,7 @@ public struct NativeInventorySourceRow: Codable, Equatable, Sendable {
   private enum LegacyCodingKeys: String, CodingKey {
     case id, name, folderID, packageID, packageVersion, packageHash, revision
     case configurationFieldIDs, credentialFieldIDs, requestedCapabilityIDs
-    case grantedCapabilityIDs, readiness, management, composition, scope, origin, worldID
+    case grantedCapabilityIDs, readiness, management, composition, partPage, scope, origin, worldID
     case parentSourceID, inheritsFromGeneral, worldBindingID, forkProvenance
     case templateSource, visual, updatedAt
   }
@@ -1821,6 +1957,7 @@ public struct NativeInventorySourceRow: Codable, Equatable, Sendable {
     readiness: NativeInventoryReadiness,
     management: NativeManagementContract,
     composition: [NativeInventoryCompositionNode] = [],
+    partPage: WebCatalogPage? = nil,
     worldBindingID: String? = nil,
     forkProvenance: NativeInventoryForkProvenance? = nil,
     templateSource: NativeTemplateSourceReference? = nil,
@@ -1846,6 +1983,7 @@ public struct NativeInventorySourceRow: Codable, Equatable, Sendable {
     self.readiness = readiness
     self.management = management
     self.composition = Array(composition.prefix(256))
+    self.partPage = partPage
     self.scope = scope
     self.origin = origin
     self.worldID = worldID ?? worldBindingID
@@ -1897,6 +2035,7 @@ public struct NativeInventorySourceRow: Codable, Equatable, Sendable {
         [NativeInventoryCompositionNode].self,
         forKey: .composition
       ) ?? [],
+      partPage: try values.decodeIfPresent(WebCatalogPage.self, forKey: .partPage),
       worldBindingID: worldBindingID,
       forkProvenance: forkProvenance,
       templateSource: try values.decodeIfPresent(
@@ -1933,6 +2072,7 @@ public struct NativeInventorySourceRow: Codable, Equatable, Sendable {
     try values.encode(readiness, forKey: .readiness)
     try values.encode(management, forKey: .management)
     try values.encode(composition, forKey: .composition)
+    try values.encodeIfPresent(partPage, forKey: .partPage)
     try values.encode(scope, forKey: .scope)
     try values.encode(origin, forKey: .origin)
     try values.encodeIfPresent(worldID, forKey: .worldID)
@@ -2271,10 +2411,14 @@ public struct NativeManagementAction: Codable, Equatable, Sendable {
   public let requiredCapabilityIDs: [String]
   public let scope: String
   public let result: [String: String]
+  /// Stable host operation identity from the Object SDK. When present, Web
+  /// hosts route the exact action through this id instead of deriving an
+  /// operation from display text or a client-side command name.
+  public let usingOperationID: String?
 
   private enum CodingKeys: String, CodingKey {
     case id, summary, parameters, inputFields, inputTypes, inputDefaults, inputChoices
-    case mutating, requiredCapabilityIDs, scope, result
+    case mutating, requiredCapabilityIDs, scope, result, usingOperationID
   }
 
   public init(
@@ -2288,7 +2432,8 @@ public struct NativeManagementAction: Codable, Equatable, Sendable {
     mutating: Bool,
     requiredCapabilityIDs: [String],
     scope: String,
-    result: [String: String]
+    result: [String: String],
+    usingOperationID: String? = nil
   ) {
     self.id = id
     self.summary = summary
@@ -2301,6 +2446,7 @@ public struct NativeManagementAction: Codable, Equatable, Sendable {
     self.requiredCapabilityIDs = requiredCapabilityIDs
     self.scope = scope
     self.result = result
+    self.usingOperationID = usingOperationID
   }
 
   public init(from decoder: Decoder) throws {
@@ -2317,6 +2463,7 @@ public struct NativeManagementAction: Codable, Equatable, Sendable {
     requiredCapabilityIDs = try values.decode([String].self, forKey: .requiredCapabilityIDs)
     scope = try values.decode(String.self, forKey: .scope)
     result = try values.decode([String: String].self, forKey: .result)
+    usingOperationID = try values.decodeIfPresent(String.self, forKey: .usingOperationID)
   }
 
   public func encode(to encoder: Encoder) throws {
@@ -2332,6 +2479,7 @@ public struct NativeManagementAction: Codable, Equatable, Sendable {
     try values.encode(requiredCapabilityIDs, forKey: .requiredCapabilityIDs)
     try values.encode(scope, forKey: .scope)
     try values.encode(result, forKey: .result)
+    try values.encodeIfPresent(usingOperationID, forKey: .usingOperationID)
   }
 }
 
@@ -2341,6 +2489,30 @@ public struct NativeManagementView: Codable, Equatable, Sendable {
   public let source: String
   public let scope: String
   public let result: [String: String]
+  /// Optional structured result contract from the Object SDK. The legacy
+  /// flat `result` map remains available for clients that do not understand
+  /// this additive field.
+  public let resultSchema: ManagementValueSchema?
+
+  private enum CodingKeys: String, CodingKey {
+    case id, summary, source, scope, result, resultSchema
+  }
+
+  public init(
+    id: String,
+    summary: String,
+    source: String,
+    scope: String,
+    result: [String: String],
+    resultSchema: ManagementValueSchema? = nil
+  ) {
+    self.id = id
+    self.summary = summary
+    self.source = source
+    self.scope = scope
+    self.result = result
+    self.resultSchema = resultSchema
+  }
 }
 
 public struct NativeManagementReport: Codable, Equatable, Sendable {
@@ -2433,19 +2605,22 @@ public struct NativePackageCounts: Codable, Equatable, Sendable {
 public struct NativeTemplatesSnapshot: Codable, Equatable, Sendable {
   public let templates: [NativeTemplateRow]
   public let count: Int
+  public let page: WebCatalogPage?
   public let availability: WebProjectionAvailability
 
   private enum CodingKeys: String, CodingKey {
-    case templates, count, availability
+    case templates, count, availability, page
   }
 
   public init(
     templates: [NativeTemplateRow],
     count: Int,
+    page: WebCatalogPage? = nil,
     availability: WebProjectionAvailability = .ready
   ) {
     self.templates = templates
     self.count = count
+    self.page = page
     self.availability = availability
   }
 
@@ -2453,6 +2628,7 @@ public struct NativeTemplatesSnapshot: Codable, Equatable, Sendable {
     let container = try decoder.container(keyedBy: CodingKeys.self)
     templates = try container.decode([NativeTemplateRow].self, forKey: .templates)
     count = try container.decode(Int.self, forKey: .count)
+    page = try container.decodeIfPresent(WebCatalogPage.self, forKey: .page)
     availability =
       try container.decodeIfPresent(
         WebProjectionAvailability.self,
@@ -2475,10 +2651,12 @@ public struct NativeTemplateRow: Codable, Equatable, Sendable {
   public let isBuiltIn: Bool?
   public let components: [NativeTemplateComponentRow]
   public let placements: [NativeTemplatePlacementRow]
+  public let partPage: WebCatalogPage?
+  public let componentCount: Int?
 
   private enum CodingKeys: String, CodingKey {
     case id, version, displayName, summary, contentHash, trusted, origin, isBuiltIn
-    case components, placements
+    case components, placements, partPage, componentCount
   }
 
   public init(
@@ -2491,7 +2669,9 @@ public struct NativeTemplateRow: Codable, Equatable, Sendable {
     origin: String? = nil,
     isBuiltIn: Bool? = nil,
     components: [NativeTemplateComponentRow],
-    placements: [NativeTemplatePlacementRow]
+    placements: [NativeTemplatePlacementRow],
+    partPage: WebCatalogPage? = nil,
+    componentCount: Int? = nil
   ) {
     self.id = id
     self.version = version
@@ -2503,6 +2683,8 @@ public struct NativeTemplateRow: Codable, Equatable, Sendable {
     self.isBuiltIn = isBuiltIn
     self.components = components
     self.placements = placements
+    self.partPage = partPage
+    self.componentCount = componentCount
   }
 
   public init(from decoder: Decoder) throws {
@@ -2517,6 +2699,8 @@ public struct NativeTemplateRow: Codable, Equatable, Sendable {
     isBuiltIn = try values.decodeIfPresent(Bool.self, forKey: .isBuiltIn)
     components = try values.decode([NativeTemplateComponentRow].self, forKey: .components)
     placements = try values.decode([NativeTemplatePlacementRow].self, forKey: .placements)
+    partPage = try values.decodeIfPresent(WebCatalogPage.self, forKey: .partPage)
+    componentCount = try values.decodeIfPresent(Int.self, forKey: .componentCount)
   }
 
   public func encode(to encoder: Encoder) throws {
@@ -2531,6 +2715,8 @@ public struct NativeTemplateRow: Codable, Equatable, Sendable {
     try values.encodeIfPresent(isBuiltIn, forKey: .isBuiltIn)
     try values.encode(components, forKey: .components)
     try values.encode(placements, forKey: .placements)
+    try values.encodeIfPresent(partPage, forKey: .partPage)
+    try values.encodeIfPresent(componentCount, forKey: .componentCount)
   }
 }
 

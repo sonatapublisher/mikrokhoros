@@ -13,6 +13,7 @@
 // limitations under the License.
 
 import Foundation
+import MikroKhoros
 
 #if os(Windows)
   import WinSDK
@@ -47,11 +48,45 @@ public enum CommandRuntimeIO {
 public final class StandardCommandIO: CommandIO, @unchecked Sendable {
   public static let shared = StandardCommandIO()
 
+  /// A single OS read can return a short chunk even while the producer
+  /// keeps the pipe open for the next group. A fill-to-length read can
+  /// deadlock a researcher waiting for the first commit acknowledgement.
+  func readInputChunk() throws -> Data? {
+    var data = Data(count: 32 * 1_024)
+    let size = try data.withUnsafeMutableBytes { (buffer: UnsafeMutableRawBufferPointer) -> Int in
+      #if os(Windows)
+        var received: DWORD = 0
+        let input = GetStdHandle(STD_INPUT_HANDLE)
+        guard ReadFile(input, buffer.baseAddress, DWORD(buffer.count), &received, nil) else {
+          if GetLastError() == ERROR_BROKEN_PIPE { return 0 }
+          throw MikroKhorosError.command("could not read experiment input")
+        }
+        return Int(received)
+      #else
+        var count: Int
+        repeat {
+          count = read(STDIN_FILENO, buffer.baseAddress, buffer.count)
+        } while count < 0 && errno == EINTR
+        guard count >= 0 else { throw MikroKhorosError.command("could not read experiment input") }
+        return count
+      #endif
+    }
+    return size == 0 ? nil : data.prefix(size)
+  }
+
+  var inputIsTerminal: Bool {
+    #if os(Windows)
+      return _isatty(_fileno(stdin)) != 0
+    #else
+      return isatty(STDIN_FILENO) != 0
+    #endif
+  }
+
   public var isInteractive: Bool {
     #if os(Windows)
-      return _isatty(_fileno(stdin)) != 0 && _isatty(_fileno(stdout)) != 0
+      return inputIsTerminal && _isatty(_fileno(stdout)) != 0
     #else
-      return isatty(STDIN_FILENO) != 0 && isatty(STDOUT_FILENO) != 0
+      return inputIsTerminal && isatty(STDOUT_FILENO) != 0
     #endif
   }
 

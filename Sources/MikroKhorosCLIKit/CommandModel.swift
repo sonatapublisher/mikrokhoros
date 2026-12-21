@@ -17,6 +17,7 @@ import MikroKhoros
 
 public enum CommandKind: String, CaseIterable, Codable, Sendable {
   case help
+  case version
   case web
   case initialize
   case status
@@ -685,6 +686,16 @@ public enum CommandCatalog {
         examples: ["khoros help inventory", "khoros help inventory deploy", "khoros help --all"],
         fields: [id("topic", .repeated), .flag("--all")]
       )
+    case .version:
+      return .init(
+        kind: kind,
+        path: ["version"],
+        aliases: [["--version"], ["-V"]],
+        summary: "Show the mikrokhoros version and storage schemas.",
+        longDescription:
+          "Report the version, Git archive revision when available, and schema versions without opening product data.",
+        examples: ["khoros --version", "khoros --output json version"]
+      )
     case .initialize:
       return .init(
         kind: kind,
@@ -880,9 +891,13 @@ public enum CommandCatalog {
         kind: kind,
         path: ["shell"],
         summary: "Drive one agent through its in-world action shell.",
+        longDescription:
+          "Use --action for a single turn. For a local experiment, pipe one turn per line with --batch-size 1...512. Each committed group emits one JSON line. --expect-operations checks the starting world operation count.",
         fields: [
           id("agent-id", .required, completion: .agentID),
           .option("--action", .repeated, history: privateText),
+          .option("--batch-size", kind: .integer),
+          .option("--expect-operations", kind: .integer),
         ],
         mayRequestForegroundInput: true
       )
@@ -1760,6 +1775,7 @@ public enum CommandParser {
       Array(commandArguments.dropFirst(match.0.count)),
       definition: match.1
     )
+    if match.1.kind == .agentShell { _ = try WorldExperimentStream(fieldValues) }
     return ParsedCommand(
       kind: match.1.kind,
       definition: match.1,
@@ -1926,7 +1942,7 @@ public enum CommandParser {
           "cli.option_removed",
           "--workspace is no longer supported",
           suggestions: [
-            "create a schema-7 world with `khoros world create`",
+            "create a world with `khoros world create`",
             "select a world with `--world <world>` or `khoros world use <world>`",
           ]
         )

@@ -766,6 +766,14 @@ public final class UserWorldTemplateStore: @unchecked Sendable {
   public let maximumBytes: Int
   public private(set) var document: UserWorldTemplateStoreDocument
 
+  /// A read projection can outlive its product lock. Restrict it permanently
+  /// before it escapes so a later lock cannot turn stale data into a write.
+  package private(set) var isReadOnlySnapshot = false
+
+  package func restrictToReadOnlySnapshot() {
+    isReadOnlySnapshot = true
+  }
+
   public init(
     document: UserWorldTemplateStoreDocument = try! UserWorldTemplateStoreDocument()
   ) {
@@ -958,6 +966,9 @@ public final class UserWorldTemplateStore: @unchecked Sendable {
   }
 
   public func save() throws {
+    guard !isReadOnlySnapshot else {
+      throw WorldTemplateError.invalid("a read-only template snapshot cannot be persisted")
+    }
     try document.validate()
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
@@ -2103,9 +2114,9 @@ private enum WorldTemplateValidation {
   }
 }
 
-/// Small dependency-free SHA-256 implementation for content-addressed user
-/// templates.  The artifact/package layers remain free to use their own
-/// verifier; template hashes only need a deterministic cross-platform digest.
+/// Preserves the legacy identifiers used by user templates and node paths.
+/// Despite its historical name, this codec produces nonstandard values.
+/// New integrity checks use Swift Crypto, including the world journal.
 private enum TemplateSHA256 {
   private static let roundConstants: [UInt32] = [
     0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5,
@@ -2181,16 +2192,15 @@ private enum TemplateSHA256 {
       for index in 0..<8 { hash[index] = hash[index] &+ working[index] }
     }
     let digits = Array("0123456789abcdef".utf8)
-    return
-      hash
-      .flatMap { word in
-        (0..<8).reversed().map { shift in
-          digits[Int((word >> UInt32(shift * 4)) & 0x0f)]
-        }
+    var encoded: [UInt8] = []
+    encoded.reserveCapacity(hash.count * 8)
+    for word in hash {
+      for shift in stride(from: 28, through: 0, by: -4) {
+        let digit = Int((word >> shift) & 0x0f)
+        encoded.append(digits[digit])
       }
-      .map { Character(UnicodeScalar($0)) }
-      .map(String.init)
-      .joined()
+    }
+    return String(decoding: encoded, as: UTF8.self)
   }
 }
 

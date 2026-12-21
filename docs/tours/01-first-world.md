@@ -11,8 +11,9 @@ khoros init
 ```
 
 Initialization completes without questions. It creates a world named
-`default-khoros`, five canonical Inventory sources and facilities, and one agent named
-`agent` at root `(0,0)`. The agent holds its Eye and has no AI profile.
+`default-khoros` and one agent named `agent` at `(0,0)`. Inventory starts with
+15 reusable sources in General. Five have a copy in this world, one for each
+facility. The agent holds its Eye and has no AI profile.
 
 Run the command again at any point to verify that the complete setup remains healthy:
 
@@ -50,11 +51,16 @@ khoros world inspect agent
 
 ## 4. Use a built-in facility
 
+Find the board in this world. On a fresh install its name is `Objective Board fork`.
+If you upgraded or renamed the board, substitute the ID of the `objective-board.object`
+row for the quoted name in both commands.
+
 ```bash
-khoros world object action run 'Objective Board' post \
+khoros world object list
+khoros world object action run 'Objective Board fork' post \
   --input 'title=Explore the workshop' \
   --input 'body=Inspect the facilities and identify one useful object to build.'
-khoros world object view show 'Objective Board' objectives
+khoros world object view show 'Objective Board fork' objectives
 ```
 
 The objective is a collaborative object owned by the Objective Board.
@@ -75,7 +81,7 @@ world show
 ```
 
 Type part of a command and press Tab to use the adaptive palette. Enter only
-`inventory deploy` to explore its guided form; press Ctrl-C to cancel the form. At an
+`inventory deploy` to explore its guided form. Press Ctrl-C to cancel the form. At an
 empty idle prompt, Ctrl-C closes the console and restores the terminal.
 
 Continue with [Tour 2](02-object-package.md).

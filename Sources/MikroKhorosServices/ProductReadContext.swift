@@ -85,10 +85,15 @@ public final class ProductReadContext {
     // Require the explicit application migration boundary to have completed
     // before any store is loaded for a read request.
     do {
-      try ProductMigrationService(layout: layout).requireCurrent(whileHolding: lock)
+      loadedConfiguration = try ProductMigrationService(layout: layout).requireCurrentInventory(
+        whileHolding: lock)
     } catch {
       throw Self.classify(error, resource: layout.canonicalRoot)
     }
+  }
+
+  package func resetGeneration() throws -> String {
+    try ProductDataResetService.generation(whileHolding: lock)
   }
 
   /// Loads the canonical configuration once for this read transaction.
@@ -112,6 +117,7 @@ public final class ProductReadContext {
         url: layout.catalogURL,
         maximumBytes: configuration.runtime.maximumWorldBytes
       )
+      value.restrictToReadOnlySnapshot()
       loadedCatalog = value
       return value
     } catch {
@@ -128,6 +134,7 @@ public final class ProductReadContext {
         url: layout.agentURL,
         maximumBytes: configuration.runtime.maximumAgentStoreBytes
       )
+      value.restrictToReadOnlySnapshot()
       loadedAgentStore = value
       return value
     } catch {
@@ -143,9 +150,11 @@ public final class ProductReadContext {
       let value = try InventoryStore(
         url: layout.inventoryURL,
         packageDirectory: layout.packagesDirectoryURL,
+        credentialStore: ProjectionCredentialStore(directory: layout.credentialsDirectoryURL),
         limits: configuration.runtime,
         runtimeRegistry: .installedCLI()
       )
+      value.restrictToReadOnlySnapshot()
       loadedInventory = value
       return value
     } catch {
@@ -165,6 +174,7 @@ public final class ProductReadContext {
         maximumBytes: UserWorldTemplateStore.defaultMaximumBytes,
         loadIfPresent: true
       )
+      value.restrictToReadOnlySnapshot()
       loadedTemplateStore = value
       return value
     } catch {
@@ -197,10 +207,18 @@ public final class ProductReadContext {
       // This is deliberately the read-only loader. Schema 7/8 migration is
       // owned by ProductMigrationService and must never write as a side
       // effect of opening a projection/read context.
-      let value = try WorldStore.load(
+      let stored = try WorldStore.loadStored(
         from: worldURL,
-        maximumBytes: configuration.runtime.maximumWorldBytes,
+        maximumBytes: configuration.runtime.maximumWorldBytes
       )
+      let value = stored.document
+      guard value.worldID == worldID else { throw WebProjectionFailure.invalidRequiredState }
+      if stored.schemaVersion == 7 || stored.schemaVersion == 8 {
+        throw WebProjectionFailure.migrationRequired
+      }
+      guard stored.schemaVersion == WorldDocument.currentSchemaVersion else {
+        throw WebProjectionFailure.invalidRequiredState
+      }
       loadedWorldDocuments[worldID] = value
       return value
     } catch {
@@ -239,7 +257,8 @@ public final class ProductReadContext {
 
   private static func classify(_ error: Error, resource: URL) -> WebProjectionFailure {
     if let failure = error as? WebProjectionFailure { return failure }
-    if error is MikroKhorosError {
+    if let error = error as? MikroKhorosError {
+      if error.issue.code == "product.migration_required" { return .migrationRequired }
       if !FileManager.default.fileExists(atPath: resource.path) {
         return .missingRequiredResource
       }
@@ -253,4 +272,23 @@ public final class ProductReadContext {
     // remains visible when this type evolves.
     withExtendedLifetime(lock) {}
   }
+}
+
+/// Projections need to know if a referenced credential exists. They never
+/// require plain text, nor authority to issue, delete or collect a version.
+private struct ProjectionCredentialStore: CredentialStore {
+  let directory: URL
+
+  func contains(handle: String) -> Bool {
+    FileCredentialStore(directory: directory).contains(handle: handle)
+  }
+
+  private var denied: MikroKhorosError {
+    .runtime("product.read_only_snapshot", "a read projection has no credential access")
+  }
+
+  func put(_ secret: Data) throws -> String { throw denied }
+  func read(handle: String) throws -> Data { throw denied }
+  func remove(handle: String) throws { throw denied }
+  func garbageCollect(retaining handles: Set<String>) throws { throw denied }
 }

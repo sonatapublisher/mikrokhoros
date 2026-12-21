@@ -24,6 +24,18 @@ const RESOURCE_ROOT = resolve(REPOSITORY_ROOT, "Sources/MikroKhorosWeb/Resources
 
 export const WORLD_ID = "0123456789abcdef0123456789abcdef";
 export const AGENT_ID = "fedcba9876543210fedcba9876543210";
+// Stable, protocol-shaped identifiers used by the focused browser fixtures.
+// Keeping these values deterministic makes request assertions and route
+// deep-links reproducible while still exercising the same exact-ID contract as
+// a real local host.
+export const CONTAINER_ID = "11111111111111111111111111111111";
+export const AGENT_ALPHA_ID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+export const AGENT_BUILDER_ID = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+export const AGENT_ARCHIVIST_ID = "cccccccccccccccccccccccccccccccc";
+export const AGENT_EXTRA_ID = "dddddddddddddddddddddddddddddddd";
+export const OBJECT_ID = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+export const SECOND_OBJECT_ID = "ffffffffffffffffffffffffffffffff";
+export const SOURCE_ID = "1234567890abcdef1234567890abcdef";
 
 const MIME_TYPES = Object.freeze({
   ".css": "text/css; charset=utf-8",
@@ -42,6 +54,11 @@ const ROUTES = Object.freeze([
   "inventory",
   "templates",
   "settings",
+  "object",
+  "worldObjects",
+  "worldAgents",
+  "worldAgentAddition",
+  "worldCreation",
   "worldCommandCompletions",
   "worldCommandExecute",
 ]);
@@ -117,6 +134,228 @@ function defaultWorld() {
   };
 }
 
+/**
+ * A small valid visual identity shared by fixture builders. The browser
+ * validates shape/color indexes rather than interpreting their semantic names,
+ * so fixtures intentionally use numeric protocol values.
+ */
+export function fixtureVisual(shapeIndex = 0, colorIndex = 0) {
+  return { shapeIndex, colorIndex };
+}
+
+/**
+ * Build an exact World agent projection. Callers can override any field to
+ * model focus, ordering, held objects, long labels, and keyboard targets.
+ */
+export function fixtureAgent(overrides = {}) {
+  const {
+    id = AGENT_ALPHA_ID,
+    name = "Atlas",
+    coordinate = { x: 1, y: 0 },
+    path = "world/agents/atlas",
+    visual = fixtureVisual(1, 2),
+    isFocused = false,
+    primaryHeldObject = null,
+    ...rest
+  } = overrides;
+  return {
+    id,
+    name,
+    containerID: WORLD_ID,
+    coordinate: { ...coordinate },
+    path,
+    visual: { ...visual },
+    isFocused,
+    primaryHeldObject: primaryHeldObject === null ? null : { ...primaryHeldObject },
+    ...rest,
+  };
+}
+
+/**
+ * Build an exact World object projection. No object-name-specific behavior is
+ * encoded here; tests use the returned identity through the generic object
+ * interface endpoint.
+ */
+export function fixtureObject(overrides = {}) {
+  const {
+    id = OBJECT_ID,
+    name = "Protocol Surface",
+    type = "fixture.object",
+    summary = "A protocol-shaped object fixture.",
+    coordinate = { x: 1, y: 0 },
+    hasContainer = false,
+    canMove = true,
+    path = "world/objects/protocol-surface",
+    visual = fixtureVisual(6, 4),
+    ...rest
+  } = overrides;
+  return {
+    id,
+    name,
+    type,
+    summary,
+    coordinate: coordinate === null ? null : { ...coordinate },
+    hasContainer,
+    canMove,
+    path,
+    visual: { ...visual },
+    ...rest,
+  };
+}
+
+/**
+ * Build a valid World snapshot with optional populated agents/objects. The
+ * merge is intentionally shallow at the top level so each test states its
+ * exact projection instead of inheriting hidden fixture state.
+ */
+export function fixtureWorld(overrides = {}) {
+  const value = copy(defaultWorld());
+  Object.assign(value, copy(overrides));
+  if (!Object.prototype.hasOwnProperty.call(value, "concreteObjectCount")) {
+    value.concreteObjectCount = Array.isArray(value.objects) ? value.objects.length : 0;
+  }
+  return value;
+}
+
+export function fixtureWorldObjectIndexPage({ worldID = WORLD_ID, objects = [] } = {}) {
+  return {
+    state: "available",
+    worldID,
+    objects: objects.map((object) => ({
+      id: object.id,
+      sourceID: SOURCE_ID,
+      sourceRevision: 1,
+      name: object.name,
+      type: object.type,
+      summary: object.summary,
+      coordinate: object.coordinate,
+      hasContainer: Boolean(object.hasContainer),
+      canMove: Boolean(object.canMove),
+      fixedAttachment: Boolean(object.fixedAttachment),
+      attachmentRole: object.attachmentRole || "placed",
+      canDrop: object.canDrop === undefined ? true : Boolean(object.canDrop),
+      canDelete: object.canDelete === undefined ? false : Boolean(object.canDelete),
+      pinEligible: object.pinEligible === undefined ? true : Boolean(object.pinEligible),
+      locationKind: object.locationKind || "world",
+      path: object.path,
+      visual: { ...object.visual },
+    })),
+    concreteObjectCount: objects.length,
+    availability: { state: "ready", issues: [] },
+  };
+}
+
+export function fixtureObjectSnapshot({ worldID = WORLD_ID, object = fixtureObject(), workspace = null } = {}) {
+  return {
+    state: "available",
+    worldID,
+    object: { ...object, coordinate: object.coordinate === null ? null : { ...object.coordinate }, visual: { ...object.visual } },
+    interface: {
+      base: {
+        summary: "Declared by the object interface.",
+        protocol: "object-interface",
+      },
+      object: {
+        actions: [],
+        views: [],
+        notifications: [],
+      },
+      ...(workspace ? { workspace } : {}),
+    },
+    availability: { state: "ready", issues: [] },
+  };
+}
+
+export function fixtureObjectWorkspace() {
+  return {
+    title: "Object surface",
+    summary: "A generic schema-rendered object interface.",
+    selectedRegionID: "status",
+    regions: [{
+      id: "status",
+      label: "Status",
+      kind: "detail",
+      summary: "Current object state.",
+      items: [{ id: "status-ready", label: "Ready", summary: "The object is available in this World." }],
+      selectedItemID: "status-ready",
+    }],
+  };
+}
+
+function fixtureManagementContract() {
+  return { fields: [], actions: [], views: [], notifications: [] };
+}
+
+export function fixtureAgentManagerSnapshot({ agents = [], count = agents.length } = {}) {
+  return {
+    agents: agents.map((agent) => ({
+      id: agent.id,
+      name: agent.name,
+      maximumActionsPerResponse: 8,
+      hasProfile: false,
+      visual: { ...agent.visual },
+      notifications: { unreadCount: 0, canRetry: false },
+      createdAt: "2026-08-29T00:00:00.000Z",
+      updatedAt: "2026-08-29T00:00:00.000Z",
+    })),
+    count,
+    availability: { state: "ready", issues: [] },
+  };
+}
+
+export function fixtureInventorySnapshot({ sources = [], worlds = [], counts = null } = {}) {
+  const sourceValues = sources.map((source) => ({
+    id: source.id || SOURCE_ID,
+    name: source.name || "Fixture source",
+    revision: source.revision === undefined ? 1 : source.revision,
+    configurationFieldIDs: [],
+    credentialFieldIDs: [],
+    requestedCapabilityIDs: [],
+    grantedCapabilityIDs: [],
+    readiness: {
+      isReady: true,
+      missingConfigurationFieldIDs: [],
+      missingCredentialFieldIDs: [],
+      missingCapabilityIDs: [],
+    },
+    management: fixtureManagementContract(),
+    scope: source.scope || "general",
+    origin: source.origin || "general",
+    visual: { ...(source.visual || fixtureVisual(0, 3)) },
+    updatedAt: source.updatedAt || "2026-08-29T00:00:00.000Z",
+  }));
+  return {
+    sources: sourceValues,
+    worlds: worlds.map((world) => ({
+      id: world.id || WORLD_ID,
+      name: world.name || "Fixture World",
+      sourceCount: world.sourceCount === undefined ? 0 : world.sourceCount,
+    })),
+    counts: counts || {
+      sources: sourceValues.length,
+      readySources: sourceValues.filter((source) => source.readiness.isReady).length,
+    },
+    availability: { state: "ready", issues: [] },
+  };
+}
+
+export function fixtureTemplatesSnapshot({ templates = [] } = {}) {
+  return {
+    templates: templates.map((template) => ({
+      id: template.id || "fixture-template",
+      version: template.version || "1.0.0",
+      displayName: template.displayName || "Fixture template",
+      summary: template.summary || "A protocol-shaped template fixture.",
+      contentHash: template.contentHash || "fixture-content-hash",
+      trusted: Boolean(template.trusted),
+      components: Array.isArray(template.components) ? template.components : [],
+      placements: Array.isArray(template.placements) ? template.placements : [],
+    })),
+    count: templates.length,
+    availability: { state: "ready", issues: [] },
+  };
+}
+
 function defaultCapabilities() {
   return { capabilities: [] };
 }
@@ -169,6 +408,37 @@ function defaultCommandResult(source = "world show") {
   };
 }
 
+function defaultObject() {
+  return fixtureObject();
+}
+
+function defaultObjectSnapshot() {
+  return fixtureObjectSnapshot({ object: defaultObject() });
+}
+
+function defaultWorldObjects() {
+  return fixtureWorldObjectIndexPage({ objects: [] });
+}
+
+function defaultWorldAgents() {
+  return { worldID: WORLD_ID, agents: [] };
+}
+
+function defaultWorldAgentAddition() {
+  return {
+    worldID: WORLD_ID,
+    agentID: AGENT_ID,
+    name: "Browser Test Agent",
+    requested: { x: 0, y: 0 },
+    actual: { x: 0, y: 0 },
+    adapted: false,
+  };
+}
+
+function defaultWorldCreation() {
+  return { id: "22222222222222222222222222222222", name: "Created World" };
+}
+
 function defaultCompletions() {
   return {
     suggestions: [{ value: "world show", summary: "Show the selected World." }],
@@ -183,6 +453,11 @@ function createRoutes() {
     inventory: makeRoute(defaultInventory()),
     templates: makeRoute(defaultTemplates()),
     settings: makeRoute(defaultSettings()),
+    object: makeRoute(defaultObjectSnapshot()),
+    worldObjects: makeRoute(defaultWorldObjects()),
+    worldAgents: makeRoute(defaultWorldAgents()),
+    worldAgentAddition: makeRoute(defaultWorldAgentAddition()),
+    worldCreation: makeRoute(defaultWorldCreation()),
     worldCommandCompletions: makeRoute(defaultCompletions()),
     worldCommandExecute: makeRoute(defaultCommandResult()),
   };
@@ -195,6 +470,11 @@ function routeForPath(pathname, method) {
   if (method === "GET" && pathname === "/api/v1/inventory") return "inventory";
   if (method === "GET" && pathname === "/api/v1/templates") return "templates";
   if (method === "GET" && pathname === "/api/v1/settings") return "settings";
+  if (method === "GET" && pathname === "/api/v1/object") return "object";
+  if (method === "GET" && pathname === "/api/v1/world-objects") return "worldObjects";
+  if (method === "GET" && pathname === "/api/v1/world-agents") return "worldAgents";
+  if (method === "POST" && pathname === "/api/v1/world-agents") return "worldAgentAddition";
+  if (method === "POST" && pathname === "/api/v1/worlds") return "worldCreation";
   if (method === "POST" && pathname === "/api/v1/world-command/completions") return "worldCommandCompletions";
   if (method === "POST" && pathname === "/api/v1/world-command/execute") return "worldCommandExecute";
   return null;
@@ -237,7 +517,10 @@ async function serveStatic(pathname, response) {
     assetName = `icons/phosphor/${iconName.startsWith("ph-") ? iconName : `ph-${iconName}`}`;
   } else if (assetName.startsWith("identity-shapes/") && assetName.endsWith(".svg")) {
     const shapeName = assetName.slice("identity-shapes/".length);
-    assetName = `identity-shapes/${shapeName.startsWith("identity-") ? shapeName : `identity-${shapeName}`}`;
+    const canonicalName = shapeName.startsWith("identity-")
+      ? shapeName
+      : `identity-${shapeName.replace(/\.svg$/, "-fill.svg")}`;
+    assetName = `identity-shapes/${canonicalName}`;
   }
   const assetPath = resolve(RESOURCE_ROOT, assetName);
   const relativePath = relative(RESOURCE_ROOT, assetPath);

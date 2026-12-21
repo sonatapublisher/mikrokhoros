@@ -787,6 +787,16 @@ public struct DeclarativeAction: Codable, Equatable, Sendable {
   public let amount: Double?
   public let value: JSONValue?
 
+  /// A retained artifact may still spell a notification as `report`.
+  /// Inventory encodes both spellings as `notification`. Compare their
+  /// meaning while keeping every operand and the original file hash exact.
+  public static func == (lhs: Self, rhs: Self) -> Bool {
+    let sameKind =
+      lhs.kind == rhs.kind || (lhs.kind.isNotification && rhs.kind.isNotification)
+    return sameKind && lhs.key == rhs.key && lhs.argument == rhs.argument
+      && lhs.amount == rhs.amount && lhs.value == rhs.value
+  }
+
   private enum CodingKeys: String, CodingKey, CaseIterable {
     case kind, key, argument, amount, value
   }
@@ -1526,11 +1536,42 @@ private func validateEncodedManagementOptionPayload(
   }
 }
 
+/// Renders one bounded, exact-object Human Using view.
+///
+/// Concrete objects do not become frontend components. Runtime adapters
+/// conform at this host boundary while the package manifest remains the
+/// declarative source of truth shared by CLI and Web.
+public protocol ObjectHumanViewProviding: Sendable {
+  func renderUsingView(_ request: ObjectHumanUsingViewRequest) throws -> JSONValue
+}
+
+/// Performs one bounded, exact-object Human Using action.
+public protocol ObjectHumanActionPerforming: Sendable {
+  func performUsingAction(_ request: ObjectHumanUsingActionRequest) throws -> JSONValue
+}
+
+/// Resolves bounded options for a declarative management field.
+public protocol ObjectManagementOptionsResolving: Sendable {
+  func resolveManagementOptions(
+    _ request: ObjectManagementOptionRequest
+  ) throws -> [ObjectManagementOption]
+}
+
+/// The generic runtime-provider surface consumed by Human Using clients.
+/// Authority and persistence remain host-owned; a provider never receives a
+/// mutable InventoryStore or WorldRuntime through this interface.
+public protocol ObjectHumanUsingProvider:
+  ObjectHumanViewProviding,
+  ObjectHumanActionPerforming,
+  ObjectManagementOptionsResolving,
+  Sendable
+{}
+
 /// Host authority for human object navigation. CLI and Web use the same
 /// service contract; the host supplies the actual Inventory/World persistence
 /// closures. Implementations should show their informational “continue to
 /// fork/install” line before invoking the single atomic operation.
-public struct ObjectHumanHostService: Sendable {
+public struct ObjectHumanHostService: ObjectHumanUsingProvider, Sendable {
   private let listOperation: @Sendable () throws -> [GeneralObjectReference]
   private let forkAndInstallOperation:
     @Sendable (

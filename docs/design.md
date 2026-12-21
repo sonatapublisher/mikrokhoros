@@ -88,76 +88,61 @@ These identities remain distinct:
 
 ### 2.1 Module dependency boundary
 
-The implementation is split so object definitions, sources, instances, and
-presentation cannot become mutually recursive stores. An arrow means the module
-on the left may depend on the module on the right:
+The following arrows show direct product target dependencies. `Runtime` is
+the production library under `Sources/MikroKhoros/`. Other nodes use their
+target suffixes. The [dependency manifest](module-dependencies.json) includes
+test targets, platform imports and external products. `make check-dependencies`
+checks the SwiftPM graph. The architecture tests check imports recursively,
+including attributed imports and imports of individual declarations.
 
 ```mermaid
 flowchart TD
-    Domain[MikroKhorosDomain]
-    SDK[MikroKhorosObjectSDK]
-    Artifacts[MikroKhorosArtifacts]
-    Inventory[MikroKhorosInventory]
-    World[MikroKhorosWorld]
-    Templates[MikroKhorosTemplates]
-    Application[MikroKhorosApplication]
-    Persistence[MikroKhorosPersistence]
-    Presentation[MikroKhorosPresentation]
-    CLI[MikroKhorosCLIKit]
-    Web[MikroKhorosWeb]
-    Facade[mikrokhoros compatibility facade]
-
-    SDK --> Domain
-    Artifacts --> SDK
-    Artifacts --> Domain
-    Inventory --> SDK
-    Inventory --> Domain
-    World --> SDK
-    World --> Domain
-    Templates --> SDK
-    Templates --> Domain
-    Application --> Inventory
-    Application --> World
-    Application --> Templates
-    Application --> Artifacts
-    Application --> SDK
-    Application --> Domain
-    Persistence --> Inventory
-    Persistence --> World
-    Persistence --> Templates
-    Persistence --> Artifacts
-    Persistence --> Domain
-    Presentation --> Application
-    Presentation --> SDK
-    Presentation --> Domain
-    CLI --> Presentation
-    CLI --> Application
-    Web --> Presentation
-    Web --> Application
-    Facade --> Application
-    Facade --> Inventory
-    Facade --> World
-    Facade --> SDK
+    ObjectSDK --> Domain
+    Artifacts --> Domain & ObjectSDK
+    Inventory --> Domain & ObjectSDK
+    World --> Domain & ObjectSDK
+    Templates --> Domain & ObjectSDK
+    Application --> Artifacts & Domain & Inventory & ObjectSDK & Templates & World
+    Persistence --> Artifacts & Domain & Inventory & Templates & World
+    Presentation --> Application & Domain & ObjectSDK
+    Runtime --> Application
+    Services --> Runtime & Application & Domain & ObjectSDK & Templates
+    Web --> Runtime & Application & Services & Templates
+    CLIKit --> Runtime & Application & Domain & Services & Templates
+    CLI --> CLIKit & Web
 ```
 
-`Domain` owns IDs, coordinates, exact values, references, locations, locks, and
-errors without I/O. `ObjectSDK` owns declarative definitions and the shared human
-contract. `Artifacts` owns content-addressed definitions and adapter registration.
-`Inventory` owns General/World sources, Config, inheritance, credentials, revisions,
-and duplicate provenance. `World` owns the WorldSpace graph, ObjectInstances,
-locations, custody, reducers, events, and World-local Using, but never loads or
-saves Inventory. `Templates` owns template definitions and sanitization. `Application`
-is the only product use-case layer allowed to coordinate Inventory and World.
-`Persistence` supplies repositories, codecs, migrations, locks, and recoverable
-transactions. `Presentation` builds bounded/redacted read models. CLIKit and Web
-only adapt the shared application/presentation contracts. The compatibility facade
-is a migration shell, not a place for new domain logic.
+**Installed product.** The executable supplies CLIKit and Web. Both use
+Services and the production runtime. CLIKit owns parsing, human confirmation,
+adapter dispatch and command output. Web owns the loopback listener and the
+browser protocol. The capability gateway routes commands back through the same
+catalog. Services coordinates locked reads, bootstrap, migration, world creation,
+agent presence, assignment, source installation and durable mutation scopes.
+Some command bodies still call runtime operations inside those scopes.
 
-For a cross-store mutation, Application resolves a source and verified artifact into
-an immutable materialization input, asks World to prepare typed events, and asks
-Persistence to commit every affected document under one product lock/transaction.
-World never imports Inventory, and neither CLI nor Web may call a low-level store
-mutation directly.
+| Operation | Owner and durable scope |
+| --- | --- |
+| Select, rename or delete a world | `WorldCatalogMutations` checks the catalog entry against the exact file. Selection writes the index. Rename enrolls the index and document. Deletion includes affected assignment and Inventory references. |
+| Place an agent or create a world | `WorldAgentPresenceService` and `WorldCreationService` use a recovered lock and current stores. `ProductWorldWriter` saves the exact world and synchronized artifact references in the same transaction as the assignment or catalog update. |
+| Run an action or consume a provider reply | `PersistentWorldActions` and `PendingAgentTurns` use the world runtime transaction. The selected world and its Inventory references recover together. |
+| Edit loaded stores | `ProductApplicationTransactionCoordinator.runLoaded` verifies the product paths, captures rollback state and delegates to the typed mutation. `ProductAgentCatalog` stages initialization inside the enclosing transaction. |
+| Use or move a concrete object | World management uses its existing runtime transaction. Exact cell and Inventory scope moves use their dedicated application services. Each owner controls its own durable boundary. |
+
+**Persisted formats.** `WorldDocument`, `WorldRuntime` and `WorldEvent` define
+the installed journal, its replay and the CLI/Web export. The modular
+`WorldAggregate` and `WorldReducer` work with `WorldEnvelopeRepository` for
+library hosts. The two formats have separate decoders and no interchange
+contract. A modular replay test covers that library path. The
+[production contract tests](../Tests/MikroKhorosTests/ProductionWorldContractTests.swift)
+exercise real materialization, movement, custody, rejection and reopening.
+
+**Library hosts.** Domain and ObjectSDK supply exact values and declarative
+definitions. Artifacts, Inventory, World and Templates own their respective
+models. Application coordinates these models. Persistence supplies repository
+and transaction abstractions. Presentation supplies read models. The modular
+transaction coordinator tracks phases in memory. An embedding host must implement
+and test its own durable commit, recovery and rollback. CLI and Web rely on
+`ProductStateTransaction` for those guarantees.
 
 ## 3. Installed-product state
 
@@ -169,12 +154,14 @@ The default root is `~/.mikrokhoros`:
 | Agent identities, profiles, and world assignments | `agents.json` | user-global |
 | Internal implementation catalog, Inventory folders, and source objects | `inventory.json` | user-global |
 | Guided-console history | `console-history.json` | user-global |
+| Pending provider exclusion | `provider-requests/<agent-and-reset-generation>/command.lock` | temporary per agent |
 | Retained implementation bytes | `packages/<sha256>.json` | user-global |
 | Credential versions | `credentials/<handle>` | user-global |
 | Root treasury authority | `treasury-authority.json` | user-global key pin, world-local use |
 | Root treasury private credential | `treasury-credentials/<handle>` | user-global signing authority |
 | World catalog and current selection | `worlds/index.json` | user-global |
-| World journal and model histories | `worlds/<world-id>.json` | exact world |
+| World document or journal head, model histories and recent events | `worlds/<world-id>.json` | exact world |
+| Immutable history pages for a segmented world | `worlds/<world-id>.journal/<sha256>.json` | exact world |
 
 `MIKROKHOROS_HOME` selects another complete product root. `--config` overrides only
 the configuration document. Inventory General, agent identities, configuration, and
@@ -211,6 +198,114 @@ committed state before the next command loads files. Each journal records the ex
 affected world IDs; credential collection is deferred until a world-deletion
 transaction commits, so rollback can restore every retained artifact.
 
+A prepared manifest restores the previous targets on recovery. Writing the
+committed manifest fixes the decision. Recovery checks committed bytes before
+retiring the marker. An interrupted cleanup after retirement leaves only
+unreferenced backups for later removal. A marker that cannot be validated or
+retired blocks subsequent writes. Cleanup cannot roll back a committed result.
+
+**World storage.** The public document, legacy reader and portable export
+share the schema-9 field model. The writer checks the remaining byte budget
+as it emits compact JSON, with sorted keys, ISO 8601 dates and array slices of
+up to 32 elements. Earlier indented JSON remains readable. Only a managed
+`<world-id>.json` can address a journal directory. Short histories stay in
+one file. A successful save at 1,024 events switches to journal version 1.
+An earlier switch is possible from 64 events if a single file would exceed
+the configured budget. The current head stores the ordered page digests,
+logical counts and a recent schema-9 tail. A normal turn avoids rewriting
+unchanged Inventory and sealed history.
+
+Each page binds its world ID, ordinal and predecessor digest. New pages are
+synchronized before the writer replaces the head. Only the head is a mutable
+world target for a product transaction. An old head keeps its original pages
+until the recovery decision. Restoring or validating a segmented target
+requires its complete page chain. Retention that removes an old report rebuilds
+the affected history in order. Collection after rollback, commit or deletion
+operates only on pages belonging to the corresponding world.
+
+Template preflight and application compare the sealed page digests and
+the complete mutable part of a segmented world. Edits to older reports
+also bind the revised event positions. An unchanged `init` can check the
+world without encoding its entire portable history in memory.
+
+**Replay.** A compact entry reproduces a successful single command and its
+operation envelope, or a standalone rejection. Packing requires equality
+with the original events, down to activity fields and the identity tape.
+Object invocations can carry one additional runtime ID. A partial response,
+an extra entropy value, a signed transition or a richer envelope retains its
+ordinary representation. Structural events and receipts stay in sequence.
+The ordered envelope events supply the operation index and signed chain
+after the source indexes have been checked. Replay indexes identities and
+action positions, rejects duplicates and executes the original commands.
+A compact turn must preserve the bearer of every registered wallet. Signed
+custody changes retain full location and chain verification. The last
+10,000 activities form a derived display window, independent of historical
+operation counts. A sealed object invocation reserves its identity along
+with the operation ID. Both are checked across pages and against the
+unsealed history.
+
+The CLI streams long exports in groups of up to 64 events or envelopes after
+the validated read releases the product lock. The exported JSON has ordinary
+schema-9 arrays. Accessing `WorldDocument.events`, `.operations` or generic
+Codable explicitly can materialize the full arrays. Prefer `eventCount` and
+`operationCount` for metrics. See [long experiments](long-experiments.md)
+for recovery, costs and reproducible measurements.
+
+An edit to either public history array materializes a portable copy and
+retains the source head revision. A direct save to that same managed path
+checks the revision inside the writer lock even if the replacement is small
+enough for a plain document. An unrelated export path remains independent.
+Aggregate capacity failures use `world.journal_limit` and preserve the
+previous product commit.
+
+**Read lifetime.** Status, agent and Inventory list/show, world list/show,
+inspection, export, notifications and template list/show bypass mutation bootstrap. A read
+recovers interrupted work under the product lock, validates shared configuration
+and Inventory schema, then loads the requested stores. Direct world reads check
+the selected document. A failed sibling does not invalidate an independent read.
+A store obtained from `ProductReadContext` cannot persist edits, even when the
+caller later acquires another product lock. A mutation must open fresh stores.
+Opening a host may seed missing built-ins. Explicit migration validates the entire
+registered graph and retains only documents needing a write. If a selected World
+requires migration, a read stops without rewriting it. Selecting it with
+`world use` verifies its identity and completes the validated migration before
+changing the current selection. A malformed sibling blocks a migration that
+depends on the full graph.
+
+`world notifications follow` and the compatibility spelling `inventory reports
+follow` bind to the exact World ID and product generation. Every poll opens a
+fresh read, then releases the lock before the half-second delay. A product reset
+ends the earlier follow session.
+
+**Turn lifetime.** An idle agent prompt holds no product lock. A submitted line
+reloads the exact world and assignment, executes and commits before rendering
+the result. The shell stays bound to the original IDs. Multiple `--action` flags
+in one command still supply a single batch. Replaying a recorded outcome does
+not request another provider response or repeat an external effect.
+
+**Piped experiments.** `shell <agent> --batch-size N` accepts one independent
+turn per UTF-8 line from local redirected input. Each group of 1 to 512 turns
+shares a recovered product transaction. EOF commits a final short group.
+The session releases the lock while waiting for input and delivering each
+JSON progress line. Before reusing the live graph it checks the reset
+generation, configuration, mutable product documents, signing availability,
+active package data and previously verified page metadata under the lock.
+An interleaved edit ends the session. `--expect-operations` checks the absolute
+initial world operation count. Every input line passes through the agent
+action runtime. The progress stream omits per-turn presentation and reports
+the number of rejected lines. Interactive and one-shot behavior is unchanged.
+
+**Wait lifetime.** A package download retains its byte budget and reset
+generation. The installer reacquires the lock, recovers, checks the host's
+precondition and source policy, and publishes against the current limits and
+Inventory. An overload receiving a caller-owned lock accepts local data only.
+A pending agent request holds a separate per-agent lease. The provider receives
+one immutable invocation outside the product lock. After reacquiring it, the
+service checks the reset generation, configuration, exact invocation and
+revisions of the agent, Inventory, treasury and world documents. A stale answer
+is discarded before acknowledgement. A matching answer runs through the normal
+bounded response and persistence path.
+
 Inventory schema 4 and World schema 8 are upgraded under the product lock and a
 recoverable product transaction to schemas 5 and 9. Migration adds compatibility
 source/definition/node/location/materialization lineage to legacy concrete objects,
@@ -221,7 +316,22 @@ formats and schemas older than those registered compatibility versions, AgentSto
 schemas other than 3, and administrative snapshots other than 2 are rejected. The
 retired `--workspace` spelling is rejected before product mutation.
 
+When a read requires a schema upgrade, the CLI reports
+`product.migration_required`. Run `khoros init` on a private copy after
+taking a full backup. For the published 0.1.0 alphas the loader recognizes
+the exact retained artifacts and decoded contracts for Athena, the
+Objective Board, the Library and the Warehouse. The Marketplace continues
+through ordinary validation. An existing installation keeps its facility
+IDs, template lineage and history. Repeating `init` verifies the setup.
+
 ### 3.1 Human command architecture
+
+`khoros version`, `khoros --version` and `khoros -V` report the build
+without opening a world. `khoros --output json version` includes the World,
+Inventory, AgentStore and journal format versions. A source archive
+created with `git archive` can include its commit ID. With no archive
+stamp the revision reads `unrecorded`. A study using a working checkout
+should also record its commit and any local edits.
 
 The executable target is a thin adapter over `MikroKhorosCLIKit`. Every executable
 leaf is represented exactly once by `CommandKind` and one `CommandDefinition`.
@@ -809,12 +919,22 @@ CLI uses `world object interface`, `world object action list|run`, and
 `world object view list|show`; it does not maintain a parallel coin, message,
 Merchant, or objective command vocabulary.
 
-Messenger’s human Using surface is therefore an ordinary exact-object surface with
-three regions: agent/object context, thread navigation, and chat history plus a
-composer. The CLI renders the same declared views and actions sequentially. There
-is no global Messenger hub or special `messager` command. The exact Messenger
-instance may be pinned and opened after relocation; whether the agent can send is
-derived from that instance’s current custody and authority.
+Messenger’s human Using surface is therefore an ordinary exact-object surface.
+Its SDK presentation keeps three semantic roles, but they are not three competing
+content panes. On wide Web layouts, the `.context` Contact dropdown, the
+`.navigation` Conversation dropdown, and the declared New Thread action form one
+compact three-up selector strip; at narrow widths the same controls stack in that
+order. The `.detail` role owns one full-width conversation/history surface below
+the strip. A message composer is conditional on a valid contact and selected
+thread and is rendered from the declared action rather than from a Messenger-
+specific frontend. The CLI and Web render the same declared roles, views, actions,
+and exact IDs in dependency order. Changing the contact clears the downstream
+thread and history selection before loading the new scope; a contact such as
+Athena can never appear as a thread for Sol. Read and delivery receipts are
+displayed only from authoritative message state, never inferred from list order or
+timestamps. There is no global Messenger hub or special `messager` command. The
+exact Messenger instance may be pinned and opened after relocation; whether the
+agent can send is derived from that instance’s current custody and authority.
 
 Agent-facing functions are a distinct authority surface. An agent may invoke
 `transfer` only on the exact Wallet it currently owns. Objective Board `view` and
@@ -1051,9 +1171,29 @@ replaceable, but has no request encoder, HTTP client, or execution path and retu
 ## 16. Messenger and broadcasts
 
 Each agent receives one exact Messenger `ObjectInstance` materialized from the
-General Messenger source. Messages route by recipient agent ID and thread ID, while
-the human opens the exact Messenger Using surface by object ID. Threads use
-Python-style reads, including negative indices and ranges. Reads create receipts.
+General Messenger source. The human opens the exact Messenger Using surface by
+object ID. The surface is a single vertical flow: **Contact** is a dropdown for
+one exact Agent or exact World Object; **Conversation** is a dependent dropdown
+whose options are only persistent threads for that selected contact; and the
+conversation history occupies the main surface below them. The SDK still declares
+the corresponding `.context`, `.navigation`, and `.detail` roles, so the same
+renderer can be used by other objects without a Messenger-specific layout. A
+**New conversation** action opens its title field only when invoked. The message
+composer appears only after a conversation is selected. Changing Contact clears
+the selected Conversation and history before the new contact is resolved. System
+broadcasts such as Athena notices remain durable broadcast input and never appear
+as contact conversations; in particular, Athena must not appear in Sol’s
+Conversation options. A Messenger with no persistent conversation shows an empty
+state and the New conversation action, but emits no synthetic `Messages` thread.
+Each message’s sent, delivered, read, or failed state and timestamp are rendered
+from authoritative persisted read-receipt state. Agent-side thread reads retain
+Python-style indices and ranges, and reads create receipts.
+
+In World, **In this space** lists up to eight placed objects from the selected
+container projection. **All world objects** opens the paginated index of exact
+instances across the selected World, including nested, held and attached objects.
+**Inventory** in the top bar opens source configuration. An object shortcut
+retains its exact ID and is valid only in its original world and container.
 
 A Broadcastable object has a listener interface. Notification eligibility requires
 the exact source object to be in one of the recipient’s four holdings or recursively
@@ -1275,7 +1415,7 @@ merchants, objectives, Library catalogs/documents, and Warehouse directories.
 
 ## 18. Configuration and diagnostics
 
-`RuntimeLimits` owns every published numeric boundary:
+`RuntimeLimits` and the console configuration own the configurable runtime limits.
 
 - action and response characters/count;
 - provider response bytes;
@@ -1292,10 +1432,14 @@ merchants, objectives, Library catalogs/documents, and Warehouse directories.
 The economy adds fixed structural limits for two-decimal minor-unit amounts,
 256-character wallet/record/custody identifiers and notes, 512 causal references,
 10,000 accounts/custody entries per signed record, integral-second timestamps, and
-the 1 MiB treasury-authority document. The world-byte limit bounds the retained credit
-snapshot, signed chain, operation envelopes, and activity projection together.
+the 1 MiB treasury-authority document. The world-byte limit applies to each
+physical world file, including the head and every page. The fixed journal
+limits are 1,024 logical events per page, 16,384 pages, 512 MiB of page bytes,
+4,000,000 logical events and 1,000,000 events outside compact runs. The
+experiment reader also bounds an input line at 64 KiB and a group at 8 MiB.
+A limit failure aborts publication of the affected group.
 
-All are positive installed-product settings exposed by
+The configurable limits are positive settings exposed by
 `config keys/get/set/reset`. Cross-field relationships are validated before save.
 
 The destructive `data reset` operation is a separate product-level control. It
@@ -1336,11 +1480,13 @@ See [`security.md`](security.md) for the full threat model and verification matr
 ## 20. mikrokhoros Web
 
 `khoros web` serves a native macOS, Linux, or Windows loopback host from the same
-`khoros` executable as the CLI. mikrokhoros Web is a browser interface, not a
-separate `.app` bundle or Node process. Its primary views in one custom menu are
-World, Agent Manager, Inventory, and Templates. Settings is fixed in the sidebar
-footer, and Help is a searchable global overlay. Implementation packages are not a
-separate human navigation area. All rows are operational.
+`khoros` executable as the CLI. Its built-in browser interface exposes World,
+Agent Manager, Inventory and Templates through a single view list. The top bar
+shows these destinations directly on desktop and as a menu at 760px or below.
+Settings and searchable Help stay in the top bar. A direct management route
+loads independently of World. Opening World from such a route loads its first
+projection on demand. A delayed World response cannot replace a newer
+management view or its URL.
 One server instance owns at most one listener lifecycle; listener startup is reserved
 atomically, a repeated start fails explicitly, and shutdown releases only the
 resources owned by that lifecycle. Overlapping stop callers join one completion
@@ -1390,6 +1536,11 @@ mikrokhoros Web is built from five typed domain projections:
   availability data for Agent Manager. Retry is available only when the exact active
   agent has a profile and a positive bounded pending-work count; queue contents,
   sender, priority, and profile data remain absent.
+  Opening the editor issues a separate `GET /api/v1/agents?profile=<exact-id>`.
+  It returns that agent ID and optional editable metadata. The response may
+  include a validated HTTP(S) endpoint without user information, a query or
+  fragment. Credential environment references, local working directories and
+  provider continuation state remain host-only.
 - `GET /api/v1/inventory` supplies General sources and the selected World’s source
   scope, readiness, field-presence metadata, bounded typed management fields,
   actions, views, notifications, lineage, and bounded identity data for Inventory.
@@ -1421,10 +1572,22 @@ mikrokhoros Web is built from five typed domain projections:
   non-secret values, product counts, a ready/current-world status summary, the
   current-world summary, and adapter declared/detected status.
 
+The three catalog routes accept `offset` and `limit`, or an exact `focus`
+instead of an offset. `q` searches matching names and IDs before slicing.
+Templates also match versions. `page` reports the actual offset, limit, total
+matches and optional `previousOffset` and `nextOffset`. The top-level count is
+the size of the unfiltered catalog. Default caps per response are 256 agents,
+512 sources, 64 templates and 128 components per source or template. A focused
+source or template accepts `partOffset` for its own `partPage`. The server
+rejects duplicates, unknown keys, conflicting selectors and queries longer
+than 128 characters or 512 UTF-8 bytes. A page is a read snapshot. A later
+request resolves the selected identity again. The client drops stale replies
+after another selection, navigation or disconnection.
+
 All projection arrays are bounded and built under the canonical product lock after
 pending-transaction recovery. The projections are read-only, do not parse CLI
 presentation output, and omit credential handles and values outside the selected
-Config surface, profile endpoints/history, private world state, treasury/admin
+Config surface, profile history, private world state, treasury/admin
 material, local executable paths, raw persistence documents, and capability
 closures. A selected source’s safe non-secret current values are presentation data,
 not authority; Settings presents only its own current non-secret configuration.
@@ -1552,9 +1715,13 @@ the saved My-view container, camera, zoom, or roster order. Selecting My view re
 that saved state. Adding an agent is a separate exact-world action and never starts
 focus, follow, or provider processing.
 
-The World page supports focus and follow, pan, zoom, recenter, label visibility,
-activation-opened coordinates and summaries for both empty and occupied positions,
-nested-container navigation, local pinned-object shortcuts, and a notifications popover.
+World projects its grid, rulers and occupied cells from the same camera and
+cell size. Labels start visible and can be hidden from **View**. The map controls
+show a pointer or keyboard coordinate, counts from the current space projection
+when space permits, and the zoom percentage. Recenter and `0` leave follow and
+reset the current container’s camera, keyboard position and zoom to (0, 0) at
+100%. **My view** restores the saved human view. The page also supports nested
+containers, local pins, notifications and menus for both empty and occupied cells.
 When an object-bearing cell dropdown is open, the next primary click on an empty
 cell closes that dropdown and is consumed; a later activation opens the empty-cell
 dropdown normally. Crossing the drag threshold continues into ordinary World
@@ -1586,12 +1753,12 @@ inspector tab for an exact world/object pair. These are validated route and rend
 hints. They are not product persistence, current-world selection, identity,
 authorization, or command history.
 
-The browser shell has one scroll owner for each independently usable region: the
-World sidebar's middle, a domain sidebar's content, and the web workspace.
-Their header, search/filter area, contextual actions, and footer remain fixed within
-their own regions. Each view and selected domain entity restores a page-memory scroll
-position only while that page remains open; no scroll position enters persistent
-preferences. On desktop the sidebar may be resized through its focusable vertical
+The World sidebar list, each management sidebar list and the main workspace
+scroll independently. The top bar and sidebar search remain accessible.
+Search filters the current management view and clears on a view change.
+Each view and selected entity keeps its scroll position while the page remains
+open. Scroll positions stay out of persistent preferences.
+On desktop the sidebar may be resized through its focusable vertical
 separator. The expanded width is a clamped presentation hint with a 208px minimum,
 240px default, and a dynamic maximum of 352px that always leaves at least 480px for
 the main workspace. Pointer dragging uses capture and cancellation; Arrow keys,
@@ -1600,19 +1767,17 @@ disabled when the sidebar is collapsed or the viewport is at most 760px wide.
 
 ### 20.3 World command console
 
-The World view has a floating dock at the bottom of the map. Its input is a separate
-40px-high monospace capsule; its output/context panel is a separate surface that can
-be resized from a centered top pill within its bounded range or minimized. The
-selected panel body scrolls internally. The panel presents horizontal `Output`,
-`Agent`, and `Object` tabs. Short vertical separators divide the tabs, and the
-selected tab owns the panel body. Output is a bounded transcript of command results.
-Agent and Object context is selected from the World cell under the pointer and is
-rendered exclusively in the corresponding panel tab while the World field keeps
-quiet target feedback. Cell menus and inspectors require activation. Context is
-derived from the currently selected exact World. Each context tab exposes a compact
-`Press C to keep detail` control; the same key or control keeps the current or most
-recent coordinate after pointer exit, then releases it back to live hover/keyboard
-context. The tabs expose `1`, `2`, and `3` shortcuts for Output, Agent, and Object.
+The map, coordinate controls and command dock occupy separate rows. The map uses
+its own measured bounds for projection and hit testing. The command input remains
+available when the information panel is minimized. The panel starts at 140px.
+Its horizontal separator supports dragging, Up, Down, Home and End within the
+bounded range. Each selected panel scrolls internally.
+
+Output holds the bounded transcript. Agent and Object show the most recent
+pointed-to or keyboard-selected cell, including when the pointer moves to a tab.
+`C` or the corresponding control independently keeps or releases a coordinate
+in each tab. Cell menus and inspectors require activation. The tabs expose
+`1`, `2`, and `3` shortcuts for Output, Agent, and Object.
 These shortcuts do not run inside editable fields, dialogs, inspectors, or open
 menus. Kept context is page-memory presentation state and clears when the World or
 shown container changes.
@@ -1652,21 +1817,25 @@ enforced independently. A successful `world object move` marks the result for
 refresh, after which the browser reloads the authoritative projection for the same
 selected World; read-only commands do not mutate the projection.
 
-`WorldCreationService` is the shared service boundary for bare creation. Its
-public entry validates the name before any side effect, acquires the exact product
-lock, recovers pending transactions before loading product documents, and loads the
-configuration, agent catalog, world catalog, and Inventory from one `ProductLayout`.
-It loads the canonical treasury authority or bootstraps it only when both catalogs
-are empty. Treasury bootstrap commits through its own recoverable transaction and is
-never rotated or removed by a later world-write failure.
+`WorldCreationService` accepts Empty, built-in and exact user-template selections
+from CLI and Web. It validates the name, takes the product lock, recovers pending
+work and opens the configuration, catalogs and Inventory from the same
+`ProductLayout`. It can bootstrap missing treasury authority only when both
+agent and world catalogs are empty. Treasury bootstrap commits independently
+and survives a later failure creating the world.
 
-The shared assuming-locked core is also used by the CLI's bare `world create` path.
-It constructs `WorldRuntime` with the canonical treasury authority, then wraps the
-Inventory document, world catalog, and new exact world file in one product
-transaction. It preserves active Inventory artifact references, persists the
-runtime-produced schema-9 world document, registers it as current, and commits. A
-failure restores the prior catalog and Inventory state and rolls back the new world
-target. Template creation remains in the existing template-service command path.
+After template preflight, `runLoaded` enrolls the new world, Inventory and world
+catalog in a single transaction. The service materializes the selection,
+synchronizes artifact references, writes schema 9, registers the world as
+current and commits. A failure restores the prior catalog and Inventory and
+removes the new world. User templates record concrete deployments with their
+own lineage. A host facility requires trusted built-in lineage.
+
+For agent placement the transaction covers the exact existing world, Inventory
+and agent store. When a caller supplies a live runtime under its lock, a failed
+commit also restores its journal, reconstructed objects, agent presence and
+credit state. Retrying in the same runtime after a failed assignment write
+has the same starting point as reopening the product.
 
 ### 20.4 Loopback transport
 
@@ -1703,6 +1872,9 @@ listener can be confirmed, startup retries the same exact address after 50, 100,
 `web.port_releasing`; permission, descriptor, invalid-address, and resource-exhaustion
 errors do not enter this retry path. A bind failure without a confirmed reachable
 listener remains bounded and does not disclose platform error details.
+The [platform policy](security.md#loopback-browser-boundary) permits address
+reuse for a released socket on Linux and on a macOS retry. The host never
+requests port sharing or changes the selected fixed port.
 
 `GET` and `HEAD` of the root document accept a bounded, non-authorizing route-hint
 query only: `view`, `world`, `container`, `focus`, `agent`, `source`, `folder`,
@@ -1712,13 +1884,21 @@ same-origin deep link or reload without treating the query as authority. Every
 non-document static asset and every API route retains its endpoint-specific
 fail-closed query policy.
 
-The browser agent contract includes:
+The browser uses these placement and command routes.
 
-- `GET /api/v1/world-agents?world=<exact-world-id>`: exact query selection returns a
-  bounded list of user-owned agent identities with their availability for that exact
-  World. Private profiles, genesis equipment, credentials, and runtime state are absent.
-- `POST /api/v1/worlds`: accepts one exact bounded JSON object containing one
-  string `name` and creates a bare world.
+- `GET /api/v1/world-agents?world=<exact-world-id>` returns up to 256 user-owned
+  agent identities and their availability in that world, in exact ID order.
+  An optional nonnegative `offset` selects a page. Profiles, genesis equipment,
+  credentials and private runtime state remain outside the response.
+- `POST /api/v1/world/cell` with `action = source_options`, `world_id` and
+  optional integer `offset` lists up to 256 eligible sources, World first
+  and General second. Both placement menus receive `page` when more results
+  exist or a positive offset was requested. A single page at zero retains
+  the earlier response shape. Only the options request accepts this offset.
+- `POST /api/v1/worlds` accepts a name and a template selection. Omitting the
+  selection or passing a null `templateID` creates a bare world. The browser
+  sends its visible choice. Version and content hash can bind an exact
+  template definition.
 - `POST /api/v1/world-agents`: accepts one exact bounded JSON object with only
   `{worldID, agentID, x, y, autoAdapt}` and places an existing identity at a target
   coordinate in the selected world.
@@ -1801,6 +1981,12 @@ manifest and removes only those entries; arbitrary files and unmanifested bundle
 the same directory remain untouched. Product data selected by `MIKROKHOROS_HOME` is
 never part of installation ownership.
 
+On Linux and Windows, the runtime recognizes SwiftPM's adjacent
+`MikroKhoros_MikroKhorosWeb.resources` directory. Both installers stage
+this exact payload as `MikroKhoros_MikroKhorosWeb.bundle` and reject
+ambiguous output containing both formats. The manifest grammar stays
+the same.
+
 A manifest-free legacy installation has no ownership evidence for adjacent
 resource bundles. If a bundle emitted by the current release already exists beside
 the legacy executable, the installer refuses to replace it and tells the operator
@@ -1829,8 +2015,8 @@ replacement. Static Web files are served through a fixed route allowlist and rea
 disk for each request. Debug/source launches prefer
 `Sources/MikroKhorosWeb/Resources`, with an explicit development root available for
 local tooling; installed releases use the adjacent SwiftPM bundle. The host performs a
-small startup availability check for `index.html`, `styles.css`, and `app.js` rather
-than coupling their bytes to a compiled version or digest. A missing shell fails with
+startup availability check for `index.html`, `styles.css`, `app.js` and
+`catalog.js`. It checks readability. A missing shell file fails with
 `web.resources_missing`. The Web subsection of `khoros doctor` reports only
 `available` or `unavailable` without exposing the selected resource path.
 
@@ -1849,9 +2035,8 @@ the explicit force-exit path. A successful graceful stop therefore makes an imme
 same-port restart deterministic; a process killed before cleanup may still require
 the bounded `web.port_releasing` retry described above.
 
-The visual and interaction contract is [`ui-design.md`](ui-design.md),
-the complete view and command placement is [`design-v2.txt`](design-v2.txt), and the
-source-backed association rationale is [`web-ux-decisions.md`](web-ux-decisions.md).
+The [Web interface guide](web-interface.md) records the visual contract,
+navigation, keyboard behavior and design rationale.
 World-required forms retain the temporary exact-target semantics of `--world` and
 canonical confirmation, capability, transaction, and revalidation boundaries.
 

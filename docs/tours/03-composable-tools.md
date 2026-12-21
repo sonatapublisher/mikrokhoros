@@ -1,15 +1,14 @@
 # Tour 3: compose printer, paper, and pencil
 
-This tour demonstrates ordinary object composition: a tool calls a declared function
-on the compatible object at an exact relative coordinate. The tools do not special
-case paper.
+Print a message on a sheet of paper, then add a character with a pencil.
+Both tools find the paper by its position and call a function it exposes.
 
-## 1. Install and prepare three built-in packages
+## 1. Prepare the tools
+
+`khoros init` put all three sources in General. Grant the two tools permission
+to write to other objects.
 
 ```bash
-khoros inventory install builtin:paper
-khoros inventory install builtin:printer
-khoros inventory install builtin:pencil
 khoros inventory capability grant Printer world-write
 khoros inventory capability grant Pencil world-write
 ```
@@ -42,7 +41,7 @@ khoros shell agent \
   --action 'move east 5' \
   --action 'move south 5' \
   --action 'object (print ("Hello from mikrokhoros"))'
-khoros world object view show Paper contents
+khoros world object view show 'Paper fork' contents
 ```
 
 The printer calls the paper's object-callable `write` function at `(0,-1)` and ends
@@ -56,10 +55,10 @@ khoros shell agent \
   --action pickup \
   --action 'move north' \
   --action 'object (append (-1) (0) ("!"))'
-khoros world object view show Paper contents
+khoros world object view show 'Paper fork' contents
 ```
 
-The paper now contains `Hello from mikrokhoros!`; the pencil also has durability
+The paper now contains `Hello from mikrokhoros!`. The pencil also has durability
 `99/100`.
 
 ## 5. Recover the Eye
@@ -74,6 +73,6 @@ khoros shell agent \
   --action 'object (look)'
 ```
 
-The agent is back at root `(0,0)` holding the Eye. Continue with
+The agent is back at `(0,0)` holding the Eye. The pencil is at `(6,4)`. Continue with
 [Tour 4](04-live-user-workspace.md).
 

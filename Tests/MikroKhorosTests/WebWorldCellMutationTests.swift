@@ -186,6 +186,80 @@ final class WebWorldCellMutationTests: XCTestCase {
     XCTAssertEqual(unknown.body, Data(#"{"error":"request_rejected"}"#.utf8))
   }
 
+  func testBothInventoryAndCellOptionsReachTheLastSourceWithProductionLimits() throws {
+    let fixture = try fixture()
+    defer { try? FileManager.default.removeItem(at: fixture.root) }
+    let inventory = try InventoryStore(
+      url: fixture.layout.inventoryURL, packageDirectory: fixture.layout.packagesDirectoryURL,
+      runtimeRegistry: .installedCLI())
+    let base = try inventory.resolve(fixture.sourceID)
+    var seed = inventory.document
+    for index in 1...512 {
+      seed.objects.append(
+        InventoryObjectRecord(
+          name: "Local source \(index)", packageID: base.packageID,
+          packageVersion: base.packageVersion, packageHash: base.packageHash))
+    }
+    try inventory.restoreDocument(seed)
+    func options(_ offset: Int) throws -> [String: Any] {
+      let response = try route(
+        fixture,
+        values: [
+          "action": "source_options", "world_id": fixture.worldID, "offset": offset,
+        ])
+      XCTAssertEqual(response.statusCode, 200)
+      return try jsonObject(response)
+    }
+    var observed: [String] = []
+    for offset in [0, 256, 512] {
+      let result = try options(offset)
+      let page = try XCTUnwrap(result["page"] as? [String: Int])
+      XCTAssertEqual(page["offset"], offset)
+      XCTAssertEqual(page["limit"], 256)
+      let sources = try XCTUnwrap(result["sources"] as? [[String: Any]])
+      observed += sources.compactMap { $0["id"] as? String }
+      if offset == 512 {
+        XCTAssertNil(page["nextOffset"])
+        XCTAssertEqual(observed.count, page["total"])
+      } else {
+        XCTAssertEqual(sources.count, 256)
+        XCTAssertEqual(page["nextOffset"], offset + 256)
+      }
+    }
+    XCTAssertEqual(observed.count, Set(observed).count)
+    XCTAssertTrue(Set(seed.objects.map(\.id)).isSubset(of: Set(observed)))
+    let projection = WebProjectionService(layout: fixture.layout)
+    let first = try projection.inventory()
+    XCTAssertEqual(first.page?.nextOffset, 512)
+    let second = try projection.inventory(request: .init(offset: 512))
+    let last = try XCTUnwrap(second.sources.last)
+    XCTAssertEqual(try projection.inventory(request: .init(focus: last.id)).page?.offset, 512)
+    let beyond = try XCTUnwrap(observed.last)
+    let add: [String: Any] = [
+      "action": "add", "world_id": fixture.worldID, "source_id": beyond, "x": 4, "y": 1,
+    ]
+    for invalid: Any in [-1, true, "256", 1.25] {
+      XCTAssertEqual(
+        try route(
+          fixture,
+          values: [
+            "action": "source_options", "world_id": fixture.worldID, "offset": invalid,
+          ]
+        ).statusCode, 400)
+    }
+    XCTAssertEqual(
+      try route(fixture, values: add.merging(["offset": 512]) { _, new in new }).statusCode, 400)
+    let added = try route(fixture, values: add)
+    XCTAssertEqual(added.statusCode, 201)
+    let forkID = try XCTUnwrap(try jsonObject(added)["source_id"] as? String)
+    let reopened = try InventoryStore(
+      url: fixture.layout.inventoryURL, packageDirectory: fixture.layout.packagesDirectoryURL,
+      runtimeRegistry: .installedCLI())
+    let fork = try reopened.resolve(forkID)
+    XCTAssertEqual(fork.worldBinding?.worldID, fixture.worldID)
+    XCTAssertEqual(fork.forkProvenance?.parentInventoryObjectID, beyond)
+  }
+
   func testBackpackSourceIsHiddenAndDirectAddIsRejected() throws {
     let fixture = try fixture()
     defer { try? FileManager.default.removeItem(at: fixture.root) }

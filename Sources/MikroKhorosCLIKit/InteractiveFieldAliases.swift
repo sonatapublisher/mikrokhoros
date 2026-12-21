@@ -258,6 +258,10 @@ public enum InteractiveFieldAliasCatalog {
       aliases("profile name", "Optional human-facing name for this AI profile.")
     case (.agentShell, "action"):
       aliases("world action", "Raw in-world action to execute as the selected agent.")
+    case (.agentShell, "batch-size"):
+      aliases("turns per group", "Commit 1 to 512 lines at once from piped CLI input.")
+    case (.agentShell, "expect-operations"):
+      aliases("starting operation count", "Stop if the world's operation count differs.")
     case (.help, "all"):
       flag(
         "help scope", "Choose whether help includes every command rather than the current scope.",

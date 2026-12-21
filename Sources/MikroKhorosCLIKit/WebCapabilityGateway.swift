@@ -73,6 +73,14 @@ public enum CLIWebCapabilityRegistry {
     var fields = definition.fields
       .filter {
         if definition.kind == .web { return false }
+        if definition.kind == .agentShell && $0.id != "action" && $0.id != "agent-id" {
+          return false
+        }
+        if definition.kind == .agentProfileSet,
+          ["working-directory", "credential-env"].contains($0.id)
+        {
+          return false
+        }
         if definition.kind == .inventorySecretSet,
           ["stdin", "from-env"].contains($0.id)
         {
@@ -319,7 +327,7 @@ public enum CLIWebCapabilityRegistry {
   private static func placement(for kind: CommandKind) -> WebView {
     switch kind {
     case .help: .help
-    case .web, .initialize, .status, .doctor, .configShow, .configPath, .configKeys,
+    case .version, .web, .initialize, .status, .doctor, .configShow, .configPath, .configKeys,
       .configGet, .configSet, .configReset, .configValidate, .adapters:
       .settings
     case .dataReset:
@@ -365,7 +373,7 @@ public enum CLIWebCapabilityRegistry {
     case .help: "Reference"
     case .web: "Host"
     case .initialize, .status: "Setup"
-    case .doctor: "Diagnostics"
+    case .version, .doctor: "Diagnostics"
     case .dataReset: "Data management"
     case .configShow, .configPath, .configKeys, .configGet, .configSet, .configReset,
       .configValidate:
@@ -434,7 +442,7 @@ public enum CLIWebCapabilityRegistry {
       .worldObjectInterface, .worldObjectActionList, .worldObjectActionRun,
       .worldObjectViewList, .worldObjectViewShow, .worldObjectMove:
       .selectedWorld
-    case .help, .web, .initialize, .status, .doctor, .configShow, .configPath,
+    case .help, .version, .web, .initialize, .status, .doctor, .configShow, .configPath,
       .configKeys, .configGet, .configSet, .configReset, .configValidate, .adapters,
       .agentCreate, .agentList, .agentShow, .agentConfigure, .agentProfileSet,
       .agentProfileClear, .inventoryInstall, .inventoryPackageAvailable,
@@ -478,7 +486,7 @@ public enum CLIWebCapabilityRegistry {
 
   private static func isReadOnly(_ kind: CommandKind) -> Bool {
     switch kind {
-    case .help, .web, .status, .doctor, .configShow, .configPath, .configKeys,
+    case .help, .version, .web, .status, .doctor, .configShow, .configPath, .configKeys,
       .configGet, .configValidate, .adapters, .agentList, .agentShow, .libraryList,
       .inventoryPackageAvailable, .inventoryPackageList, .inventoryPackageShow,
       .inventoryFolderList, .inventoryFolderShow, .inventoryList, .inventoryShow,
@@ -1166,7 +1174,12 @@ public final class CLIWebCapabilityGateway: WebCapabilityServing,
     guard catalog.document.worlds.contains(where: { $0.id == candidate }) else {
       throw WebCapabilityError.invalidWorldContext
     }
-    _ = definition
+    // The download transport must reject an unreadable target before any
+    // transcript can be presented as a successful HTTP response. Inspect
+    // this exact document only, independent of sibling experiments.
+    if definition.kind == .worldExport {
+      _ = try readContext.worldRuntime(worldID: candidate)
+    }
     return candidate
   }
 
@@ -1474,7 +1487,7 @@ public final class CLIWebCapabilityGateway: WebCapabilityServing,
       switch error {
       case .productBusy:
         throw WebCapabilityError.productBusy
-      case .notInitialized, .invalidRequiredState, .missingRequiredResource,
+      case .notInitialized, .invalidRequiredState, .migrationRequired, .missingRequiredResource,
         .internalFailure:
         throw WebCapabilityError.unavailable
       }

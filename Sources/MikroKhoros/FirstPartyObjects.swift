@@ -59,6 +59,9 @@ public enum FirstPartyPackageID {
     "org.mikrokhoros.messenger.using.acknowledge"
   public static let messengerCreateThreadOperation =
     "org.mikrokhoros.messenger.using.thread-create"
+  public static let messengerContactsViewOperation =
+    "org.mikrokhoros.messenger.using.view.contacts"
+  /// Decode/dispatch compatibility for the first generic Messenger surface.
   public static let messengerAgentsViewOperation =
     "org.mikrokhoros.messenger.using.view.agents"
   public static let messengerThreadsViewOperation =
@@ -618,12 +621,22 @@ public enum FirstPartyPackageCatalog {
         )
       )
     case FirstPartyPackageID.messenger:
-      let agentField = try messengerAgentField()
+      let contactField = try messengerContactField()
       let threadField = try messengerThreadField()
+      let threadTitleField = try ManagementField(
+        id: "title",
+        label: "Thread title",
+        summary: "A short title for this conversation.",
+        kind: .text,
+        control: .shortText,
+        required: true,
+        minimumCharacters: 1,
+        maximumCharacters: 255
+      )
       let messageField = try ManagementField(
         id: "message",
         label: "Message",
-        summary: "The message to send to the selected agent.",
+        summary: "The message to add to the selected conversation.",
         kind: .text,
         control: .longText,
         required: true,
@@ -651,7 +664,7 @@ public enum FirstPartyPackageCatalog {
       )
       return try ObjectPackageManifest(
         id: id,
-        version: "1.0.0",
+        version: "1.1.0",
         displayName: "Messenger",
         runtime: .nativeSwift,
         installation: installation,
@@ -676,21 +689,34 @@ public enum FirstPartyPackageCatalog {
         management: try ObjectManagementInterface(
           actions: [
             try ManagementAction(
-              id: "send",
-              summary: "Send a message to the selected agent.",
-              inputFields: [agentField, threadField, messageField, priorityField],
+              id: "thread-create",
+              summary: "Create a persistent conversation with the selected contact.",
+              inputFields: [contactField, threadTitleField],
               mutating: true,
               scope: .world,
               action: try DeclarativeAction(kind: .return),
               result: [
-                "message_id": .text, "agent_id": .text, "thread_id": .text,
+                "thread_id": .text, "contact_id": .text, "contact_kind": .text,
+              ],
+              usingOperationID: FirstPartyPackageID.messengerCreateThreadOperation
+            ),
+            try ManagementAction(
+              id: "send",
+              summary: "Send a message in the selected contact conversation.",
+              inputFields: [contactField, threadField, messageField, priorityField],
+              mutating: true,
+              scope: .world,
+              action: try DeclarativeAction(kind: .return),
+              result: [
+                "message_id": .text, "contact_id": .text, "contact_kind": .text,
+                "thread_id": .text,
               ],
               usingOperationID: FirstPartyPackageID.messengerSendOperation
             ),
             try ManagementAction(
               id: "read",
               summary: "Read the selected conversation.",
-              inputFields: [agentField, threadField],
+              inputFields: [contactField, threadField],
               mutating: false,
               scope: .world,
               action: try DeclarativeAction(kind: .return),
@@ -700,7 +726,7 @@ public enum FirstPartyPackageCatalog {
             try ManagementAction(
               id: "acknowledge",
               summary: "Mark one exact message as read.",
-              inputFields: [agentField, messageIDField],
+              inputFields: [contactField, messageIDField],
               mutating: true,
               scope: .world,
               action: try DeclarativeAction(kind: .return),
@@ -709,7 +735,7 @@ public enum FirstPartyPackageCatalog {
             ),
           ],
           views: [
-            try messengerAgentsView(),
+            try messengerContactsView(),
             try messengerThreadsView(),
             try messengerConversationView(),
             try messengerInboxView(),
@@ -717,8 +743,13 @@ public enum FirstPartyPackageCatalog {
           ],
           presentation: try ManagementPresentation(
             regions: [
-              ManagementRegion(id: "agents", role: .context, viewID: "agents"),
-              ManagementRegion(id: "threads", role: .navigation, viewID: "threads"),
+              ManagementRegion(id: "contacts", role: .context, viewID: "contacts"),
+              ManagementRegion(
+                id: "threads",
+                role: .navigation,
+                viewID: "threads",
+                actionID: "thread-create"
+              ),
               ManagementRegion(
                 id: "conversation",
                 role: .detail,
@@ -802,6 +833,200 @@ public enum FirstPartyPackageCatalog {
     )
   }
 
+  /// Exact Messenger contract retained before contact-scoped conversations.
+  /// Existing artifacts remain trusted by their exact bytes while the host
+  /// overlays the current 1.1 Human Using interface at runtime.
+  static func legacyMessengerV1Manifest() throws -> ObjectPackageManifest {
+    let agentField = try ManagementField(
+      id: "agent",
+      label: "Agent",
+      summary: "Choose the exact agent whose Messenger you want to use.",
+      kind: .text,
+      control: .objectSelector,
+      required: true,
+      optionSource: .dynamic
+    )
+    let threadField = try ManagementField(
+      id: "thread",
+      label: "Thread",
+      summary: "Choose a conversation belonging to the selected agent.",
+      kind: .text,
+      control: .autocomplete,
+      required: true,
+      optionSource: .dynamic,
+      completion: try ManagementCompletion(minimumCharacters: 0, maximumSuggestions: 20)
+    )
+    let messageField = try ManagementField(
+      id: "message",
+      label: "Message",
+      summary: "The message to send to the selected agent.",
+      kind: .text,
+      control: .longText,
+      required: true,
+      minimumCharacters: 1,
+      maximumCharacters: MessengerObject.maximumMessageCharacters
+    )
+    let priorityField = try ManagementField(
+      id: "priority",
+      label: "Priority",
+      summary: "Optional broadcast priority for the message.",
+      kind: .choice,
+      control: .select,
+      defaultValue: .string("none"),
+      choices: ["none", "!", "!!", "!!!"]
+    )
+    let messageIDField = try ManagementField(
+      id: "message-id",
+      label: "Message",
+      summary: "The exact message to mark as read.",
+      kind: .text,
+      control: .autocomplete,
+      required: true,
+      optionSource: .dynamic,
+      completion: try ManagementCompletion(minimumCharacters: 0, maximumSuggestions: 20)
+    )
+    let messageSchema = ManagementValueSchema.object([
+      "id": .scalar(.text),
+      "thread": .scalar(.text),
+      "sender": .scalar(.text),
+      "body": .scalar(.text),
+      "read": .scalar(.boolean),
+      "timestamp": .scalar(.text),
+      "priority": .scalar(.text),
+    ])
+    return try ObjectPackageManifest(
+      id: FirstPartyPackageID.messenger,
+      version: "1.0.0",
+      displayName: "Messenger",
+      runtime: .nativeSwift,
+      installation: PackageInstallationPolicy(
+        onInstall: .createInventoryObject,
+        additionalInventoryObjects: .allow
+      ),
+      object: DeclarativeObjectDefinition(
+        type: "messager.object",
+        name: "messenger",
+        summary: "A persistent messenger with agent and human threads.",
+        publicData: ["broadcastable": .bool(true), "preview_limit": .number(255)],
+        invocationAccess: .held,
+        functions: [
+          "threads": try nativeFunction(),
+          "thread_create": try nativeFunction(parameters: ["title"]),
+          "read": try nativeFunction(parameters: ["thread", "index_or_slice"]),
+          "send": try nativeFunction(
+            parameters: ["recipient", "thread", "body", "priority_optional"]
+          ),
+          "unread": try nativeFunction(),
+        ]
+      ),
+      management: try ObjectManagementInterface(
+        actions: [
+          try ManagementAction(
+            id: "send",
+            summary: "Send a message to the selected agent.",
+            inputFields: [agentField, threadField, messageField, priorityField],
+            mutating: true,
+            scope: .world,
+            action: try DeclarativeAction(kind: .return),
+            result: ["message_id": .text, "agent_id": .text, "thread_id": .text],
+            usingOperationID: FirstPartyPackageID.messengerSendOperation
+          ),
+          try ManagementAction(
+            id: "read",
+            summary: "Read the selected conversation.",
+            inputFields: [agentField, threadField],
+            mutating: false,
+            scope: .world,
+            action: try DeclarativeAction(kind: .return),
+            result: ["messages": .text],
+            usingOperationID: FirstPartyPackageID.messengerReadOperation
+          ),
+          try ManagementAction(
+            id: "acknowledge",
+            summary: "Mark one exact message as read.",
+            inputFields: [agentField, messageIDField],
+            mutating: true,
+            scope: .world,
+            action: try DeclarativeAction(kind: .return),
+            result: ["acknowledged": .boolean, "message_id": .text],
+            usingOperationID: FirstPartyPackageID.messengerAcknowledgeOperation
+          ),
+        ],
+        views: [
+          try ManagementView(
+            id: "agents",
+            summary: "Agents available to contact through their exact Messenger object.",
+            source: "state",
+            scope: .world,
+            result: ["agents": .text],
+            resultSchema: .array(
+              .object(["id": .scalar(.text), "name": .scalar(.text)])
+            )
+          ),
+          try ManagementView(
+            id: "threads",
+            summary: "Conversations for the selected agent.",
+            source: "state",
+            scope: .world,
+            result: ["threads": .text],
+            resultSchema: .array(
+              .object([
+                "id": .scalar(.text), "title": .scalar(.text),
+                "unread": .scalar(.integer),
+              ])
+            )
+          ),
+          try ManagementView(
+            id: "conversation",
+            summary: "Messages in the selected agent conversation.",
+            source: "state",
+            scope: .world,
+            result: ["messages": .text],
+            resultSchema: .array(messageSchema)
+          ),
+          try ManagementView(
+            id: "inbox",
+            summary: "All messages received by the selected agent.",
+            source: "state",
+            scope: .world,
+            result: ["messages": .text],
+            resultSchema: .array(messageSchema)
+          ),
+          try ManagementView(
+            id: "unread",
+            summary: "Unread messages awaiting the selected agent's attention.",
+            source: "state",
+            scope: .world,
+            result: ["messages": .text],
+            resultSchema: .array(messageSchema)
+          ),
+        ],
+        presentation: try ManagementPresentation(
+          regions: [
+            ManagementRegion(id: "agents", role: .context, viewID: "agents"),
+            ManagementRegion(id: "threads", role: .navigation, viewID: "threads"),
+            ManagementRegion(
+              id: "conversation",
+              role: .detail,
+              viewID: "conversation",
+              actionID: "send"
+            ),
+          ]
+        )
+      )
+    )
+  }
+
+  static func legacyMessengerV1Data() throws -> Data {
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+    return try encoder.encode(legacyMessengerV1Manifest())
+  }
+
+  static func legacyMessengerV1ContentHash() throws -> String {
+    SHA256Digest.hex(try legacyMessengerV1Data())
+  }
+
   private static func marketplaceSourceField() throws -> ManagementField {
     try ManagementField(
       id: "source-object",
@@ -882,11 +1107,11 @@ public enum FirstPartyPackageCatalog {
     ]
   }
 
-  private static func messengerAgentField() throws -> ManagementField {
+  private static func messengerContactField() throws -> ManagementField {
     try ManagementField(
-      id: "agent",
-      label: "Agent",
-      summary: "Choose the exact agent whose Messenger you want to use.",
+      id: "contact",
+      label: "Contact",
+      summary: "Choose the exact Agent or World Object to contact.",
       kind: .text,
       control: .objectSelector,
       required: true,
@@ -898,7 +1123,7 @@ public enum FirstPartyPackageCatalog {
     try ManagementField(
       id: "thread",
       label: "Thread",
-      summary: "Choose a conversation belonging to the selected agent.",
+      summary: "Choose a persistent conversation with the selected contact.",
       kind: .text,
       control: .autocomplete,
       required: true,
@@ -919,17 +1144,18 @@ public enum FirstPartyPackageCatalog {
     ])
   }
 
-  private static func messengerAgentsView() throws -> ManagementView {
+  private static func messengerContactsView() throws -> ManagementView {
     try ManagementView(
-      id: "agents",
-      summary: "Agents available to contact through their exact Messenger object.",
+      id: "contacts",
+      summary: "Exact Agents and World Objects available to contact.",
       source: "state",
       scope: .world,
-      result: ["agents": .text],
+      result: ["contacts": .text],
       resultSchema: .array(
         .object([
           "id": .scalar(.text),
           "name": .scalar(.text),
+          "kind": .scalar(.text),
         ])
       )
     )
@@ -938,7 +1164,7 @@ public enum FirstPartyPackageCatalog {
   private static func messengerThreadsView() throws -> ManagementView {
     try ManagementView(
       id: "threads",
-      summary: "Conversations for the selected agent.",
+      summary: "Persistent conversations for the selected contact.",
       source: "state",
       scope: .world,
       result: ["threads": .text],
@@ -955,7 +1181,7 @@ public enum FirstPartyPackageCatalog {
   private static func messengerConversationView() throws -> ManagementView {
     try ManagementView(
       id: "conversation",
-      summary: "Messages in the selected agent conversation.",
+      summary: "Messages in the selected contact conversation.",
       source: "state",
       scope: .world,
       result: ["messages": .text],
@@ -1123,8 +1349,14 @@ public struct FirstPartyObjectRuntimeAdapter: ObjectRuntimeAdapter {
         try encoder.encode(FirstPartyPackageCatalog.legacyMarketplaceV1Manifest())
       )
     }
+    if manifest.id == FirstPartyPackageID.messenger {
+      trustedContracts.append(
+        try encoder.encode(FirstPartyPackageCatalog.legacyMessengerV1Manifest())
+      )
+    }
     guard packageIDs.contains(manifest.id), manifest.runtime == .nativeSwift,
       trustedContracts.contains(received)
+        || PublishedFacility.matches(manifest: manifest, contract: received)
     else {
       throw MikroKhorosError.runtime(
         "object_package.adapter_mismatch",
@@ -1676,13 +1908,21 @@ public struct FirstPartyObjectRuntimeAdapter: ObjectRuntimeAdapter {
     }
     let operationID: String
     switch action.id {
+    case "thread-create":
+      guard inputs.count == 2, !inputs[0].isEmpty, !inputs[1].isEmpty else {
+        throw MikroKhorosError.runtime(
+          "object.management_input_invalid",
+          "thread-create requires a contact and title"
+        )
+      }
+      operationID = FirstPartyPackageID.messengerCreateThreadOperation
     case "send":
       guard inputs.count == 4, !inputs[0].isEmpty, !inputs[1].isEmpty,
         !inputs[2].isEmpty
       else {
         throw MikroKhorosError.runtime(
           "object.management_input_invalid",
-          "send requires an agent, thread, and message"
+          "send requires a contact, thread, and message"
         )
       }
       operationID = FirstPartyPackageID.messengerSendOperation
@@ -1690,7 +1930,7 @@ public struct FirstPartyObjectRuntimeAdapter: ObjectRuntimeAdapter {
       guard inputs.count == 2, !inputs[0].isEmpty, !inputs[1].isEmpty else {
         throw MikroKhorosError.runtime(
           "object.management_input_invalid",
-          "read requires an agent and thread"
+          "read requires a contact and thread"
         )
       }
       operationID = FirstPartyPackageID.messengerReadOperation
@@ -1698,7 +1938,7 @@ public struct FirstPartyObjectRuntimeAdapter: ObjectRuntimeAdapter {
       guard inputs.count == 2, !inputs[0].isEmpty, !inputs[1].isEmpty else {
         throw MikroKhorosError.runtime(
           "object.management_input_invalid",
-          "acknowledge requires an agent and exact message"
+          "acknowledge requires a contact and exact message"
         )
       }
       operationID = FirstPartyPackageID.messengerAcknowledgeOperation
@@ -1710,9 +1950,10 @@ public struct FirstPartyObjectRuntimeAdapter: ObjectRuntimeAdapter {
     }
     let keys: [String]
     switch action.id {
-    case "send": keys = ["agent", "thread", "message", "priority"]
-    case "read": keys = ["agent", "thread"]
-    case "acknowledge": keys = ["agent", "message-id"]
+    case "thread-create": keys = ["contact", "title"]
+    case "send": keys = ["contact", "thread", "message", "priority"]
+    case "read": keys = ["contact", "thread"]
+    case "acknowledge": keys = ["contact", "message-id"]
     default: keys = []
     }
     let values = Dictionary(
@@ -1745,6 +1986,7 @@ public struct FirstPartyObjectRuntimeAdapter: ObjectRuntimeAdapter {
     }
     let operationID: String
     switch view.id {
+    case "contacts": operationID = FirstPartyPackageID.messengerContactsViewOperation
     case "agents": operationID = FirstPartyPackageID.messengerAgentsViewOperation
     case "threads": operationID = FirstPartyPackageID.messengerThreadsViewOperation
     case "conversation":

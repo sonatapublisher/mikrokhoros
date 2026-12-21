@@ -197,4 +197,42 @@ final class AgentEquipmentLineageTests: XCTestCase {
       XCTAssertTrue(String(describing: error).contains("trusted source projection"))
     }
   }
+
+  func testSchemaNineAcceptsOnlyTheExactLegacyMessengerEquipmentArtifact() throws {
+    let runtime = try testWorldRuntime()
+    _ = try runtime.createAgent(name: "legacy-messenger-agent")
+    var encoded = try XCTUnwrap(
+      JSONSerialization.jsonObject(with: encode(runtime.document)) as? [String: Any]
+    )
+    var agents = try XCTUnwrap(encoded["agents"] as? [[String: Any]])
+    var equipment = try XCTUnwrap(agents[0]["equipmentLineage"] as? [String: Any])
+    var messenger = try XCTUnwrap(equipment["messenger"] as? [String: Any])
+    messenger["packageVersion"] = "1.0.0"
+    messenger["packageHash"] = try FirstPartyPackageCatalog.legacyMessengerV1ContentHash()
+    equipment["messenger"] = messenger
+    agents[0]["equipmentLineage"] = equipment
+    encoded["agents"] = agents
+
+    let exactLegacy = try JSONSerialization.data(
+      withJSONObject: encoded,
+      options: [.sortedKeys]
+    )
+    let decoded = try decode(exactLegacy)
+    XCTAssertEqual(
+      decoded.agents.first?.equipmentLineage?.messenger.packageVersion,
+      "1.0.0"
+    )
+
+    messenger["packageHash"] = String(repeating: "f", count: 64)
+    equipment["messenger"] = messenger
+    agents[0]["equipmentLineage"] = equipment
+    encoded["agents"] = agents
+    let forged = try JSONSerialization.data(
+      withJSONObject: encoded,
+      options: [.sortedKeys]
+    )
+    XCTAssertThrowsError(try decode(forged)) { error in
+      XCTAssertTrue(String(describing: error).contains("trusted source projection"))
+    }
+  }
 }

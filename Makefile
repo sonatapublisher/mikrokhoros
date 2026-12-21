@@ -25,7 +25,7 @@ PUBLIC_BUILD_ARGS = $(foreach output,$(PUBLIC_BUILD_OUTPUTS),--build-output $(ou
 
 .DEFAULT_GOAL := build
 
-.PHONY: build release test test-cli test-terminal test-web-process test-web-browser test-install docs check-docs format lint update-licenses check-licenses check-public check-public-release test-public test-secrets preflight check install uninstall pre-commit
+.PHONY: build release test test-cli test-terminal test-web-process test-web-browser test-install docs check-docs check-dependencies format lint update-licenses check-licenses check-public check-public-release test-public test-secrets preflight check install uninstall pre-commit
 
 build:
 	$(SWIFT_WARNING_ENV) $(SWIFT) build $(SWIFT_FLAGS)
@@ -61,6 +61,9 @@ test-install:
 docs:
 	$(SWIFT_WARNING_ENV) SWIFT_BUILD_FLAGS="$(SWIFT_FLAGS)" ./scripts/generate-cli-reference.sh
 
+check-dependencies:
+	$(SWIFT) package dump-package | python3 ./scripts/check-dependencies.py
+
 check-docs:
 	$(SWIFT_WARNING_ENV) SWIFT_BUILD_FLAGS="$(SWIFT_FLAGS)" ./scripts/generate-cli-reference.sh --check
 
@@ -88,7 +91,7 @@ test-public:
 test-secrets:
 	python3 ./scripts/test-secret-allowlist.py
 
-preflight: lint check-licenses check-docs check-public test-public test-secrets
+preflight: lint check-licenses check-dependencies check-docs check-public test-public test-secrets
 
 check: preflight test test-cli test-terminal test-install release test-web-process test-web-browser
 

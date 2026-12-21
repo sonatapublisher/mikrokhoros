@@ -414,8 +414,8 @@ if ($manifestLines -notcontains '# mikrokhoros-install-manifest-v1' -or
   throw 'Windows installer produced an incomplete ownership manifest'
 }
 $installedBundles = @(Get-ChildItem -LiteralPath $installedDirectory -Filter '*.bundle' -Directory)
-if ($installedBundles.Count -eq 0) {
-  throw 'Windows installer did not install Web resource bundles'
+if ($installedBundles.Count -eq 0 -or $installedBundles.Name -cnotcontains 'MikroKhoros_MikroKhorosWeb.bundle') {
+  throw 'Windows installer did not install the portable mikrokhoros Web bundle'
 }
 foreach ($bundle in $installedBundles) {
   if ($manifestLines -notcontains "bundle $($bundle.Name)") {

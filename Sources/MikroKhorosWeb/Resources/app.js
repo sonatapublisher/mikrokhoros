@@ -1,3 +1,8 @@
+import {
+  cancelCatalogRequests, catalogURL, normalizedDomainSnapshot, profileFields, startCatalogRequest,
+  validChoicePage,
+} from "./catalog.js";
+
 const ID_PATTERN = /^[0-9a-f]{32}$/;
 const PREFERENCES_KEY = "mikrokhoros.web.preferences.v1";
 const WEB_RETRY_DELAYS_MS = Object.freeze([100, 400, 1000]);
@@ -28,11 +33,11 @@ const DOMAIN_VIEW_KEYS = Object.freeze([
   "settings",
 ]);
 const WEB_VIEW_META = {
-  world: { label: "World", icon: "globe", description: "Explore the selected world and its active objects." },
-  agentManager: { label: "Agent Manager", icon: "user-plus", description: "Create, inspect, and place agent identities." },
-  inventory: { label: "Inventory", icon: "archive", description: "Browse object sources available for configuration and Worlds." },
-  templates: { label: "Templates", icon: "file-text", description: "Use built-in and personal templates when creating Worlds." },
-  settings: { label: "Settings", icon: "gear-six", description: "Inspect mikrokhoros Web status and supported behavior." },
+  world: { label: "World", icon: "globe", description: "Inspect agents and objects in the selected world." },
+  agentManager: { label: "Agent Manager", icon: "user-plus", description: "Create agents, edit their profiles and assign them to worlds." },
+  inventory: { label: "Inventory", icon: "archive", description: "Configure object sources and install copies in your worlds." },
+  templates: { label: "Templates", icon: "file-text", description: "Inspect a starting layout before creating or updating a world." },
+  settings: { label: "Settings", icon: "gear-six", description: "Check the local host, agent defaults and runtime limits." },
 };
 const MAX_PINS_PER_WORLD = 12;
 const FOLLOW_INTERVAL_MS = 1800;
@@ -43,7 +48,7 @@ const MAX_ZOOM = 1.9;
 const MAX_CAMERA_COORDINATE = 1_000_000;
 const CONSOLE_MIN_HEIGHT = 140;
 const CONSOLE_MAX_HEIGHT = 520;
-const CONSOLE_DEFAULT_HEIGHT = 220;
+const CONSOLE_DEFAULT_HEIGHT = 140;
 const SIDEBAR_MIN_WIDTH = 208;
 const SIDEBAR_DEFAULT_WIDTH = 240;
 const SIDEBAR_MAX_WIDTH = 352;
@@ -94,9 +99,18 @@ const OBJECT_ROLE_SUBTITLES = Object.freeze({
 
 const elements = {
   appShell: document.querySelector("#appShell"),
+  sidebar: document.querySelector(".sidebar"),
   worldMain: document.querySelector("#worldMain"),
   sidebarToggle: document.querySelector("#sidebarToggle"),
+  sidebarBackdrop: document.querySelector("#sidebarBackdrop"),
   sidebarResizeHandle: document.querySelector("#sidebarResizeHandle"),
+  primaryNavigation: document.querySelector("#primaryNavigation"),
+  hostState: document.querySelector("#hostState"),
+  spaceTitle: document.querySelector("#spaceTitle"),
+  spaceObjects: document.querySelector("#spaceObjects"),
+  mapSummary: document.querySelector("#mapSummary"),
+  mapCoordinate: document.querySelector("#mapCoordinate"),
+  mapActions: document.querySelectorAll("[data-map-action]"),
   appViewTrigger: document.querySelector("#appViewTrigger"),
   appViewMenu: document.querySelector("#appViewMenu"),
   worldTrigger: document.querySelector("#worldTrigger"),
@@ -111,8 +125,6 @@ const elements = {
   agentsEmpty: document.querySelector("#agentsEmpty"),
   inventoryShortcut: document.querySelector("#inventoryShortcut"),
   inventoryCount: document.querySelector("#inventoryCount"),
-  worldObjectIndexButton: document.querySelector("#worldObjectIndexButton"),
-  worldObjectIndexCount: document.querySelector("#worldObjectIndexCount"),
   pinnedObjects: document.querySelector("#pinnedObjects"),
   settingsButton: document.querySelector("#settingsButton"),
   helpButton: document.querySelector("#helpButton"),
@@ -263,7 +275,7 @@ const state = {
   cameraX: 0,
   cameraY: 0,
   zoom: 1,
-  labels: false,
+  labels: true,
   following: false,
   followedAgentID: null,
   followGeneration: 0,
@@ -280,7 +292,6 @@ const state = {
   loadingSequence: 0,
   inspectorReturnFocus: null,
   toastTimer: null,
-  zoomTimer: null,
   productDataResetTimer: null,
   productDataResetSequence: 0,
   // The host-issued reset token exists only while the second confirmation is
@@ -313,7 +324,9 @@ const state = {
   agentAddLoading: false,
   agentAddWorldID: null,
   agentAddOptions: [],
-  selectedAgentID: null,
+  agentAddSelection: null,
+  agentAddPage: null,
+  agentAddRequest: null,
   agentAddAutoAdapt: false,
   consoleTab: "output",
   consoleMinimized: false,
@@ -327,6 +340,13 @@ const state = {
   consoleContextFrozen: false,
   consoleContextWorldID: null,
   consoleContextContainerID: null,
+  // Agent and Object context panes keep their own follow/keep state.  The
+  // pointer location is shared as an input, but changing tabs never silently
+  // changes the other pane's selected detail.
+  consoleContexts: {
+    agent: { hover: null, liveCoordinate: null, lastCoordinate: null, frozen: false },
+    object: { hover: null, liveCoordinate: null, lastCoordinate: null, frozen: false },
+  },
   consoleSuggestions: [],
   consoleSuggestionIndex: -1,
   consoleCompletionSequence: 0,
@@ -370,15 +390,29 @@ function node(tag, className, text) {
   return value;
 }
 
-function installGlassSurfaces() {
-  for (const control of document.querySelectorAll(".glass-control")) {
-    if (control.querySelector(":scope > .genie-glass-wrapper")) continue;
-    for (const direction of ["top-left", "bottom-right"]) {
-      const wrapper = node("span", `genie-glass-wrapper is-${direction}`);
-      wrapper.setAttribute("aria-hidden", "true");
-      wrapper.append(node("span", "genie-glass-border"));
-      control.append(wrapper);
-    }
+function setupPrimaryNavigation() {
+  for (const view of PRIMARY_WEB_VIEWS) {
+    const meta = WEB_VIEW_META[view];
+    const link = node("button", "primary-view");
+    link.type = "button";
+    link.dataset.view = view;
+    link.append(icon(meta.icon, "control-icon"), node("span", "", meta.label));
+    link.setAttribute("aria-current", state.webView === view ? "page" : "false");
+    link.addEventListener("click", () => {
+      if (state.webView !== view) switchWebView(view);
+    });
+    elements.primaryNavigation.append(link);
+
+    const option = node("button", "menu-row");
+    option.type = "button";
+    option.dataset.appView = view;
+    option.setAttribute("role", "menuitemradio");
+    option.setAttribute("aria-checked", state.webView === view ? "true" : "false");
+    option.classList.toggle("is-selected", state.webView === view);
+    const check = icon("check", "menu-check");
+    check.hidden = state.webView !== view;
+    option.append(icon(meta.icon, "menu-icon"), node("span", "", meta.label), check);
+    elements.appViewMenu.append(option);
   }
 }
 
@@ -707,21 +741,12 @@ function consoleMaximumHeight() {
   );
 }
 
-function consoleOcclusionHeight() {
-  return state.consoleMinimized ? 64 : state.consoleHeight + 68;
-}
-
-function updateConsoleOcclusion() {
-  elements.appShell.style.setProperty("--console-occlusion", `${consoleOcclusionHeight()}px`);
-}
-
 function setConsoleHeight(value) {
   const next = Math.round(Math.max(CONSOLE_MIN_HEIGHT, Math.min(consoleMaximumHeight(), value)));
   state.consoleHeight = next;
   elements.worldConsoleDock.style.setProperty("--console-panel-height", `${next}px`);
   elements.consoleResizeHandle.setAttribute("aria-valuemax", String(consoleMaximumHeight()));
   elements.consoleResizeHandle.setAttribute("aria-valuenow", String(next));
-  updateConsoleOcclusion();
 }
 
 function isSidebarCollapsed() {
@@ -730,13 +755,34 @@ function isSidebarCollapsed() {
 
 function setSidebarCollapsed(collapsed) {
   elements.appShell.dataset.sidebar = collapsed ? "collapsed" : "expanded";
-  elements.sidebarToggle.setAttribute("aria-pressed", collapsed ? "true" : "false");
+  elements.sidebarToggle.setAttribute("aria-expanded", collapsed ? "false" : "true");
   elements.sidebarToggle.setAttribute("aria-label", collapsed ? "Expand sidebar" : "Collapse sidebar");
+  updateMobileSidebarSurface();
   updateSidebarResizeHandle();
 }
 
 function isCompactSidebarViewport() {
   return window.matchMedia("(max-width: 760px)").matches;
+}
+
+// Only explicit navigation should dismiss the drawer. Background refreshes
+// and closing a detail dialog must leave the person's place in the list intact.
+function revealMapFromSidebar() {
+  if (!isCompactSidebarViewport() || isSidebarCollapsed()) return false;
+  setSidebarCollapsed(true);
+  elements.worldViewport.focus({ preventScroll: true });
+  return true;
+}
+
+function updateMobileSidebarSurface() {
+  const backdrop = elements.sidebarBackdrop;
+  if (!backdrop) return;
+  const open = isCompactSidebarViewport() && !isSidebarCollapsed();
+  backdrop.hidden = !open;
+  backdrop.setAttribute("aria-hidden", open ? "false" : "true");
+  backdrop.dataset.open = open ? "true" : "false";
+  elements.worldMain.inert = open;
+  elements.workspaceMain.inert = open;
 }
 
 function sidebarMaximumWidth() {
@@ -836,7 +882,6 @@ function setConsoleMinimized(minimized) {
     "aria-label",
     state.consoleMinimized ? "Show command information" : "Minimize command information",
   );
-  updateConsoleOcclusion();
 }
 
 function selectConsoleTab(name, { focus = false } = {}) {
@@ -1170,10 +1215,30 @@ function consoleContextHeading(entity, subtitle) {
   return heading;
 }
 
+function consoleContextFor(tab = state.consoleTab) {
+  if (!state.consoleContexts || typeof state.consoleContexts !== "object") {
+    state.consoleContexts = {
+      agent: { hover: null, liveCoordinate: null, lastCoordinate: null, frozen: false },
+      object: { hover: null, liveCoordinate: null, lastCoordinate: null, frozen: false },
+    };
+  }
+  if (!state.consoleContexts[tab]) {
+    state.consoleContexts[tab] = { hover: null, liveCoordinate: null, lastCoordinate: null, frozen: false };
+  }
+  return state.consoleContexts[tab];
+}
+
+function consoleContextCoordinate(tab = state.consoleTab) {
+  const context = consoleContextFor(tab);
+  // The pointer leaves the map to select a tab. Keep its last cell until
+  // another one is inspected or the World / container context changes.
+  return context.hover?.coordinate || context.lastCoordinate || null;
+}
+
 function renderConsoleAgentContext() {
   const content = elements.consoleAgentContent;
   content.replaceChildren();
-  const coordinate = state.consoleHover?.coordinate;
+  const coordinate = consoleContextCoordinate("agent");
   if (!coordinate) {
     content.append(node("p", "console-empty-state", "Point to a World cell to inspect its agents."));
     return;
@@ -1203,7 +1268,7 @@ function renderConsoleAgentContext() {
 function renderConsoleObjectContext() {
   const content = elements.consoleObjectContent;
   content.replaceChildren();
-  const coordinate = state.consoleHover?.coordinate;
+  const coordinate = consoleContextCoordinate("object");
   if (!coordinate) {
     content.append(node("p", "console-empty-state", "Point to a World cell to inspect its object."));
     return;
@@ -1231,30 +1296,44 @@ function renderConsoleContext() {
 }
 
 function setConsoleHover(coordinate) {
-  state.consoleLiveCoordinate = coordinate ? { ...coordinate } : null;
-  if (state.consoleLiveCoordinate) state.consoleLastCoordinate = { ...state.consoleLiveCoordinate };
-  if (state.consoleContextFrozen) return;
-  state.consoleHover = state.consoleLiveCoordinate
-    ? { coordinate: { ...state.consoleLiveCoordinate } }
-    : null;
+  const next = coordinate ? { ...coordinate } : null;
+  renderMapCoordinate(next || state.keyboardCell);
+  for (const tab of ["agent", "object"]) {
+    const context = consoleContextFor(tab);
+    context.liveCoordinate = next ? { ...next } : null;
+    if (context.liveCoordinate) context.lastCoordinate = { ...context.liveCoordinate };
+    if (!context.frozen) {
+      context.hover = context.liveCoordinate
+        ? { coordinate: { ...context.liveCoordinate } }
+        : null;
+    }
+  }
+  // Keep the legacy aliases synchronized for older code paths while all
+  // rendering and interaction decisions use the per-tab records above.
+  const active = consoleContextFor();
+  state.consoleLiveCoordinate = active.liveCoordinate ? { ...active.liveCoordinate } : null;
+  state.consoleLastCoordinate = active.lastCoordinate ? { ...active.lastCoordinate } : null;
+  state.consoleHover = active.hover ? { coordinate: { ...active.hover.coordinate } } : null;
+  state.consoleContextFrozen = active.frozen;
   renderConsoleContext();
 }
 
 function renderConsoleContextMode() {
-  const coordinate = state.consoleHover?.coordinate;
   const modeControls = [
-    [elements.consoleAgentContextMode, elements.consoleAgentContextModeLabel, elements.consoleAgentKeptCoordinate],
-    [elements.consoleObjectContextMode, elements.consoleObjectContextModeLabel, elements.consoleObjectKeptCoordinate],
+    ["agent", elements.consoleAgentContextMode, elements.consoleAgentContextModeLabel, elements.consoleAgentKeptCoordinate],
+    ["object", elements.consoleObjectContextMode, elements.consoleObjectContextModeLabel, elements.consoleObjectKeptCoordinate],
   ];
-  for (const [control, label, keptCoordinate] of modeControls) {
-    control.classList.toggle("is-kept", state.consoleContextFrozen);
-    control.setAttribute("aria-pressed", state.consoleContextFrozen ? "true" : "false");
-    label.textContent = state.consoleContextFrozen ? "to follow hover" : "to keep detail";
-    keptCoordinate.hidden = !state.consoleContextFrozen || !coordinate;
+  for (const [tab, control, label, keptCoordinate] of modeControls) {
+    const context = consoleContextFor(tab);
+    const coordinate = context.hover?.coordinate;
+    control.classList.toggle("is-kept", context.frozen);
+    control.setAttribute("aria-pressed", context.frozen ? "true" : "false");
+    label.textContent = context.frozen ? "to follow hover" : "to keep detail";
+    keptCoordinate.hidden = !context.frozen || !coordinate;
     keptCoordinate.textContent = coordinate ? `(${coordinate.x},${coordinate.y})` : "";
     control.setAttribute(
       "aria-label",
-      state.consoleContextFrozen && coordinate
+      context.frozen && coordinate
         ? `Press C to follow hover. Detail kept at (${coordinate.x},${coordinate.y}).`
         : "Press C to keep the current detail.",
     );
@@ -1262,6 +1341,13 @@ function renderConsoleContextMode() {
 }
 
 function clearConsoleContext() {
+  for (const tab of ["agent", "object"]) {
+    const context = consoleContextFor(tab);
+    context.liveCoordinate = null;
+    context.lastCoordinate = null;
+    context.hover = null;
+    context.frozen = false;
+  }
   state.consoleLiveCoordinate = null;
   state.consoleLastCoordinate = null;
   state.consoleHover = null;
@@ -1271,23 +1357,26 @@ function clearConsoleContext() {
 
 function toggleConsoleContextFreeze() {
   if (state.consoleTab !== "agent" && state.consoleTab !== "object") return;
+  const context = consoleContextFor(state.consoleTab);
   const label = state.consoleTab === "agent" ? "Agent" : "Object";
-  if (state.consoleContextFrozen) {
-    state.consoleContextFrozen = false;
-    state.consoleHover = state.consoleLiveCoordinate
-      ? { coordinate: { ...state.consoleLiveCoordinate } }
+  if (context.frozen) {
+    context.frozen = false;
+    context.hover = context.liveCoordinate
+      ? { coordinate: { ...context.liveCoordinate } }
       : null;
+    state.consoleContextFrozen = false;
     renderConsoleContext();
     announce(`${label} detail now follows World cells.`);
     return;
   }
-  const coordinate = state.consoleHover?.coordinate || state.consoleLastCoordinate;
+  const coordinate = context.hover?.coordinate || context.lastCoordinate;
   if (!coordinate) {
     showToast("Point to a World cell before keeping its detail.");
     announce("Point to a World cell before keeping its detail.");
     return;
   }
-  state.consoleHover = { coordinate: { ...coordinate } };
+  context.hover = { coordinate: { ...coordinate } };
+  context.frozen = true;
   state.consoleContextFrozen = true;
   renderConsoleContext();
   announce(`${label} detail kept at (${coordinate.x},${coordinate.y}).`);
@@ -1299,10 +1388,7 @@ function reconcileConsoleContext(previousSnapshot, nextSnapshot) {
   const nextWorld = nextSnapshot?.selectedWorldID;
   const nextContainer = nextSnapshot?.container?.id;
   if (previousWorld !== nextWorld || previousContainer !== nextContainer) {
-    state.consoleLiveCoordinate = null;
-    state.consoleLastCoordinate = null;
-    state.consoleHover = null;
-    state.consoleContextFrozen = false;
+    clearConsoleContext();
   }
   state.consoleContextWorldID = nextWorld || null;
   state.consoleContextContainerID = nextContainer || null;
@@ -1323,7 +1409,7 @@ function setStatus(title, description, symbol = "circle-notch", { requestID = nu
   elements.worldStatus.querySelector(".world-status-actions")?.remove();
   heading.textContent = title;
   paragraph.textContent = description;
-  image.src = `/icons/phosphor/${symbol}.svg`;
+  image.src = `/icons/phosphor/${WEB_ICON_ALIAS[symbol] || symbol}.svg`;
   elements.worldStatus.hidden = false;
   const safeRequestID = boundedRequestID(requestID);
   if (!retry && !safeRequestID) return;
@@ -1408,7 +1494,6 @@ function purgeWebSensitiveState() {
   window.clearTimeout(state.emptyCellDismissalClearTimer);
   window.clearTimeout(state.suppressClearTimer);
   window.clearTimeout(state.toastTimer);
-  window.clearTimeout(state.zoomTimer);
   window.clearInterval(state.productDataResetTimer);
   window.clearInterval(state.inventoryScopeMoveTimer);
   window.clearInterval(state.worldCellMutationTimer);
@@ -1417,7 +1502,6 @@ function purgeWebSensitiveState() {
   state.emptyCellDismissalClearTimer = null;
   state.suppressClearTimer = null;
   state.toastTimer = null;
-  state.zoomTimer = null;
   state.productDataResetTimer = null;
   cancelProductDataResetChallenge();
   state.productDataResetToken = null;
@@ -1450,8 +1534,7 @@ function purgeWebSensitiveState() {
   state.agentAddInFlight = false;
   state.agentAddLoading = false;
   state.agentAddWorldID = null;
-  state.agentAddOptions = [];
-  state.selectedAgentID = null;
+  clearAgentChoices();
   state.agentAddAutoAdapt = false;
 
   state.snapshot = null;
@@ -1482,9 +1565,14 @@ function purgeWebSensitiveState() {
   state.consoleSuggestionIndex = -1;
   state.consoleLiveCoordinate = null;
   state.consoleLastCoordinate = null;
+  state.consoleHover = null;
   state.consoleContextWorldID = null;
   state.consoleContextContainerID = null;
   state.consoleContextFrozen = false;
+  state.consoleContexts = {
+    agent: { hover: null, liveCoordinate: null, lastCoordinate: null, frozen: false },
+    object: { hover: null, liveCoordinate: null, lastCoordinate: null, frozen: false },
+  };
   state.controllerTranscript = [];
   state.selectedOperationID = null;
   state.actionWorldLock = null;
@@ -1524,6 +1612,7 @@ function purgeWebSensitiveState() {
   elements.notificationCue.hidden = true;
   elements.reportCount.textContent = "0";
   elements.structuralPath.textContent = "world";
+  renderSpaceOverview(null);
   elements.worldTriggerLabel.textContent = "Create a world";
   elements.worldTrigger.title = "Create a world";
   elements.workspaceContent.replaceChildren();
@@ -1602,6 +1691,12 @@ function renderGlobalWebState() {
   const target = elements.globalWebState;
   if (!target) return;
   const copy = webLifecycleCopy();
+  const starting = state.webLifecycle === WEB_LIFECYCLE_STATES.bootstrapping;
+  for (const link of elements.primaryNavigation.children) link.disabled = starting;
+  elements.appViewTrigger.disabled = starting;
+  elements.settingsButton.disabled = starting;
+  elements.hostState.dataset.lifecycle = state.webLifecycle;
+  elements.hostState.textContent = copy ? "Offline" : webActionsAllowed() ? "Local host" : "Connecting";
   target.replaceChildren();
   target.hidden = !copy;
   target.classList.toggle("is-error", Boolean(copy));
@@ -1875,6 +1970,7 @@ async function requestInventoryScopeMove(action, { objectID = null, to = null, t
 /// transaction into several mutations.
 async function requestWorldCellMutation(action, {
   worldID = null,
+  offset = 0,
   sourceID = null,
   objectID = null,
   x = null,
@@ -1885,6 +1981,7 @@ async function requestWorldCellMutation(action, {
   const generation = state.webLifecycleGeneration;
   const body = {
     action,
+    ...(action === "source_options" && offset > 0 ? { offset } : {}),
     ...(typeof worldID === "string" && worldID ? { world_id: worldID } : {}),
     ...(typeof sourceID === "string" && sourceID ? { source_id: sourceID } : {}),
     ...(typeof objectID === "string" && objectID ? { object_id: objectID } : {}),
@@ -1999,8 +2096,8 @@ async function requestWorldCommand(endpoint, source) {
 async function requestWorldCreation(name, templateSelection = "default-khoros") {
   requireWebAction();
   const generation = state.webLifecycleGeneration;
-  const selected = findWorldCreateTemplate(templateSelection)
-    || findWorldCreateTemplate("default-khoros");
+  const selected = findWorldCreateTemplate(templateSelection);
+  if (!selected) throw new Error("Choose an available World template.");
   const body = { name };
   if (selected?.kind === "empty") {
     body.templateID = null;
@@ -2071,20 +2168,20 @@ function isAgentDisplayName(value) {
   );
 }
 
-async function requestWorldAgentOptions(worldID) {
+async function requestWorldAgentOptions(worldID, offset, signal) {
   const generation = state.webLifecycleGeneration;
-  const result = await requestJSON(`/api/v1/world-agents?world=${encodeURIComponent(worldID)}`, { generation });
+  const suffix = offset ? `&offset=${offset}` : "";
+  const result = await requestJSON(`/api/v1/world-agents?world=${encodeURIComponent(worldID)}${suffix}`, { generation, signal });
   requireWebGeneration(generation);
   const keys = result && typeof result === "object" && !Array.isArray(result)
     ? Object.keys(result).sort()
     : [];
   const validStates = new Set(["available", "present", "assignedElsewhere"]);
   if (
-    keys.length !== 2
-    || keys[0] !== "agents"
-    || keys[1] !== "worldID"
+    !["agents,worldID", "agents,page,worldID"].includes(keys.join(","))
     || result.worldID !== worldID
     || !Array.isArray(result.agents)
+    || !validChoicePage(result.page, result.agents.length, offset)
   ) {
     throw responseInvalidError();
   }
@@ -2184,7 +2281,7 @@ function openSurface(trigger, panel, { focusFirst = true, focusPanel = false } =
 
 function menuItems(menu) {
   return Array.from(menu.querySelectorAll("[role^='menuitem']")).filter(
-    (item) => item.getAttribute("aria-disabled") !== "true",
+    (item) => !item.disabled && item.getAttribute("aria-disabled") !== "true",
   );
 }
 
@@ -2192,6 +2289,8 @@ function menuKeyboard(event) {
   const menu = event.currentTarget;
   if (event.key === "Escape") {
     event.preventDefault();
+    // The containing dialog has its own Escape handler on document.
+    event.stopPropagation();
     closeActiveSurface();
     return;
   }
@@ -2517,6 +2616,30 @@ function strictWebKindMap(value, allowedKeys = null) {
   );
 }
 
+function strictWebManagementResultSchema(value, depth = 0) {
+  if (!strictWebObject(value) || depth > 8) return false;
+  const type = value.type;
+  if (type === "scalar") {
+    return Object.keys(value).sort().join(",") === "kind,type"
+      && WEB_MANAGEMENT_KINDS.has(value.kind)
+      && value.kind !== "secret";
+  }
+  if (type === "array") {
+    return Object.keys(value).sort().join(",") === "element,type"
+      && strictWebManagementResultSchema(value.element, depth + 1);
+  }
+  if (type === "object") {
+    if (Object.keys(value).sort().join(",") !== "fields,type"
+      || !strictWebObject(value.fields)
+      || Object.keys(value.fields).length > 32) return false;
+    return Object.entries(value.fields).every(([key, schema]) => (
+      strictWebString(key, 128)
+      && strictWebManagementResultSchema(schema, depth + 1)
+    ));
+  }
+  return false;
+}
+
 function strictWebManagementCompletion(value) {
   if (!strictWebObject(value)) return false;
   const keys = Object.keys(value).sort().join(",");
@@ -2670,7 +2793,7 @@ function strictWebManagementContract(value) {
   for (const action of value.actions) {
     if (!strictWebObject(action) || !strictWebString(action.id, 128) || actionIDs.has(action.id)) return false;
     actionIDs.add(action.id);
-    const allowed = new Set(["id", "summary", "parameters", "inputFields", "inputTypes", "inputDefaults", "inputChoices", "mutating", "requiredCapabilityIDs", "scope", "result"]);
+    const allowed = new Set(["id", "summary", "parameters", "inputFields", "inputTypes", "inputDefaults", "inputChoices", "mutating", "requiredCapabilityIDs", "scope", "result", "usingOperationID"]);
     if (Object.keys(action).some((key) => !allowed.has(key))) return false;
     if (!strictWebString(action.summary, 1024, { empty: true }) || !Array.isArray(action.parameters) || action.parameters.length > 32 || !action.parameters.every((parameter) => strictWebString(parameter, 128)) || new Set(action.parameters).size !== action.parameters.length) return false;
     const parameters = new Set(action.parameters);
@@ -2687,6 +2810,8 @@ function strictWebManagementContract(value) {
     if (!strictWebMap(action.inputChoices, (entry, key) => parameters.has(key) && Array.isArray(entry) && entry.length <= 64 && entry.every((choice) => strictWebString(choice, 256)) && new Set(entry).size === entry.length, 32)) return false;
     if (typeof action.mutating !== "boolean" || !WEB_MANAGEMENT_SCOPES.has(action.scope)) return false;
     if (!Array.isArray(action.requiredCapabilityIDs) || action.requiredCapabilityIDs.length > 32 || !action.requiredCapabilityIDs.every((id) => strictWebString(id, 128)) || new Set(action.requiredCapabilityIDs).size !== action.requiredCapabilityIDs.length) return false;
+    if (action.usingOperationID !== undefined && action.usingOperationID !== null
+      && !strictWebString(action.usingOperationID, 128)) return false;
     if (!strictWebKindMap(action.result)) return false;
   }
 
@@ -2694,9 +2819,11 @@ function strictWebManagementContract(value) {
   for (const view of value.views) {
     if (!strictWebObject(view) || !strictWebString(view.id, 128) || viewIDs.has(view.id)) return false;
     viewIDs.add(view.id);
-    const allowed = new Set(["id", "summary", "source", "scope", "result"]);
+    const allowed = new Set(["id", "summary", "source", "scope", "result", "resultSchema"]);
     if (Object.keys(view).some((key) => !allowed.has(key))) return false;
     if (!strictWebString(view.summary, 1024, { empty: true }) || !WEB_MANAGEMENT_SOURCES.has(view.source) || !WEB_MANAGEMENT_SCOPES.has(view.scope) || !strictWebKindMap(view.result)) return false;
+    if (view.resultSchema !== undefined && view.resultSchema !== null
+      && !strictWebManagementResultSchema(view.resultSchema)) return false;
   }
 
   const reportTypes = new Set();
@@ -2942,6 +3069,7 @@ async function loadWorld({
 
     if (
       synchronizeRoute
+      && state.webView === "world"
       && isExactID(snapshot.selectedWorldID)
       && currentRoute().world !== snapshot.selectedWorldID
     ) {
@@ -2961,16 +3089,21 @@ async function loadWorld({
   } catch (error) {
     if (sequence !== state.loadingSequence || !webGenerationCurrent(lifecycleGeneration)) return false;
     if (state.webLifecycle !== WEB_LIFECYCLE_STATES.ready) return false;
+    // Background refreshes explicitly opt into a usable stale World. This
+    // keeps the map and object protocol available while the scoped refresh
+    // error remains visible through the World status surface.
     const shouldKeepSnapshot = Boolean(
       previousSnapshot
-      && error?.code !== RESPONSE_INVALID_ERROR_CODE,
+      && (suppressUnavailable || error?.code !== RESPONSE_INVALID_ERROR_CODE),
     );
     if (shouldKeepSnapshot) {
       state.snapshot = previousSnapshot;
       renderSnapshot("preserve-camera");
       setStatus(
-        "Showing previous World data",
-        webViewErrorDescription("world", error),
+        suppressUnavailable ? "World refresh delayed" : "Showing previous World data",
+        suppressUnavailable
+          ? `The World remains usable with its last successful data. ${webViewErrorDescription("world", error)}`
+          : webViewErrorDescription("world", error),
         "warning-circle",
         {
           requestID: error?.requestID,
@@ -2979,6 +3112,7 @@ async function loadWorld({
               route: currentRoute(),
               mode: "preserve-camera",
               quiet: true,
+              suppressUnavailable,
             });
           },
         },
@@ -2997,8 +3131,7 @@ function renderSnapshot(mode, camera = null) {
   renderWorldPicker(snapshot);
   renderAgents(snapshot);
   renderReports(snapshot);
-  renderInventory(snapshot);
-  renderWorldObjectIndexSummary(snapshot);
+  renderWorldInventoryShortcut(snapshot);
   renderPins();
 
   const available = snapshot?.state === "available" && isExactID(snapshot.selectedWorldID);
@@ -3016,6 +3149,8 @@ function renderSnapshot(mode, camera = null) {
     elements.structuralPath.textContent = "world";
     elements.worldLayer.replaceChildren();
     elements.entityLayer.replaceChildren();
+    elements.worldViewport.setAttribute("aria-activedescendant", "");
+    elements.worldViewport.dataset.activeCoordinate = "";
     return;
   }
 
@@ -3106,11 +3241,13 @@ function renderUnavailable(description, error = null) {
   clearConsoleContext();
   renderWorldPicker(null);
   renderAgents(null);
-  renderWorldObjectIndexSummary(null);
+  renderWorldInventoryShortcut(null);
   elements.pinnedObjects.replaceChildren();
   elements.reportList.replaceChildren();
   elements.worldLayer.replaceChildren();
   elements.entityLayer.replaceChildren();
+  elements.worldViewport.setAttribute("aria-activedescendant", "");
+  elements.worldViewport.dataset.activeCoordinate = "";
   elements.cellQuickMenu.replaceChildren();
   elements.structuralPath.textContent = "world";
   elements.notificationPreview.textContent = "No notifications";
@@ -3120,7 +3257,8 @@ function renderUnavailable(description, error = null) {
     return;
   }
   const retryable = error && error?.code !== "hostOffline";
-  setStatus("This world could not be opened", description, "shield", {
+  const title = webViewErrorTitle("world", error);
+  setStatus(title === RESPONSE_INVALID_TITLE ? title : "This world could not be opened", description, "shield", {
     requestID: error?.requestID,
     retry: retryable
       ? () => {
@@ -3180,7 +3318,8 @@ function renderWorldPicker(snapshot) {
 
     row.addEventListener("click", () => {
       closeActiveSurface({ restoreFocus: false });
-      restoreHumanViewForWorld(world.id, { returnFocus: elements.worldTrigger });
+      const returnFocus = revealMapFromSidebar() ? null : elements.worldTrigger;
+      restoreHumanViewForWorld(world.id, { returnFocus });
     });
     elements.worldMenu.append(row);
   }
@@ -3197,7 +3336,7 @@ function renderWorldPicker(snapshot) {
 }
 
 function worldCreateTemplateOptions() {
-  const templates = domainSnapshotFor("templates")?.templates || [];
+  const templates = (state.creationCatalog || domainSnapshotFor("templates"))?.templates || [];
   const values = [
     {
       id: "default-khoros",
@@ -3254,6 +3393,9 @@ function worldCreateTemplateOptions() {
       builtIn: false,
     });
   }
+  // Keep an exact choice pinned while the picker browses another page.
+  const current = state.worldCreateTemplateSelection;
+  if (current?.key && !values.some((option) => option.key === current.key)) values.push(current);
   return values;
 }
 
@@ -3305,6 +3447,27 @@ function setWorldCreateTemplate(templateSelection) {
   return selected;
 }
 
+async function loadCreationCatalog({ offset, focus } = {}) {
+  state.creationCatalogRequest?.abort();
+  const controller = new AbortController();
+  state.creationCatalogRequest = controller;
+  try {
+    const data = await requestJSON(catalogURL(DOMAIN_ENDPOINTS.templates, { offset, focus }), {
+      signal: controller.signal,
+    });
+    if (state.creationCatalogRequest !== controller || elements.worldCreateBackdrop.hidden) return;
+    state.creationCatalog = normalizedDomainSnapshot("templates", data, catalogValidators);
+    renderWorldCreateTemplateChoices();
+    if (offset !== undefined) elements.worldTemplateChoiceMenu.querySelector(".catalog-pager button:enabled")?.focus();
+  } catch (error) {
+    if (error?.name !== "AbortError" && state.creationCatalogRequest === controller) {
+      showToast("Unable to refresh World templates. Available choices are still shown.");
+    }
+  } finally {
+    if (state.creationCatalogRequest === controller) state.creationCatalogRequest = null;
+  }
+}
+
 function renderWorldCreateTemplateChoices() {
   const menu = elements.worldTemplateChoiceMenu;
   if (!menu) return;
@@ -3332,6 +3495,8 @@ function renderWorldCreateTemplateChoices() {
     });
     menu.append(row);
   }
+  appendMenuPager(menu, state.creationCatalog?.page, "Template choices", (offset) =>
+    loadCreationCatalog({ offset }));
   setWorldCreateTemplate(state.worldCreateTemplateSelection?.key || state.worldCreateTemplateID || "default-khoros");
 }
 
@@ -3339,6 +3504,8 @@ function openWorldCreateDialog(templateSelection = null, { returnFocus = element
   if (!guardWebAction()) return;
   closeActiveSurface({ restoreFocus: false });
   state.worldCreateReturnFocus = returnFocus;
+  state.worldCreateTemplateSelection = null;
+  state.creationCatalog = domainSnapshotFor("templates");
   renderWorldCreateTemplateChoices();
   const requestedTemplate = findWorldCreateTemplate(templateSelection) || findWorldCreateTemplate("default-khoros");
   const requestedTemplateKey = requestedTemplate?.key || "built-in:default-khoros";
@@ -3347,19 +3514,10 @@ function openWorldCreateDialog(templateSelection = null, { returnFocus = element
   elements.worldCreateError.textContent = "";
   if (!elements.worldNameInput.value) elements.worldNameInput.value = "world";
   elements.worldCreateBackdrop.hidden = false;
-  // The World picker can be opened directly from the shell before the
-  // Templates destination has ever been visited. Load that catalog lazily so
-  // personal/built-in choices appear in the selector without making World
-  // creation depend on a prior navigation step.
-  const generation = state.webLifecycleGeneration;
-  void loadDomainSnapshot("templates", { quiet: true }).then((snapshot) => {
-    if (!webGenerationCurrent(generation) || !snapshot || elements.worldCreateBackdrop.hidden) return;
-    renderWorldCreateTemplateChoices();
-    setWorldCreateTemplate(requestedTemplateKey);
-  }).catch(() => {
-    // default-khoros and Empty were rendered synchronously above; a template
-    // catalog failure should not turn the basic World form into a dead end.
-  });
+  // The picker has its own request lifetime so paging cannot change a
+  // background Templates view or overwrite the user's latest selection.
+  const focus = requestedTemplate?.kind === "user" ? templateSelectionKey(requestedTemplate) : null;
+  void loadCreationCatalog({ focus });
   window.requestAnimationFrame(() => {
     elements.worldNameInput.focus({ preventScroll: true });
     elements.worldNameInput.select();
@@ -3368,6 +3526,9 @@ function openWorldCreateDialog(templateSelection = null, { returnFocus = element
 
 function closeWorldCreateDialog({ restoreFocus = true, force = false } = {}) {
   if (elements.worldCreateBackdrop.hidden || (state.worldCreateInFlight && !force)) return;
+  state.creationCatalogRequest?.abort();
+  state.creationCatalogRequest = null;
+  state.creationCatalog = null;
   elements.worldCreateBackdrop.hidden = true;
   const returnFocus = state.worldCreateReturnFocus || elements.worldTrigger;
   state.worldCreateReturnFocus = null;
@@ -3690,7 +3851,11 @@ async function submitTemplateCreate(event) {
     const createdKey = result.content_hash
       ? `${result.template_id}@${result.version}#${result.content_hash}`
       : `${result.template_id}@${result.version}`;
-    await loadDomainSnapshot("templates", { quiet: true });
+    if (state.webView === "templates") {
+      elements.domainSearch.value = "";
+      setDomainRoute({ template: createdKey }, { mode: "replace" });
+    }
+    await loadDomainSnapshot("templates", { quiet: true, focus: createdKey });
     nativeState().domainSelections.templates = { templateKey: createdKey };
     closeTemplateCreateDialog({ restoreFocus: false, force: true });
     if (state.webView === "templates") renderDomainView();
@@ -3817,16 +3982,22 @@ function showAgentAddError(message) {
   elements.agentAddError.hidden = false;
 }
 
+function clearAgentChoices() {
+  state.agentAddRequest?.abort();
+  state.agentAddRequest = null;
+  state.agentAddOptions = [];
+  state.agentAddSelection = null;
+  state.agentAddPage = null;
+}
+
 function selectedAgentOption() {
-  return state.agentAddOptions.find((agent) => agent.id === state.selectedAgentID) || null;
+  return state.agentAddSelection?.state === "available" ? state.agentAddSelection : null;
 }
 
 function renderAgentChoice() {
-  const options = Array.isArray(state.agentAddOptions) ? state.agentAddOptions : [];
+  const options = state.agentAddOptions;
   const available = options.filter((agent) => agent.state === "available");
-  if (!available.some((agent) => agent.id === state.selectedAgentID)) {
-    state.selectedAgentID = available[0]?.id || null;
-  }
+  const paged = state.agentAddPage?.total > options.length;
   const selected = selectedAgentOption();
   elements.agentChoiceMenu.replaceChildren();
 
@@ -3838,15 +4009,17 @@ function renderAgentChoice() {
     applySymbol(elements.agentChoiceSymbol, selected.visual);
     elements.agentChoiceSymbol.hidden = false;
   } else {
-    elements.agentChoiceValue.textContent = options.length
-      ? "No agent can be added"
-      : "No agent identities";
+    elements.agentChoiceValue.textContent = paged
+      ? "Choose an agent"
+      : options.length ? "No agent can be added" : "No agent identities";
     elements.agentChoiceSymbol.hidden = true;
   }
 
   elements.agentChoiceHint.textContent = state.agentAddLoading
     ? "Reading the user-owned agent catalog."
-    : available.length
+    : paged && !available.length
+      ? "No available agents on this page. Browse the other pages to choose an agent."
+      : available.length
       ? "Choose a user-owned identity that can enter this World."
       : options.length
         ? "Every identity is already present here or assigned to another World."
@@ -3854,7 +4027,7 @@ function renderAgentChoice() {
 
   for (const agent of options) {
     const eligible = agent.state === "available";
-    const isSelected = agent.id === state.selectedAgentID;
+    const isSelected = agent.id === selected?.id;
     const row = node("button", "menu-row");
     row.type = "button";
     row.setAttribute("role", "menuitemradio");
@@ -3879,13 +4052,16 @@ function renderAgentChoice() {
     if (eligible) {
       row.addEventListener("click", () => {
         closeActiveSurface({ restoreFocus: false });
-        state.selectedAgentID = agent.id;
+        state.agentAddSelection = agent;
         renderAgentChoice();
         elements.agentChoiceTrigger.focus({ preventScroll: true });
       });
     }
     elements.agentChoiceMenu.append(row);
   }
+
+  appendMenuPager(elements.agentChoiceMenu, state.agentAddPage, "Agent choices", (offset) =>
+    loadAgentChoices(state.agentAddWorldID, offset));
 
   const formDisabled = state.agentAddLoading || state.agentAddInFlight;
   markWebAction(elements.agentChoiceTrigger, {
@@ -3928,8 +4104,7 @@ async function openAgentAddDialog() {
   closeActiveSurface({ restoreFocus: false });
   state.agentAddReturnFocus = elements.addAgentButton;
   state.agentAddWorldID = worldID;
-  state.agentAddOptions = [];
-  state.selectedAgentID = null;
+  clearAgentChoices();
   state.agentAddAutoAdapt = false;
   elements.agentAutoAdapt.setAttribute("aria-pressed", "false");
   elements.agentAutoAdapt.querySelector("img").hidden = true;
@@ -3939,24 +4114,46 @@ async function openAgentAddDialog() {
   elements.agentAddError.textContent = "";
   elements.agentAddBackdrop.hidden = false;
   setAgentAddLoading(true);
-  window.requestAnimationFrame(() => elements.agentAddDialog.focus({ preventScroll: true }));
+  window.requestAnimationFrame(() => {
+    if (!elements.agentAddBackdrop.hidden) elements.agentAddDialog.focus({ preventScroll: true });
+  });
+  await loadAgentChoices(worldID);
+}
 
+async function loadAgentChoices(worldID, offset = 0) {
+  if (state.agentAddRequest || !worldID || !guardWebAction()) return;
+  const first = state.agentAddLoading;
+  const request = new AbortController();
+  state.agentAddRequest = request;
+  const current = () => state.agentAddRequest === request && state.agentAddWorldID === worldID
+    && !elements.agentAddBackdrop.hidden;
+  elements.agentAddError.hidden = true;
   try {
-    const result = await requestWorldAgentOptions(worldID);
-    if (state.agentAddWorldID !== worldID || elements.agentAddBackdrop.hidden) return;
+    const result = await requestWorldAgentOptions(worldID, offset, request.signal);
+    if (!current()) return;
     state.agentAddOptions = result.agents;
+    state.agentAddPage = result.page;
+    if (first) {
+      state.agentAddSelection = result.agents.find((agent) => agent.state === "available") || null;
+    } else {
+      // Browsing never silently changes the target of Add agent.
+      const visible = result.agents.find((agent) => agent.id === state.agentAddSelection?.id);
+      if (visible || !result.page?.total) state.agentAddSelection = visible || null;
+    }
     setAgentAddLoading(false);
-    window.requestAnimationFrame(() => {
-      const target = elements.agentChoiceTrigger.disabled
-        ? elements.agentAddCancel
-        : elements.agentChoiceTrigger;
+    if (first) {
+      const target = elements.agentChoiceTrigger.disabled ? elements.agentAddCancel : elements.agentChoiceTrigger;
       target.focus({ preventScroll: true });
-    });
+    } else {
+      focusChoicePage(elements.agentChoiceMenu);
+    }
   } catch (error) {
-    if (state.agentAddWorldID !== worldID || elements.agentAddBackdrop.hidden) return;
-    setAgentAddLoading(false);
+    if (!current()) return;
+    if (first) setAgentAddLoading(false);
     showAgentAddError("The agent catalog could not be opened.");
-    elements.agentAddCancel.focus({ preventScroll: true });
+    if (first) elements.agentAddCancel.focus({ preventScroll: true });
+  } finally {
+    if (current()) state.agentAddRequest = null;
   }
 }
 
@@ -3968,8 +4165,7 @@ function closeAgentAddDialog({ restoreFocus = true, force = false } = {}) {
   elements.agentAddBackdrop.hidden = true;
   state.agentAddLoading = false;
   state.agentAddWorldID = null;
-  state.agentAddOptions = [];
-  state.selectedAgentID = null;
+  clearAgentChoices();
   const returnFocus = state.agentAddReturnFocus || elements.addAgentButton;
   state.agentAddReturnFocus = null;
   if (restoreFocus && returnFocus?.isConnected) returnFocus.focus({ preventScroll: true });
@@ -4083,6 +4279,23 @@ function orderedAgentLists(snapshot) {
     primary: ordered.slice(0, 3),
     others: ordered.slice(3),
   };
+}
+
+function promoteAgentInWorldOrder(worldID, agentID) {
+  if (!isExactID(worldID) || !isExactID(agentID)) return;
+  const all = [
+    ...(Array.isArray(state.snapshot?.primaryAgents) ? state.snapshot.primaryAgents : []),
+    ...(Array.isArray(state.snapshot?.otherAgents) ? state.snapshot.otherAgents : []),
+  ];
+  if (!all.some((agent) => agent?.id === agentID)) return;
+  const byID = new Map(all.map((agent) => [agent.id, agent]));
+  const previous = state.agentOrderByWorld.get(worldID) || [];
+  const next = [
+    agentID,
+    ...previous.filter((candidate) => candidate !== agentID && byID.has(candidate)),
+    ...all.map((agent) => agent.id).filter((candidate) => candidate !== agentID && !previous.includes(candidate)),
+  ];
+  state.agentOrderByWorld.set(worldID, next);
 }
 
 function renderAgents(snapshot) {
@@ -4207,6 +4420,8 @@ async function focusAgent(agentID) {
   const webGeneration = state.webLifecycleGeneration;
   const world = state.snapshot?.selectedWorldID;
   if (!isExactID(world) || !isExactID(agentID)) return;
+  revealMapFromSidebar();
+  promoteAgentInWorldOrder(world, agentID);
   if (!state.following) saveHumanView();
   stopFollowPolling();
   state.following = true;
@@ -4276,34 +4491,73 @@ function agentName(agentID) {
   return agents.find((agent) => agent.id === agentID)?.name || "agent";
 }
 
-function renderInventory(snapshot) {
-  const count = Number(snapshot?.inventoryObjectCount);
-  const countLabel = Number.isFinite(count)
-    ? `${count} source${count === 1 ? "" : "s"}`
-    : "Global sources";
-  elements.inventoryCount.textContent = countLabel;
-  elements.inventoryShortcut.setAttribute("aria-label", `Inventory, ${countLabel}`);
+// This list is local to the visible container. The exact World index also
+// includes nested, held and attached instances, with its own pagination.
+function renderSpaceOverview(snapshot) {
+  const list = elements.spaceObjects;
+  list.replaceChildren();
+  if (snapshot?.state !== "available") {
+    elements.spaceTitle.textContent = "World";
+    elements.spaceTitle.removeAttribute("title");
+    elements.mapSummary.textContent = "";
+    elements.zoomIndicator.textContent = "—";
+    renderMapCoordinate(null);
+    for (const button of elements.mapActions) setWebActionAvailable(button, false);
+    return;
+  }
+  const nested = snapshot.container?.parentContainerID;
+  const instance = nested && worldSelectableObjects(snapshot).find((item) => item.id === snapshot.container.id);
+  const name = instance ? humanObjectName(instance) : nested ? snapshot.container.name : snapshot.worldName;
+  elements.spaceTitle.textContent = name || elements.worldTriggerLabel.textContent;
+  elements.spaceTitle.title = elements.spaceTitle.textContent;
+  const placed = (snapshot.objects || []).filter((object) => getCoordinates(object) && isExactID(object.id));
+  const agents = allVisibleAgents().length;
+  elements.mapSummary.textContent = `${placed.length} object${placed.length === 1 ? "" : "s"}  ·  ${agents} agent${agents === 1 ? "" : "s"}`;
+  if (!placed.length) list.append(node("p", "sidebar-empty", "No objects placed here."));
+  for (const object of placed.slice(0, 8)) {
+    const { x, y } = getCoordinates(object);
+    const row = node("button", "sidebar-row space-object");
+    row.type = "button";
+    row.title = `${humanObjectName(object)} (${x}, ${y})`;
+    row.setAttribute("aria-haspopup", "dialog");
+    markWebAction(row);
+    row.append(
+      domainIconMark(object.visual, "row-symbol"),
+      node("span", "row-title", humanObjectName(object)),
+      node("code", "object-position", `${x}, ${y}`),
+    );
+    row.addEventListener("click", () => {
+      if (state.snapshot?.selectedWorldID !== snapshot.selectedWorldID
+        || state.snapshot?.container?.id !== snapshot.container?.id) return;
+      void openObject(object.id, row);
+    });
+    list.append(row);
+  }
+  if (placed.length > 8) list.append(node("p", "sidebar-empty", `Showing 8 of ${placed.length} objects here.`));
 }
 
-function renderWorldObjectIndexSummary(snapshot) {
-  const button = elements.worldObjectIndexButton;
-  const countElement = elements.worldObjectIndexCount;
+function renderWorldInventoryShortcut(snapshot) {
+  renderSpaceOverview(snapshot);
+  const button = elements.inventoryShortcut;
+  const countElement = elements.inventoryCount;
   if (!button || !countElement) return;
   const worldID = snapshot?.selectedWorldID;
   const available = snapshot?.state === "available" && isExactID(worldID);
-  button.hidden = !available;
+  button.disabled = !available;
+  button.setAttribute("aria-haspopup", "dialog");
+  button.setAttribute("aria-expanded", "false");
   if (!available) {
     countElement.textContent = "";
-    button.setAttribute("aria-label", "World objects");
+    button.setAttribute("aria-label", "All world objects unavailable until a World is selected");
     state.worldObjectIndexPage = null;
     return;
   }
   const count = Number.isSafeInteger(snapshot.concreteObjectCount)
     ? snapshot.concreteObjectCount
     : Array.isArray(snapshot.objectIndex) ? snapshot.objectIndex.length : 0;
-  const label = `${count} concrete object${count === 1 ? "" : "s"}`;
+  const label = `${count} object${count === 1 ? "" : "s"}`;
   countElement.textContent = label;
-  button.setAttribute("aria-label", `World objects, ${label}`);
+  button.setAttribute("aria-label", `All world objects, ${count} concrete object${count === 1 ? "" : "s"} in this World`);
 }
 
 function objectIndexLocationLabel(object) {
@@ -4315,12 +4569,12 @@ function objectIndexLocationLabel(object) {
 function renderWorldObjectIndexDialog() {
   const page = state.worldObjectIndexPage;
   resetDialogFrame(
-    "World objects",
+    "All world objects",
     "Every exact object in this World, including placed, nested, held, and attached instances.",
   );
   if (!page || page.state !== "available") {
     elements.operationDetail.append(
-      node("p", "inline-status is-error", page?.message || "World objects are unavailable."),
+      node("p", "inline-status is-error", page?.message || "The object list for this World is unavailable."),
       resetDialogCancel(),
     );
     return;
@@ -4350,7 +4604,7 @@ function renderWorldObjectIndexDialog() {
     row.append(node("span", "object-index-row-path", object.path || "Unavailable"));
     row.addEventListener("click", () => {
       closeActionSheet({ restoreFocus: false });
-      void openObject(object.id, elements.worldObjectIndexButton);
+      void openObject(object.id, elements.inventoryShortcut);
     });
     list.append(row);
   }
@@ -4409,7 +4663,7 @@ async function loadMoreWorldObjectIndex(trigger = null) {
   }
 }
 
-async function openWorldObjectIndex(trigger = elements.worldObjectIndexButton) {
+async function openWorldObjectIndex(trigger = elements.inventoryShortcut) {
   if (!guardWebAction({ notify: false })) return;
   const worldID = state.snapshot?.selectedWorldID;
   if (!isExactID(worldID) || !trigger) return;
@@ -4418,14 +4672,14 @@ async function openWorldObjectIndex(trigger = elements.worldObjectIndexButton) {
   state.worldObjectIndexLoading = true;
   state.worldObjectIndexPage = null;
   if (!openManagementDialog({
-    title: "World objects",
+    title: "All world objects",
     summary: "Every exact object in this World, including placed, nested, held, and attached instances.",
     trigger,
   })) {
     state.worldObjectIndexLoading = false;
     return;
   }
-  resetDialogFrame("World objects", "Reading every exact object in this World…");
+  resetDialogFrame("All world objects", "Reading the objects in this world…");
   const loading = node("p", "inline-status", "Loading placed, nested, held, and attached objects…");
   loading.setAttribute("role", "status");
   loading.setAttribute("aria-live", "polite");
@@ -4443,7 +4697,7 @@ async function openWorldObjectIndex(trigger = elements.worldObjectIndexButton) {
       state: "unavailable",
       message: error?.code === RESPONSE_INVALID_ERROR_CODE
         ? RESPONSE_INVALID_MESSAGE
-        : "World objects are unavailable.",
+        : "The object list for this World is unavailable.",
       worldID,
       objects: [],
       concreteObjectCount: 0,
@@ -4645,12 +4899,50 @@ function allVisibleAgents() {
 function screenPosition(coordinate) {
   const rect = elements.worldViewport.getBoundingClientRect();
   const cell = Number.parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--cell-size")) * state.zoom;
-  const availableHeight = Math.max(0, rect.height - consoleOcclusionHeight());
+  const availableHeight = rect.height;
   return {
     left: rect.width / 2 + (coordinate.x - state.cameraX) * cell,
     top: availableHeight / 2 + (coordinate.y - state.cameraY) * cell,
     cell,
   };
+}
+
+function worldCellElementID(coordinate) {
+  return `world-cell-${coordinate.x}-${coordinate.y}`;
+}
+
+function renderAxes(rect, cell, startX, endX, startY, endY) {
+  const originX = rect.width / 2 - state.cameraX * cell;
+  const originY = rect.height / 2 - state.cameraY * cell;
+  const layer = elements.worldLayer;
+  layer.style.setProperty("--grid-cell", `${cell}px`);
+  layer.style.setProperty("--grid-x", `${(originX - cell / 2) % cell}px`);
+  layer.style.setProperty("--grid-y", `${(originY - cell / 2) % cell}px`);
+  layer.style.setProperty("--origin-x", `${originX}px`);
+  layer.style.setProperty("--origin-y", `${originY}px`);
+  const ticks = document.createDocumentFragment();
+  const stride = cell < 48 ? 2 : 1;
+  for (let x = startX; x <= endX; x += 1) {
+    const left = rect.width / 2 + (x - state.cameraX) * cell;
+    if (left < 26 || left > rect.width - 14 || x % stride) continue;
+    const tick = node("span", "map-tick tick-x", x);
+    tick.style.left = `${left}px`;
+    ticks.append(tick);
+  }
+  for (let y = startY; y <= endY; y += 1) {
+    const top = rect.height / 2 + (y - state.cameraY) * cell;
+    if (top < 26 || top > rect.height - 14 || y % stride) continue;
+    const tick = node("span", "map-tick tick-y", y);
+    tick.style.top = `${top}px`;
+    ticks.append(tick);
+  }
+  layer.replaceChildren(ticks);
+}
+
+function renderMapCoordinate(coordinate) {
+  elements.mapCoordinate.textContent = coordinate
+    ? `X ${coordinate.x}  Y ${coordinate.y}`
+    : "X —  Y —";
 }
 
 function renderWorld() {
@@ -4661,12 +4953,12 @@ function renderWorld() {
   const baseCell = Number.parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--cell-size"));
   const cell = baseCell * state.zoom;
   const columns = Math.ceil(rect.width / cell) + 4;
-  const availableHeight = Math.max(0, rect.height - consoleOcclusionHeight());
+  const availableHeight = rect.height;
   const startX = Math.floor(state.cameraX - columns / 2);
   const endX = Math.ceil(state.cameraX + columns / 2);
   const halfUsableRows = availableHeight / (2 * cell);
-  const startY = Math.ceil(state.cameraY - halfUsableRows + 0.5);
-  const endY = Math.floor(state.cameraY + halfUsableRows - 0.5);
+  const startY = Math.floor(state.cameraY - halfUsableRows);
+  const endY = Math.ceil(state.cameraY + halfUsableRows);
   const occupancy = new Map();
   for (const object of snapshot.objects || []) {
     const coordinate = getCoordinates(object);
@@ -4693,13 +4985,32 @@ function renderWorld() {
   for (let y = startY; y <= endY; y += 1) {
     for (let x = startX; x <= endX; x += 1) {
       const occupants = occupancy.get(`${x},${y}`) || { objects: [], agents: [] };
-      cells.append(worldCell({ x, y }, occupants));
+      const control = worldCell({ x, y }, occupants);
+      if ((occupants.objects.length || occupants.agents.length)
+        && !occupancy.has(`${x - 1},${y}`) && !occupancy.has(`${x + 1},${y}`)) {
+        control.classList.add("has-label-space");
+      }
+      cells.append(control);
     }
   }
-  elements.worldLayer.replaceChildren();
+  renderAxes(rect, cell, startX, endX, startY, endY);
   elements.entityLayer.replaceChildren(cells);
+  const activeCoordinate = state.keyboardCell;
+  const activeCell = activeCoordinate
+    ? document.getElementById(worldCellElementID(activeCoordinate))
+    : null;
+  elements.worldViewport.setAttribute("aria-activedescendant", activeCell?.id || "");
+  elements.worldViewport.dataset.activeCoordinate = activeCell
+    ? `${activeCoordinate.x},${activeCoordinate.y}`
+    : "";
   elements.worldViewport.classList.toggle("labels-hidden", !state.labels);
   elements.zoomIndicator.textContent = `${Math.round(state.zoom * 100)}%`;
+  renderMapCoordinate(consoleContextFor().liveCoordinate || state.keyboardCell);
+  for (const button of elements.mapActions) {
+    const action = button.dataset.mapAction;
+    setWebActionAvailable(button, (action !== "zoom-in" || state.zoom < MAX_ZOOM)
+      && (action !== "zoom-out" || state.zoom > MIN_ZOOM));
+  }
   renderHumanView();
 }
 
@@ -4708,8 +5019,13 @@ function worldCell(coordinate, occupants) {
   control.type = "button";
   markWebAction(control);
   control.tabIndex = -1;
+  control.id = worldCellElementID(coordinate);
   control.dataset.x = String(coordinate.x);
   control.dataset.y = String(coordinate.y);
+  control.dataset.keyboardCoordinate = `${coordinate.x},${coordinate.y}`;
+  const keyboardActive = state.keyboardCell?.x === coordinate.x && state.keyboardCell?.y === coordinate.y;
+  control.classList.toggle("is-keyboard-active", keyboardActive);
+  if (keyboardActive) control.setAttribute("aria-current", "location");
   const position = screenPosition(coordinate);
   control.style.left = `${position.left}px`;
   control.style.top = `${position.top}px`;
@@ -4720,7 +5036,6 @@ function worldCell(coordinate, occupants) {
   const held = representativeAgent?.primaryHeldObject || null;
   if (!object && !representativeAgent) {
     control.classList.add("is-empty");
-    control.append(node("span", "grid-dot"));
   } else {
     control.classList.add("is-occupied");
     if (representativeAgent) {
@@ -4741,7 +5056,9 @@ function worldCell(coordinate, occupants) {
       applySymbol(symbol, object.visual);
       control.append(symbol);
     }
-    if (object) control.append(node("span", "entity-label", humanObjectName(object)));
+    const label = object ? humanObjectName(object) : representativeAgent.name;
+    control.append(node("span", "entity-label", label));
+    control.title = descriptionForOccupants(occupants);
     if (occupants.agents.length > 1) {
       control.append(node("span", "cell-occupant-count", String(occupants.agents.length)));
     }
@@ -4754,8 +5071,7 @@ function worldCell(coordinate, occupants) {
     if (!state.pointerGesture?.dragging) setConsoleHover(coordinate);
   });
   control.addEventListener("pointerleave", () => {
-    const live = state.consoleLiveCoordinate;
-    if (live?.x === coordinate.x && live?.y === coordinate.y) setConsoleHover(null);
+    if (!state.pointerGesture?.dragging) setConsoleHover(null);
   });
   control.addEventListener("click", () => handleCellClick(coordinate, occupants, control));
   control.addEventListener("dblclick", (event) => {
@@ -4933,6 +5249,24 @@ async function refreshAfterWorldCellMutation() {
   ]);
 }
 
+async function loadCellChoices(worldID, offset = 0) {
+  const response = await requestWorldCellMutation("source_options", { worldID, offset });
+  const sources = response?.sources;
+  const seen = new Set();
+  if (response?.state !== "source_options" || response.world_id !== worldID
+    || !Array.isArray(sources) || !validChoicePage(response.page, sources.length, offset)) {
+    throw responseInvalidError();
+  }
+  for (const source of sources) {
+    if (!isExactID(source?.id) || seen.has(source.id) || typeof source.name !== "string"
+      || (source.scope === "world" ? source.world_id !== worldID : source.scope !== "general" || source.world_id != null)) {
+      throw responseInvalidError();
+    }
+    seen.add(source.id);
+  }
+  return response;
+}
+
 async function openWorldObjectAddDialog(coordinate, trigger) {
   if (!guardWebAction() || state.worldObjectMutationInFlight) return;
   const worldID = state.snapshot?.selectedWorldID;
@@ -4953,18 +5287,10 @@ async function openWorldObjectAddDialog(coordinate, trigger) {
   elements.operationDetail.append(loading);
   state.worldObjectMutationInFlight = true;
   try {
-    const response = await requestWorldCellMutation("source_options", { worldID });
-    if (sequence !== state.worldCellMutationSequence || elements.actionBackdrop.hidden) return;
-    const sources = Array.isArray(response?.sources)
-      ? response.sources.filter((source) => (
-        isExactID(source?.id)
-        && typeof source?.name === "string"
-        && (source.scope === "general" || source.scope === "world")
-      ))
-      : [];
-    if (response?.state !== "source_options" || response?.world_id !== worldID) {
-      throw responseInvalidError();
-    }
+    let catalog = await loadCellChoices(worldID);
+    const current = () => sequence === state.worldCellMutationSequence && !elements.actionBackdrop.hidden;
+    if (!current()) return;
+    const sources = catalog.sources;
     if (!sources.length) {
       resetDialogFrame(
         `Add object at (${coordinate.x},${coordinate.y})`,
@@ -4995,11 +5321,33 @@ async function openWorldObjectAddDialog(coordinate, trigger) {
     let selected = sources[0];
     const information = node("div", "native-notice");
     information.append(icon("info", "native-notice-icon"), node("p"));
+    let paging = false;
+    const browse = async (offset) => {
+      if (paging || !current() || state.worldObjectMutationInFlight) return;
+      paging = true;
+      menu.setAttribute("aria-busy", "true");
+      try {
+        const page = await loadCellChoices(worldID, offset);
+        if (!current() || menu.hidden || !menu.isConnected) return;
+        catalog = page;
+        renderChoices();
+        focusChoicePage(menu);
+      } catch {
+        if (current()) showToast("The next page of object sources could not be loaded.");
+      } finally {
+        paging = false;
+        menu.removeAttribute("aria-busy");
+      }
+    };
+    const renderChoices = () => {
+      renderWorldObjectSourceMenu(menu, catalog.sources, selected.id, update);
+      appendMenuPager(menu, catalog.page, "Source choices", browse);
+    };
     const update = (source) => {
       selected = source;
       value.textContent = source.name || source.id;
       choice.setAttribute("aria-label", `Object source: ${source.name || source.id}`);
-      renderWorldObjectSourceMenu(menu, sources, selected.id, update);
+      renderChoices();
       information.querySelector("p").textContent = source.scope === "general"
         ? "This General source will be added to this World when you continue."
         : "This source is already available in this World and will be reused.";
@@ -5429,7 +5777,7 @@ function openCellQuickMenu(coordinate, occupants, trigger) {
   }
   const viewport = elements.worldViewport.getBoundingClientRect();
   const position = screenPosition(coordinate);
-  const availableBottom = Math.max(232, viewport.height - consoleOcclusionHeight());
+  const availableBottom = viewport.height;
   elements.cellQuickMenu.style.left = `${Math.max(12, Math.min(viewport.width - 248, position.left + 18))}px`;
   elements.cellQuickMenu.style.top = `${Math.max(12, Math.min(availableBottom - 220, position.top - 12))}px`;
   trigger.setAttribute("aria-haspopup", "menu");
@@ -5467,9 +5815,6 @@ function setZoom(next, { manual = true } = {}) {
   if (manual) leaveFollowForManualNavigation();
   state.zoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, next));
   elements.zoomIndicator.textContent = `${Math.round(state.zoom * 100)}%`;
-  elements.zoomIndicator.classList.add("is-visible");
-  window.clearTimeout(state.zoomTimer);
-  state.zoomTimer = window.setTimeout(() => elements.zoomIndicator.classList.remove("is-visible"), 900);
   renderWorld();
   if (manual) saveHumanView();
 }
@@ -5483,7 +5828,13 @@ function applyViewAction(action) {
   if (action === "zoom-in") setZoom(state.zoom + 0.15);
   if (action === "zoom-out") setZoom(state.zoom - 0.15);
   if (action === "recenter") {
-    void restoreHumanViewForWorld(state.snapshot?.selectedWorldID, { historyMode: "replace" });
+    leaveFollowForManualNavigation();
+    state.cameraX = 0;
+    state.cameraY = 0;
+    state.keyboardCell = { x: 0, y: 0 };
+    setZoom(1, { manual: false });
+    saveHumanView();
+    announce("Centered at 0, 0. Zoom 100%.");
   }
   if (action === "labels") {
     leaveFollowForManualNavigation();
@@ -5493,7 +5844,7 @@ function applyViewAction(action) {
     const marker = row.querySelector(".menu-check");
     marker.hidden = !state.labels;
     renderWorld();
-    announce(`Object labels ${state.labels ? "shown" : "hidden"}.`);
+    announce(`Map labels ${state.labels ? "shown" : "hidden"}.`);
   }
 }
 
@@ -5535,7 +5886,7 @@ async function openObject(objectID, returnFocus) {
 function renderInspector(response) {
   const object = response.object;
   elements.inspectorTitle.textContent = humanObjectName(object);
-  elements.inspectorType.textContent = humanObjectType(object.type);
+  elements.inspectorType.textContent = objectSubtitle(object);
   applySymbol(elements.inspectorSymbol, object.visual);
   elements.inspectorIdentity.replaceChildren();
   elements.inspectorIdentity.append(node("p", "identity-summary", object.summary || "No object summary."));
@@ -5599,7 +5950,7 @@ function renderInspector(response) {
     button.setAttribute("aria-selected", selected ? "true" : "false");
     button.tabIndex = selected ? 0 : -1;
     if (selected) button.classList.add("is-selected");
-    button.append(icon(index === 0 ? "info" : "cursor-click"));
+    button.append(icon(index === 0 ? "info" : "cube"));
     button.append(node("span", "", section.label));
     button.addEventListener("click", () => {
       selectInspectorSection(section, button, worldID, object.id);
@@ -5643,7 +5994,7 @@ function workspaceItemLabel(item, fallback = "Item") {
 
 function workspaceItemDetail(item) {
   if (item === null || item === undefined || typeof item !== "object") return "";
-  return item.summary || item.preview || item.description || item.authorName || item.author || item.role || "";
+  return item.summary || item.preview || item.description || item.sender || item.authorName || item.author || item.role || "";
 }
 
 function renderObjectWorkspace(workspace, { source = null, worldID = null, management = null } = {}) {
@@ -5736,12 +6087,100 @@ function presentationResolvedValues(item) {
   return { ...values };
 }
 
-function presentationItems(payload, region) {
+function presentationSchemaPayload(payload, region, declaredView) {
+  const schema = declaredView?.resultSchema;
+  if (!schema) return null;
+  if (Array.isArray(payload)) return payload;
+  if (schema.type === "scalar"
+    && (payload === null || ["string", "number", "boolean"].includes(typeof payload))) return payload;
+  if (!strictWebObject(payload)) return null;
+  const result = strictWebObject(declaredView.result) ? declaredView.result : {};
+  const resultKeys = Object.keys(result);
+  const declaredValues = resultKeys.filter((key) => (
+    Object.prototype.hasOwnProperty.call(payload, key)
+  ));
+  if (declaredValues.length === 1) return payload[declaredValues[0]];
+  if (Object.prototype.hasOwnProperty.call(payload, region.id)) return payload[region.id];
+  // A structured object result can be returned directly when its legacy
+  // result map is empty. Every other object shape must name exactly one
+  // declared result key; this avoids choosing an arbitrary payload field.
+  if (schema.type === "object" && resultKeys.length === 0) return payload;
+  return null;
+}
+
+function presentationItems(payload, region, declaredView = null) {
   if (Array.isArray(payload)) return payload.slice(0, 256);
+  if (declaredView?.resultSchema) {
+    const value = presentationSchemaPayload(payload, region, declaredView);
+    const schema = declaredView.resultSchema;
+    if (schema.type === "array") return Array.isArray(value) ? value.slice(0, 256) : [];
+    if (schema.type === "object") return strictWebObject(value) ? [value] : [];
+    if (schema.type === "scalar") {
+      return value === null || ["string", "number", "boolean"].includes(typeof value)
+        ? [value]
+        : [];
+    }
+    return [];
+  }
   if (!payload || typeof payload !== "object") return [];
   if (Array.isArray(payload[region.id])) return payload[region.id].slice(0, 256);
-  const firstArray = Object.values(payload).find(Array.isArray);
-  return Array.isArray(firstArray) ? firstArray.slice(0, 256) : [payload];
+  // A view's result declaration is the generic contract for the shape of an
+  // object payload.  Some legacy/native views use a result key that is not
+  // the presentation region id (for example, a conversation view returning
+  // `messages`).  Resolve that key only when the bounded declaration has one
+  // and only one array-valued match; never guess by taking an arbitrary array
+  // from an unrelated payload field.
+  const result = declaredView?.result;
+  if (!result || typeof result !== "object" || Array.isArray(result)) return [];
+  const resultKeys = Object.keys(result);
+  if (resultKeys.length > 64) return [];
+  const matchingKeys = resultKeys.filter((key) => Array.isArray(payload[key]));
+  if (matchingKeys.length !== 1) return [];
+  return payload[matchingKeys[0]].slice(0, 256);
+}
+
+function renderManagementSchemaValue(value, schema, depth = 0) {
+  if (!schema || !strictWebManagementResultSchema(schema) || depth > 8) {
+    return node("span", "object-schema-unavailable", "Unavailable");
+  }
+  if (schema.type === "scalar") {
+    const scalar = node("span", `object-schema-scalar schema-kind-${schema.kind}`);
+    scalar.textContent = value === null || value === undefined
+      ? "Unavailable"
+      : schema.kind === "boolean"
+        ? (value === true || value === "true" ? "Yes" : "No")
+        : managementValueText(value);
+    return scalar;
+  }
+  if (schema.type === "array") {
+    const list = node("div", "object-schema-array");
+    if (!Array.isArray(value) || value.length === 0) {
+      list.append(node("span", "object-schema-empty", "No values"));
+      return list;
+    }
+    for (const item of value.slice(0, 256)) {
+      const entry = node("div", "object-schema-array-item");
+      entry.append(renderManagementSchemaValue(item, schema.element, depth + 1));
+      list.append(entry);
+    }
+    return list;
+  }
+  const fields = node("dl", "object-schema-fields");
+  let rendered = 0;
+  if (strictWebObject(value)) {
+    for (const [key, childSchema] of Object.entries(schema.fields || {})) {
+      if (!Object.prototype.hasOwnProperty.call(value, key)) continue;
+      const row = node("div", "object-schema-field");
+      row.append(node("dt", "object-schema-field-label", formatKey(key)));
+      const detail = node("dd", "object-schema-field-value");
+      detail.append(renderManagementSchemaValue(value[key], childSchema, depth + 1));
+      row.append(detail);
+      fields.append(row);
+      rendered += 1;
+    }
+  }
+  if (!rendered) fields.append(node("div", "object-schema-empty", "No declared values"));
+  return fields;
 }
 
 function parseManagementViewOutput(result) {
@@ -5772,7 +6211,51 @@ function rebuildPresentationValues(regions, throughIndex = regions.length - 1) {
   state.objectPresentationValues = values;
 }
 
-function presentationItemNode(item, { region, regions, index, list, rerender }) {
+function presentationRegionLabel(region) {
+  return formatKey(region?.id || "region");
+}
+
+function presentationRegionHasSelection(region) {
+  const values = state.objectPresentationSelections.get(region?.id);
+  return values && typeof values === "object" && Object.keys(values).length > 0;
+}
+
+function presentationActionIsReady(regions, index) {
+  // Presentation regions form a generic master-detail chain. A control bound
+  // to a downstream region is visible only after every upstream selector has
+  // resolved an exact value; this keeps actions from submitting an ambiguous
+  // contact/thread without teaching the client Messenger semantics.
+  return regions.slice(0, index).every((region) => presentationRegionHasSelection(region));
+}
+
+function presentationRegionUsesSelector(region) {
+  return ["context", "navigation", "collection"].includes(
+    String(region?.role || "").toLocaleLowerCase(),
+  );
+}
+
+function presentationActionLabel(action) {
+  const declaredLabel = typeof action?.label === "string" && action.label.trim()
+    ? action.label.trim()
+    : null;
+  if (declaredLabel) return declaredLabel;
+  const actionID = String(action?.id || "action").trim();
+  const readableID = actionID.replace(/[_-]+/g, " ").trim();
+  if (/\screate$/i.test(readableID)) {
+    const subject = readableID.replace(/\screate$/i, "").trim();
+    if (subject) return `New ${formatKey(subject)}`;
+  }
+  return formatKey(actionID || "action");
+}
+
+function presentationItemNode(item, {
+  region,
+  regions,
+  index,
+  list,
+  rerender,
+  resultSchema = null,
+}) {
   const resolved = presentationResolvedValues(item);
   const selectable = Object.keys(resolved).length > 0;
   const itemID = item && typeof item === "object" && typeof item.id === "string"
@@ -5813,8 +6296,81 @@ function presentationItemNode(item, { region, regions, index, list, rerender }) 
     itemNode.append(node("span", "object-workspace-item-detail", detail));
   }
   if (item?.timestamp) itemNode.append(node("time", "object-workspace-item-time", relativeTime(item.timestamp)));
+  if (region.role === "detail" && typeof item?.read === "boolean") {
+    itemNode.append(node("span", "object-workspace-item-status", item.read ? "Read" : "Delivered"));
+  }
+  if (resultSchema) {
+    const schemaSurface = node("div", "object-workspace-schema-value");
+    schemaSurface.append(renderManagementSchemaValue(item, resultSchema));
+    itemNode.append(schemaSurface);
+  }
   if (itemID) itemNode.dataset.itemID = itemID;
   return itemNode;
+}
+
+function appendPresentationSelector(card, {
+  items,
+  region,
+  regions,
+  index,
+  rerender,
+}) {
+  const choices = [];
+  const byValue = new Map();
+  for (const [itemIndex, item] of items.entries()) {
+    const resolved = presentationResolvedValues(item);
+    if (!Object.keys(resolved).length) continue;
+    const baseValue = typeof item?.id === "string" && item.id
+      ? item.id
+      : `presentation-item-${itemIndex}`;
+    let value = baseValue;
+    let suffix = 2;
+    while (byValue.has(value)) value = `${baseValue}-${suffix++}`;
+    const choice = {
+      value,
+      label: workspaceItemLabel(item),
+      title: workspaceItemDetail(item) || workspaceItemLabel(item),
+      item,
+      resolved,
+    };
+    choices.push(choice);
+    byValue.set(value, choice);
+  }
+  if (!choices.length) {
+    card.append(node("p", "object-workspace-empty", "Nothing here yet."));
+    return;
+  }
+
+  const selectedValues = state.objectPresentationSelections.get(region.id) || {};
+  const selected = choices.find((choice) => (
+    JSON.stringify(choice.resolved) === JSON.stringify(selectedValues)
+  ));
+  const selector = webChoiceControl({
+    name: `presentation-${region.id}`,
+    choices: choices.map(({ value, label, title }) => ({ value, label, title })),
+    value: selected?.value || "",
+    placeholder: `Choose ${presentationRegionLabel(region)}`,
+    label: `Choose ${presentationRegionLabel(region)}`,
+    preserveCurrentLabel: false,
+  });
+  selector.input.dataset.presentationSelector = region.id;
+  selector.trigger.dataset.presentationSelectorTrigger = region.id;
+  selector.trigger.disabled = true;
+  selector.input.addEventListener("change", () => {
+    const next = byValue.get(selector.input.value);
+    for (const downstream of regions.slice(index + 1)) {
+      state.objectPresentationSelections.delete(downstream.id);
+    }
+    if (next) state.objectPresentationSelections.set(region.id, next.resolved);
+    else state.objectPresentationSelections.delete(region.id);
+    rebuildPresentationValues(regions, next ? index : index - 1);
+    rerender();
+  });
+  card.append(selector.root);
+
+  const selectedDetail = node("p", "object-workspace-selector-detail");
+  if (selected) selectedDetail.textContent = workspaceItemDetail(selected.item);
+  card.append(selectedDetail);
 }
 
 function appendPresentationComposer(card, {
@@ -5823,12 +6379,25 @@ function appendPresentationComposer(card, {
   worldID,
   descriptor,
   rerender,
+  region,
+  regions,
+  index,
+  selectorHost = null,
 }) {
-  if (!action || !descriptor || !isExactID(source?.id)) return;
+  if (
+    !action
+    || !descriptor
+    || !isExactID(source?.id)
+    || !presentationActionIsReady(regions, index)
+  ) return;
   const form = node("form", "object-workspace-composer management-operation-form");
   form.noValidate = true;
   form.dataset.managementObjectID = source.id;
   form.dataset.managementActionID = action.id;
+  const actionLabel = presentationActionLabel(action);
+  const formID = `presentation-action-${region?.id || index}-${index}-${action.id}-${source.id}`
+    .replace(/[^a-zA-Z0-9_-]/g, "-");
+  form.id = formID;
   if (isExactID(worldID)) form.dataset.managementWorldID = worldID;
   const controls = new Map();
   for (const field of managementActionFields(action)) {
@@ -5850,14 +6419,14 @@ function appendPresentationComposer(card, {
   status.setAttribute("role", "status");
   status.setAttribute("aria-live", "polite");
   const actions = node("div", "object-workspace-region-actions");
-  const run = node("button", "action-button", action.summary || formatKey(action.id));
+  const run = node("button", "action-button", actionLabel);
   run.type = "submit";
   markWebAction(run);
   actions.append(run);
   form.append(status, actions);
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
-    if (!form.reportValidity()) return;
+    if (!reportWebFormValidity(form)) return;
     setWebActionBusy(run, true);
     status.classList.remove("is-error");
     status.textContent = action.mutating ? "Sending…" : "Running…";
@@ -5888,7 +6457,34 @@ function appendPresentationComposer(card, {
       setWebActionBusy(run, false);
     }
   });
-  card.append(form);
+
+  if (["navigation", "collection"].includes(region?.role)) {
+    const actionSurface = node(
+      "div",
+      `object-workspace-action${selectorHost ? " object-workspace-selector-action" : ""}`,
+    );
+    actionSurface.setAttribute("role", "group");
+    actionSurface.setAttribute("aria-label", actionLabel);
+    const reveal = node("button", "secondary-button object-workspace-action-trigger", actionLabel);
+    reveal.type = "button";
+    reveal.setAttribute("aria-expanded", "false");
+    reveal.setAttribute("aria-controls", formID);
+    reveal.addEventListener("click", () => {
+      const isHidden = form.hidden;
+      form.hidden = !isHidden;
+      actionSurface.classList.toggle("is-expanded", isHidden);
+      reveal.setAttribute("aria-expanded", isHidden ? "true" : "false");
+      if (isHidden) {
+        const firstInput = form.querySelector("input:not([type='hidden']), textarea, select, button[type='submit']");
+        firstInput?.focus({ preventScroll: true });
+      }
+    });
+    form.hidden = true;
+    actionSurface.append(reveal, form);
+    (selectorHost || card).append(actionSurface);
+  } else {
+    card.append(form);
+  }
 }
 
 async function populateManagementPresentation(root, {
@@ -5897,10 +6493,18 @@ async function populateManagementPresentation(root, {
   source,
   worldID,
 }) {
+  // A presentation refresh replaces the controls that own any open choice or
+  // autocomplete surface. Close those portals first so no floating menu can
+  // outlive its trigger or retain stale event handlers.
+  closeWebCombobox();
+  closeWebAutocomplete();
   const generation = ++state.objectPresentationGeneration;
   root.replaceChildren();
   root.setAttribute("aria-busy", "true");
   const regions = Array.isArray(presentation?.regions) ? presentation.regions : [];
+  const selectorStack = node("div", "object-workspace-selector-stack");
+  const mainSurface = node("div", "object-workspace-main");
+  root.append(selectorStack, mainSurface);
   const views = new Map((management.views || []).map((view) => [view.id, view]));
   const actions = new Map((management.actions || []).map((action) => [action.id, action]));
   const viewDescriptor = capabilityFor(NATIVE_ACTION_CANDIDATES.worldObjectView);
@@ -5910,22 +6514,34 @@ async function populateManagementPresentation(root, {
   });
   for (const [index, region] of regions.entries()) {
     if (generation !== state.objectPresentationGeneration) return;
+    const selectorRegion = presentationRegionUsesSelector(region);
     const card = node("article", `object-workspace-region workspace-region-${region.role}`);
     card.dataset.regionID = region.id;
+    card.dataset.regionRole = region.role;
+    const headingID = `presentation-region-${generation}-${index}`;
+    card.setAttribute("aria-labelledby", headingID);
     const heading = node("header", "object-workspace-region-header");
+    heading.id = headingID;
     const declaredView = region.view_id ? views.get(region.view_id) : null;
     const declaredAction = region.action_id ? actions.get(region.action_id) : null;
-    heading.append(node("h3", "", formatKey(region.id)));
+    heading.append(node("h3", "", presentationRegionLabel(region)));
     const summary = declaredView?.summary || declaredAction?.summary;
     if (summary) heading.append(node("p", "", summary));
     card.append(heading);
+    (selectorRegion ? selectorStack : mainSurface).append(card);
     if (declaredView) {
-      const list = node("div", "object-workspace-items");
-      list.append(node("p", "object-workspace-empty", "Loading…"));
-      card.append(list);
-      root.append(card);
+      const list = selectorRegion ? null : node("div", "object-workspace-items");
+      const loading = node("p", "object-workspace-empty", "Loading…");
+      if (list) {
+        list.append(loading);
+        card.append(list);
+      } else {
+        card.append(loading);
+      }
       if (!viewDescriptor) {
-        list.replaceChildren(node("p", "object-workspace-empty", "This declared view is unavailable in this host."));
+        const unavailable = node("p", "object-workspace-empty", "This declared view is unavailable in this host.");
+        if (list) list.replaceChildren(unavailable);
+        else loading.replaceWith(unavailable);
       } else {
         try {
           const fields = managedCapabilityFields(viewDescriptor, {
@@ -5937,21 +6553,35 @@ async function populateManagementPresentation(root, {
           const result = await runManagedCapability(viewDescriptor, { fields, worldID });
           if (generation !== state.objectPresentationGeneration) return;
           const payload = parseManagementViewOutput(result);
-          const items = presentationItems(payload, region);
-          list.replaceChildren();
-          for (const item of items) {
-            list.append(presentationItemNode(item, {
-              region, regions, index, list, rerender,
-            }));
+          const items = presentationItems(payload, region, declaredView);
+          if (selectorRegion) {
+            loading.remove();
+            appendPresentationSelector(card, {
+              items,
+              region,
+              regions,
+              index,
+              rerender,
+            });
+          } else {
+            list.replaceChildren();
+            const itemSchema = declaredView.resultSchema?.type === "array"
+              ? declaredView.resultSchema.element
+              : declaredView.resultSchema || null;
+            for (const item of items) {
+              list.append(presentationItemNode(item, {
+                region, regions, index, list, rerender, resultSchema: itemSchema,
+              }));
+            }
+            if (!items.length) list.append(node("p", "object-workspace-empty", "Nothing here yet."));
           }
-          if (!items.length) list.append(node("p", "object-workspace-empty", "Nothing here yet."));
         } catch (error) {
           if (generation !== state.objectPresentationGeneration) return;
-          list.replaceChildren(node("p", "object-workspace-empty", error?.message || "This view could not be opened."));
+          const failure = node("p", "object-workspace-empty", error?.message || "This view could not be opened.");
+          if (list) list.replaceChildren(failure);
+          else loading.replaceWith(failure);
         }
       }
-    } else {
-      root.append(card);
     }
     if (declaredAction) {
       appendPresentationComposer(card, {
@@ -5960,6 +6590,10 @@ async function populateManagementPresentation(root, {
         worldID,
         descriptor: actionDescriptor,
         rerender,
+        region,
+        regions,
+        index,
+        selectorHost: selectorRegion ? selectorStack : null,
       });
     }
   }
@@ -5968,16 +6602,20 @@ async function populateManagementPresentation(root, {
     for (const item of root.querySelectorAll("button.object-workspace-item")) {
       item.disabled = false;
     }
+    for (const trigger of root.querySelectorAll("[data-presentation-selector-trigger]")) {
+      trigger.disabled = false;
+    }
   }
 }
 
 function renderUsingSurface({ management, workspace }, { source, worldID }) {
   const root = node("section", "object-using-surface");
+  const hostPathRestricted = managementContractUsesHostPaths(management);
   const presentation = management?.presentation;
-  if (presentation && Array.isArray(presentation.regions) && presentation.regions.length) {
-    const grid = node("div", "object-workspace-grid");
-    root.append(grid);
-    void populateManagementPresentation(grid, {
+  if (!hostPathRestricted && presentation && Array.isArray(presentation.regions) && presentation.regions.length) {
+    const workspace = node("div", "object-workspace-grid object-workspace-shell object-workspace-vertical");
+    root.append(workspace);
+    void populateManagementPresentation(workspace, {
       management,
       presentation,
       source,
@@ -5985,7 +6623,7 @@ function renderUsingSurface({ management, workspace }, { source, worldID }) {
     });
     return root;
   }
-  if (workspace && validObjectWorkspace(workspace)) {
+  if (!hostPathRestricted && workspace && validObjectWorkspace(workspace)) {
     root.append(renderObjectWorkspace(workspace, { source, worldID, management }));
     return root;
   }
@@ -5997,13 +6635,13 @@ function renderUsingSurface({ management, workspace }, { source, worldID }) {
   if (Array.isArray(management?.actions) && management.actions.length) {
     appendSection("Actions", renderManagementActions({
       scope: "world", source, worldID, entries: management.actions,
-      hostPathRestricted: managementContractUsesHostPaths(management),
+      hostPathRestricted,
     }));
   }
   if (Array.isArray(management?.views) && management.views.length) {
     appendSection("Views", renderManagementViews({
       scope: "world", source, worldID, entries: management.views,
-      hostPathRestricted: managementContractUsesHostPaths(management),
+      hostPathRestricted,
     }));
   }
   if (Array.isArray(management?.notifications) && management.notifications.length) {
@@ -6020,6 +6658,21 @@ function renderInterfaceSection(section, tab = null) {
   elements.inspectorContent.setAttribute("role", "tabpanel");
   elements.inspectorContent.tabIndex = 0;
   if (tab?.id) elements.inspectorContent.setAttribute("aria-labelledby", tab.id);
+  // Exact identity belongs to Overview. Keeping it out of Using removes the
+  // repeated description/ID/path strip from the task-focused object surface.
+  elements.inspectorIdentity.hidden = section.id !== "overview";
+  const exactObject = state.selectedObject?.object;
+  const exactWorldID = state.selectedObject?.worldID || state.snapshot?.selectedWorldID;
+  if (section.id === "using") {
+    // The tab already names this surface. Keep the SDK-declared regions at
+    // the top of the content so the first interaction is the contact/object
+    // selector, not a repeated title, description, or status badge.
+    elements.inspectorContent.append(renderUsingSurface(section.value, {
+      source: exactObject,
+      worldID: exactWorldID,
+    }));
+    return;
+  }
   const heading = node("div", "interface-heading");
   const copy = node("div");
   copy.append(node("h2", "", section.label));
@@ -6027,14 +6680,10 @@ function renderInterfaceSection(section, tab = null) {
     node(
       "p",
       "",
-      section.id === "overview"
-        ? "Runtime-owned identity, current location, and exact source and definition lineage."
-        : "World-local use of this exact object, rendered from its Object SDK contract.",
+      "Where this object is, what it can do and which source it came from.",
     ),
   );
   heading.append(copy);
-  const exactObject = state.selectedObject?.object;
-  const exactWorldID = state.selectedObject?.worldID || state.snapshot?.selectedWorldID;
   if (section.id === "overview" && isExactID(exactObject?.id) && exactObject.canMove === true && !isFixedBackpackAttachment(exactObject)) {
     const move = node("button", "native-button");
     move.type = "button";
@@ -6049,14 +6698,6 @@ function renderInterfaceSection(section, tab = null) {
     heading.append(node("span", "read-only-badge", section.id === "using" ? "World-local" : "Exact object"));
   }
   elements.inspectorContent.append(heading);
-
-  if (section.id === "using") {
-    elements.inspectorContent.append(renderUsingSurface(section.value, {
-      source: exactObject,
-      worldID: exactWorldID,
-    }));
-    return;
-  }
 
   if (
     section.value === null
@@ -6074,6 +6715,7 @@ function renderInterfaceSection(section, tab = null) {
 
 function renderData(value, key = "value", depth = 0) {
   if (Array.isArray(value)) {
+    if (!value.length) return node("span", "data-empty", "No entries");
     const list = node("div", "data-array");
     for (const item of value) {
       const wrapper = node("div", "array-item");
@@ -6084,8 +6726,15 @@ function renderData(value, key = "value", depth = 0) {
   }
 
   if (value !== null && typeof value === "object") {
+    if (!Object.keys(value).length) return node("span", "data-empty", "No fields");
     const group = node("div", depth > 0 ? "data-group" : "data-tree");
-    for (const [childKey, childValue] of Object.entries(value)) {
+    // JSON objects are unordered. Make comparisons across refreshes stable
+    // while preserving array order, including the order of recorded events.
+    const first = key === "overview" ? ["identity", "location", "lineage", "capabilities", "functions"] : [];
+    const keys = Object.keys(value).sort();
+    const ordered = [...first.filter((name) => keys.includes(name)), ...keys.filter((name) => !first.includes(name))];
+    for (const childKey of ordered) {
+      const childValue = value[childKey];
       const row = node("div", "data-row");
       row.append(node("span", "data-key", formatKey(childKey)));
       const cell = node("div", "data-value");
@@ -6160,6 +6809,7 @@ async function openContainerObject(object) {
   const generation = state.webLifecycleGeneration;
   const world = state.snapshot?.selectedWorldID;
   if (!isExactID(world) || !isExactID(object?.id) || !object.hasContainer) return false;
+  revealMapFromSidebar();
   cancelPendingObjectActivation();
   leaveFollowForManualNavigation();
   updateRoute({ world, container: object.id });
@@ -6176,19 +6826,27 @@ async function openContainerObject(object) {
 }
 
 function trapModalFocus(event, container) {
-  const controls = Array.from(
-    container.querySelectorAll(
+  const activePortalSurfaces = [state.webCombobox?.menu, state.webAutocomplete?.menu]
+    .filter((surface) => surface?.isConnected && !surface.hidden);
+  const scopes = [container, ...activePortalSurfaces];
+  const controls = scopes.flatMap((scope) => Array.from(
+    scope.querySelectorAll(
       "button:not([disabled]), input:not([disabled]), a[href], [tabindex]:not([tabindex='-1'])",
     ),
-  ).filter((control) => !control.hidden && control.getClientRects().length > 0);
+  )).filter((control, index, values) => (
+    values.indexOf(control) === index
+    && !control.hidden
+    && control.getClientRects().length > 0
+  ));
   if (!controls.length) return;
   const first = controls[0];
   const last = controls[controls.length - 1];
   const active = document.activeElement;
-  if (event.shiftKey && (active === first || !container.contains(active))) {
+  const activeInsideScope = scopes.some((scope) => scope.contains(active));
+  if (event.shiftKey && (active === first || !activeInsideScope)) {
     event.preventDefault();
     last.focus();
-  } else if (!event.shiftKey && (active === last || !container.contains(active))) {
+  } else if (!event.shiftKey && (active === last || !activeInsideScope)) {
     event.preventDefault();
     first.focus();
   }
@@ -6304,6 +6962,7 @@ function rememberWorldRoute() {
 }
 
 function cancelWebActivity() {
+  cancelProfileRequest();
   closeWebCombobox();
   closeWebAutocomplete();
   if (state.webRequest) state.webRequest.abort();
@@ -6313,23 +6972,9 @@ function cancelWebActivity() {
 }
 
 function cancelDomainRequests() {
-  const runtime = state;
-  for (const view of DOMAIN_VIEW_KEYS) {
-    const controller = runtime.domainRequests?.get?.(view);
-    controller?.abort?.();
-    const generation = (runtime.domainGenerations?.get?.(view) || 0) + 1;
-    runtime.domainGenerations?.set?.(view, generation);
-    const previous = runtime.domainStatuses?.get?.(view);
-    if (previous?.loading) {
-      runtime.domainStatuses?.set?.(view, {
-        ...previous,
-        generation,
-        loading: false,
-        stale: Boolean(previous.snapshot || runtime.domainSnapshots?.get?.(view)),
-      });
-    }
-  }
-  runtime.domainRequests?.clear?.();
+  window.clearTimeout(state.catalogSearchTimer);
+  cancelProfileRequest();
+  cancelCatalogRequests(nativeState(), DOMAIN_VIEW_KEYS);
 }
 
 function clearSensitiveFields() {
@@ -6388,14 +7033,105 @@ function inputKind(field, descriptor) {
     : "text";
 }
 
-function closeWebAutocomplete() {
+// Object SDK controls can live inside a clipped inspector, dialog, or scroll
+// region.  Keep their menu in a body-level portal so the menu is a viewport
+// surface rather than a child of whichever control happened to render it.
+function webOverlayPortal() {
+  let portal = document.querySelector("#webOverlayPortal");
+  if (portal) return portal;
+  portal = node("div", "web-overlay-portal");
+  portal.id = "webOverlayPortal";
+  document.body.append(portal);
+  return portal;
+}
+
+function mountWebOverlaySurface(anchor, panel) {
+  const originalParent = panel.parentNode;
+  const originalNextSibling = panel.nextSibling;
+  const originalStyle = panel.getAttribute("style");
+  const originalClassName = panel.className;
+  const portal = webOverlayPortal();
+  let disposed = false;
+  portal.append(panel);
+  panel.classList.add("web-portal-surface");
+  panel.style.position = "fixed";
+  panel.style.right = "auto";
+  panel.style.bottom = "auto";
+  panel.style.left = "0px";
+  panel.style.top = "0px";
+  panel.style.maxWidth = "calc(100vw - 16px)";
+  panel.style.zIndex = "1001";
+
+  const reposition = () => {
+    if (disposed || panel.hidden || !anchor.isConnected || !panel.isConnected) return;
+    const anchorRect = anchor.getBoundingClientRect();
+    const padding = 8;
+    const gap = 6;
+    const viewportWidth = Math.max(1, window.innerWidth);
+    const viewportHeight = Math.max(1, window.innerHeight);
+    const maximumWidth = Math.max(1, viewportWidth - padding * 2);
+    const width = Math.min(maximumWidth, Math.max(anchorRect.width, Math.min(320, maximumWidth)));
+    panel.style.width = `${width}px`;
+    panel.style.minWidth = `${Math.min(214, maximumWidth)}px`;
+    panel.style.maxHeight = `${Math.max(72, viewportHeight - padding * 2)}px`;
+
+    const naturalHeight = Math.min(panel.scrollHeight || 0, viewportHeight - padding * 2);
+    const spaceBelow = Math.max(0, viewportHeight - anchorRect.bottom - gap - padding);
+    const spaceAbove = Math.max(0, anchorRect.top - gap - padding);
+    const opensAbove = spaceBelow < naturalHeight && spaceAbove > spaceBelow;
+    const availableHeight = Math.max(72, opensAbove ? spaceAbove : spaceBelow);
+    panel.style.maxHeight = `${availableHeight}px`;
+
+    const measured = panel.getBoundingClientRect();
+    let left = anchorRect.left;
+    if (left + measured.width > viewportWidth - padding) left = viewportWidth - padding - measured.width;
+    left = Math.max(padding, left);
+    let top = opensAbove
+      ? anchorRect.top - measured.height - gap
+      : anchorRect.bottom + gap;
+    if (top + measured.height > viewportHeight - padding) top = viewportHeight - padding - measured.height;
+    top = Math.max(padding, top);
+    panel.style.left = `${Math.round(left)}px`;
+    panel.style.top = `${Math.round(top)}px`;
+    panel.dataset.placement = opensAbove ? "top" : "bottom";
+  };
+  const schedulePosition = () => window.requestAnimationFrame(reposition);
+  window.addEventListener("resize", schedulePosition, { passive: true });
+  window.addEventListener("scroll", schedulePosition, { capture: true, passive: true });
+  schedulePosition();
+
+  return {
+    reposition,
+    restore() {
+      if (disposed) return;
+      disposed = true;
+      window.removeEventListener("resize", schedulePosition);
+      window.removeEventListener("scroll", schedulePosition, true);
+      panel.hidden = true;
+      if (originalParent?.isConnected) {
+        if (originalNextSibling?.parentNode === originalParent) originalParent.insertBefore(panel, originalNextSibling);
+        else originalParent.append(panel);
+      } else {
+        panel.remove();
+      }
+      panel.className = originalClassName;
+      if (originalStyle === null) panel.removeAttribute("style");
+      else panel.setAttribute("style", originalStyle);
+      delete panel.dataset.placement;
+    },
+  };
+}
+
+function closeWebAutocomplete({ restoreFocus = false } = {}) {
   const active = state.webAutocomplete;
   if (!active) return;
   window.clearTimeout(active.timer);
   active.controller?.abort();
   active.menu.hidden = true;
   active.input.setAttribute("aria-expanded", "false");
+  active.portal?.restore();
   state.webAutocomplete = null;
+  if (restoreFocus && active.input.isConnected) active.input.focus({ preventScroll: true });
 }
 
 function existingWebFields(form) {
@@ -6459,6 +7195,7 @@ function webAutocompleteControl(form, descriptor, field) {
   input.setAttribute("role", "combobox");
   input.setAttribute("aria-autocomplete", "list");
   input.setAttribute("aria-expanded", "false");
+  input.placeholder = "Type to search";
   const listID = `completion-${descriptor.id}-${field.id}`.replace(/[^a-zA-Z0-9_-]/g, "-");
   input.setAttribute("aria-controls", listID);
   const menu = node("div", "web-autocomplete-menu floating-menu");
@@ -6524,12 +7261,14 @@ function webAutocompleteControl(form, descriptor, field) {
     }
     menu.hidden = !menu.childElementCount;
     input.setAttribute("aria-expanded", menu.hidden ? "false" : "true");
+    if (!menu.hidden) active?.portal?.reposition();
   };
 
   const complete = () => {
     closeWebAutocomplete();
     const active = { root, input, menu, timer: null, controller: null };
     state.webAutocomplete = active;
+    active.portal = mountWebOverlaySurface(input, menu);
     const source = String(input.value || "");
     if (staticChoices.length && source.length >= minimumCharacters) {
       const needle = caseSensitive ? source : source.toLocaleLowerCase();
@@ -6593,7 +7332,9 @@ function webAutocompleteControl(form, descriptor, field) {
     const options = Array.from(menu.querySelectorAll(".web-autocomplete-option"));
     const current = options.indexOf(document.activeElement);
     if (event.key === "Escape") {
-      closeWebAutocomplete();
+      event.preventDefault();
+      event.stopPropagation();
+      closeWebAutocomplete({ restoreFocus: true });
       return;
     }
     if (event.key === "ArrowDown" && options.length) {
@@ -6619,8 +7360,8 @@ function webAutocompleteControl(form, descriptor, field) {
       choose(document.activeElement, document.activeElement.completionItem);
     } else if (event.key === "Escape") {
       event.preventDefault();
-      closeWebAutocomplete();
-      input.focus({ preventScroll: true });
+      event.stopPropagation();
+      closeWebAutocomplete({ restoreFocus: true });
     }
   });
   root.append(input, menu);
@@ -6639,11 +7380,19 @@ function closeWebCombobox({ restoreFocus = false } = {}) {
   if (!active) return;
   active.menu.hidden = true;
   active.trigger.setAttribute("aria-expanded", "false");
+  active.portal?.restore();
   state.webCombobox = null;
   if (restoreFocus && active.trigger.isConnected) active.trigger.focus({ preventScroll: true });
 }
 
-function webChoiceControl({ name, choices, value = "", placeholder = "Choose an option", label }) {
+function webChoiceControl({
+  name,
+  choices,
+  value = "",
+  placeholder = "Choose an option",
+  label,
+  preserveCurrentLabel = true,
+}) {
   const root = node("div", "web-combobox");
   // Preserve an authoritative stored value even when a refreshed choice list
   // no longer includes it. The user must see what is saved rather than have
@@ -6656,21 +7405,29 @@ function webChoiceControl({ name, choices, value = "", placeholder = "Choose an 
       effectiveChoices.unshift({
         ...current,
         current: true,
-        label: keepCurrentValueLabel(current.label || value),
-        title: keepCurrentValueLabel(current.label || value),
+        label: preserveCurrentLabel
+          ? keepCurrentValueLabel(current.label || value)
+          : current.label || value,
+        title: preserveCurrentLabel
+          ? keepCurrentValueLabel(current.label || value)
+          : current.title || current.label || value,
       });
     } else if (currentIndex === 0) {
       effectiveChoices[0] = {
         ...effectiveChoices[0],
         current: true,
-        label: keepCurrentValueLabel(effectiveChoices[0].label || value),
-        title: keepCurrentValueLabel(effectiveChoices[0].label || value),
+        label: preserveCurrentLabel
+          ? keepCurrentValueLabel(effectiveChoices[0].label || value)
+          : effectiveChoices[0].label || value,
+        title: preserveCurrentLabel
+          ? keepCurrentValueLabel(effectiveChoices[0].label || value)
+          : effectiveChoices[0].title || effectiveChoices[0].label || value,
       };
     } else if (currentIndex < 0) {
       effectiveChoices.unshift({
         value,
-        label: keepCurrentValueLabel(value),
-        title: keepCurrentValueLabel(value),
+        label: preserveCurrentLabel ? keepCurrentValueLabel(value) : value,
+        title: preserveCurrentLabel ? keepCurrentValueLabel(value) : value,
         current: true,
       });
     }
@@ -6679,12 +7436,15 @@ function webChoiceControl({ name, choices, value = "", placeholder = "Choose an 
   input.type = "hidden";
   input.name = name;
   input.value = effectiveChoices.some((choice) => choice.value === value) ? value : "";
+  input.dataset.webChoiceInput = "true";
+  input.dataset.webChoiceLabel = label || placeholder;
 
   const trigger = node("button", "web-combobox-trigger");
   trigger.type = "button";
   trigger.setAttribute("aria-haspopup", "listbox");
   trigger.setAttribute("aria-expanded", "false");
   trigger.setAttribute("aria-label", label);
+  trigger.dataset.webChoiceTrigger = "true";
   const triggerValue = node("span", "web-combobox-value");
   const chevron = icon("caret-down", "control-icon chevron");
   trigger.append(triggerValue, chevron);
@@ -6699,6 +7459,8 @@ function webChoiceControl({ name, choices, value = "", placeholder = "Choose an 
     triggerValue.textContent = selected?.label || placeholder;
     trigger.classList.toggle("is-placeholder", !selected);
     trigger.title = selected?.title || selected?.value || "";
+    trigger.removeAttribute("aria-invalid");
+    root.querySelector("[data-web-choice-error]")?.remove();
     for (const option of menu.querySelectorAll("[data-choice-value]")) {
       const isSelected = option.dataset.choiceValue === nextValue;
       option.setAttribute("aria-selected", isSelected ? "true" : "false");
@@ -6725,7 +7487,9 @@ function webChoiceControl({ name, choices, value = "", placeholder = "Choose an 
     closeWebCombobox();
     menu.hidden = false;
     trigger.setAttribute("aria-expanded", "true");
-    state.webCombobox = { root, trigger, menu };
+    const portal = mountWebOverlaySurface(trigger, menu);
+    state.webCombobox = { root, trigger, menu, portal };
+    portal.reposition();
     const selected = menu.querySelector("[aria-selected='true']");
     (selected || menu.querySelector(".web-combobox-option"))?.focus({ preventScroll: true });
   };
@@ -6748,6 +7512,7 @@ function webChoiceControl({ name, choices, value = "", placeholder = "Choose an 
     if (event.key === "End") target = options[options.length - 1];
     if (event.key === "Escape") {
       event.preventDefault();
+      event.stopPropagation();
       closeWebCombobox({ restoreFocus: true });
       return;
     }
@@ -6759,7 +7524,50 @@ function webChoiceControl({ name, choices, value = "", placeholder = "Choose an 
   root.append(input, trigger, menu);
   update(input.value);
   WEB_COMBOBOX_UPDATERS.set(input, update);
-  return { root, input };
+  return { root, input, trigger };
+}
+
+function reportWebFormValidity(form) {
+  for (const input of form.querySelectorAll("input[type='hidden'][data-web-choice-input][required]")) {
+    if (String(input.value || "").trim()) continue;
+    const root = input.closest(".web-combobox");
+    const trigger = root?.querySelector("[data-web-choice-trigger]");
+    const label = input.dataset.webChoiceLabel || "This choice";
+    trigger?.setAttribute("aria-invalid", "true");
+    if (root && !root.querySelector("[data-web-choice-error]")) {
+      const error = node("p", "form-error", `${label} is required.`);
+      error.dataset.webChoiceError = "true";
+      root.append(error);
+    }
+    trigger?.focus({ preventScroll: true });
+    announce(`${label} is required.`);
+    return false;
+  }
+  return form.reportValidity();
+}
+
+let fieldSequence = 0;
+
+// Keep names and hints tied to the visible input. Never derive DOM IDs from
+// provider or object metadata. A custom choice already names its button.
+function connectFormField(wrap, input) {
+  const control = input?.type === "hidden" ? wrap.querySelector(".web-combobox-trigger") : input;
+  const title = wrap.querySelector(".field-label");
+  if (!title || !control) return;
+  const id = `generated-field-${++fieldSequence}`;
+  const label = node("label", "field-label", title.textContent);
+  control.id ||= id;
+  label.htmlFor = control.id;
+  title.replaceWith(label);
+  const hint = wrap.querySelector(".field-hint") || wrap.querySelector(".boolean-field span");
+  if (hint) {
+    hint.id = `${id}-help`;
+    control.setAttribute("aria-describedby", hint.id);
+  }
+  if (control.type === "checkbox") {
+    label.id = `${id}-label`;
+    control.setAttribute("aria-labelledby", label.id);
+  }
 }
 
 function appendWorldField(form, descriptor) {
@@ -6792,7 +7600,7 @@ function appendWorldField(form, descriptor) {
       choices,
       value: choices.some((item) => item.value === state.snapshot?.selectedWorldID)
         ? state.snapshot.selectedWorldID
-        : choices[0].value,
+        : "",
       placeholder: "Choose World",
       label: "Choose the exact World for this action",
     });
@@ -6809,10 +7617,11 @@ function appendWorldField(form, descriptor) {
   wrap.append(node("span", "field-hint", lockedWorldID
     ? "This source is bound to this exact World."
     : "This selection applies only to this action and does not change the World workspace."));
+  connectFormField(wrap, wrap.querySelector("input"));
   form.append(wrap);
 }
 
-function appendGeneratedField(form, descriptor, field) {
+function appendGeneratedField(form, descriptor, field, profileAgentID) {
   const cardinality = cardinalityInfo(field);
   const kind = inputKind(field, descriptor);
   const wrap = node("div", "generated-field");
@@ -6824,7 +7633,15 @@ function appendGeneratedField(form, descriptor, field) {
   );
   wrap.append(header);
   let control;
-  if (isWorldFieldID(field.id)) {
+  if (field.id === "agent-id" && isExactID(profileAgentID)) {
+    const locked = node("div", "action-world-lock");
+    const agent = domainSnapshotFor("agentManager")?.agents.find((row) => row.id === profileAgentID);
+    control = node("input");
+    control.type = "hidden";
+    control.value = profileAgentID;
+    locked.append(node("span", "", agent?.name || "Selected agent"), node("code", "", profileAgentID), control);
+    wrap.append(locked);
+  } else if (isWorldFieldID(field.id)) {
     const lockedWorldID = isExactID(state.actionWorldLock) ? state.actionWorldLock : null;
     if (lockedWorldID) {
       const locked = node("div", "action-world-lock");
@@ -6851,7 +7668,11 @@ function appendGeneratedField(form, descriptor, field) {
         const choice = webChoiceControl({
           name: field.id,
           choices,
-          value: fieldInitialValue(field) || state.snapshot?.selectedWorldID || choices[0].value,
+          value: choices.some((item) => item.value === fieldInitialValue(field))
+            ? fieldInitialValue(field)
+            : choices.some((item) => item.value === state.snapshot?.selectedWorldID)
+              ? state.snapshot.selectedWorldID
+              : "",
           placeholder: "Choose World",
           label: `Choose ${field.label}`,
         });
@@ -6874,7 +7695,9 @@ function appendGeneratedField(form, descriptor, field) {
     const choice = webChoiceControl({
       name: field.id,
       choices,
-      value: fieldInitialValue(field) || choices[0].value,
+      value: choices.some((item) => item.value === fieldInitialValue(field))
+        ? fieldInitialValue(field)
+        : "",
       placeholder: `Choose ${field.label}`,
       label: `Choose ${field.label}`,
     });
@@ -6917,7 +7740,11 @@ function appendGeneratedField(form, descriptor, field) {
   control.addEventListener("input", markWebFieldDirty);
   control.addEventListener("change", markWebFieldDirty);
   control.required = cardinality.required && kind !== "boolean";
-  if (field.help && kind !== "boolean") wrap.append(node("span", "field-hint", field.help));
+  const visibleField = control.type !== "hidden" || control.dataset.webChoiceInput === "true";
+  if (field.help && kind !== "boolean" && visibleField) {
+    wrap.append(node("span", "field-hint", field.help));
+  }
+  connectFormField(wrap, control);
   form.append(wrap);
 }
 
@@ -7185,15 +8012,17 @@ function closeHelp({ restoreFocus = true } = {}) {
 }
 
 function setupBaseInteractions() {
+  setupPrimaryNavigation();
+  for (const button of elements.mapActions) {
+    markWebAction(button, { available: false });
+    button.addEventListener("click", () => applyViewAction(button.dataset.mapAction));
+  }
   wireSurface(elements.appViewTrigger, elements.appViewMenu);
   wireSurface(elements.worldTrigger, elements.worldMenu);
   markWebAction(elements.worldTemplateChoiceTrigger);
   wireSurface(elements.worldTemplateChoiceTrigger, elements.worldTemplateChoiceMenu);
   wireSurface(elements.agentChoiceTrigger, elements.agentChoiceMenu);
   wireSurface(elements.notificationTrigger, elements.notificationPopover, { focusFirst: false, focusPanel: true });
-  elements.worldObjectIndexButton?.addEventListener("click", () => {
-    void openWorldObjectIndex(elements.worldObjectIndexButton);
-  });
   wireSurface(elements.viewTrigger, elements.viewMenu);
   elements.cellQuickMenu.addEventListener("keydown", menuKeyboard);
   elements.worldCreateForm.addEventListener("submit", submitWorldCreation);
@@ -7411,10 +8240,12 @@ function setupBaseInteractions() {
     if (
       state.webCombobox
       && !state.webCombobox.root.contains(event.target)
+      && !state.webCombobox.menu.contains(event.target)
     ) closeWebCombobox();
     if (
       state.webAutocomplete
       && !state.webAutocomplete.root.contains(event.target)
+      && !state.webAutocomplete.menu.contains(event.target)
     ) closeWebAutocomplete();
     if (!state.activeSurface) return;
     const { trigger, panel } = state.activeSurface;
@@ -7520,7 +8351,11 @@ function setupBaseInteractions() {
     }
     if (event.key === "Escape") {
       if (!elements.inspectorBackdrop.hidden) closeInspector();
-      else closeActiveSurface();
+      else if (state.activeSurface) closeActiveSurface();
+      else if (!elements.sidebarBackdrop.hidden) {
+        setSidebarCollapsed(true);
+        elements.sidebarToggle.focus({ preventScroll: true });
+      }
     }
   });
 
@@ -7546,15 +8381,21 @@ function setupBaseInteractions() {
     finishSidebarResize();
     const collapsed = elements.appShell.dataset.sidebar !== "collapsed";
     setSidebarCollapsed(collapsed);
-    window.setTimeout(renderWorld, 230);
   });
 
   window.matchMedia("(max-width: 760px)").addEventListener("change", (event) => {
     if (event.matches) setSidebarCollapsed(true);
+    else updateMobileSidebarSurface();
   });
+  elements.sidebarBackdrop?.addEventListener("click", (event) => {
+    if (event.target !== elements.sidebarBackdrop) return;
+    setSidebarCollapsed(true);
+    elements.sidebarToggle.focus({ preventScroll: true });
+  });
+  updateMobileSidebarSurface();
 
   elements.inventoryShortcut.addEventListener("click", () => {
-    switchWebView("inventory");
+    void openWorldObjectIndex(elements.inventoryShortcut);
   });
   elements.settingsButton.addEventListener("click", () => {
     switchWebView("settings");
@@ -7567,9 +8408,8 @@ function setupBaseInteractions() {
   elements.helpSearch.addEventListener("input", renderHelpResults);
 
   elements.humanViewButton.addEventListener("click", () => {
-    restoreHumanViewForWorld(state.snapshot?.selectedWorldID, {
-      returnFocus: elements.humanViewButton,
-    });
+    const returnFocus = revealMapFromSidebar() ? null : elements.humanViewButton;
+    restoreHumanViewForWorld(state.snapshot?.selectedWorldID, { returnFocus });
   });
 
   elements.containerBack.addEventListener("click", async () => {
@@ -7777,7 +8617,7 @@ function setupWorldInput() {
     }
     if (event.key === "0") {
       event.preventDefault();
-      void restoreHumanViewForWorld(state.snapshot?.selectedWorldID, { historyMode: "replace" });
+      applyViewAction("recenter");
     }
     if (event.key === "Enter" || event.key === " ") {
       event.preventDefault();
@@ -7807,7 +8647,6 @@ async function start() {
     // reading, retaining, or exposing the fragment value.
     window.history.replaceState({}, "", `${window.location.pathname}${window.location.search}`);
   }
-  installGlassSurfaces();
   restoreSidebarWidth();
   if (isCompactSidebarViewport()) setSidebarCollapsed(true);
   setConsoleHeight(CONSOLE_DEFAULT_HEIGHT);
@@ -7816,11 +8655,20 @@ async function start() {
   renderCommandHighlight();
   renderConsoleContext();
   setWorldCommandAvailability(false);
-  renderGlobalWebState();
   setupInteractions();
+  renderGlobalWebState();
+  const initial = currentRoute();
   try {
-    const initial = currentRoute();
     const capabilitiesPromise = loadCapabilities({ preserveSelection: false });
+    // Management views are direct product projections.  They do not depend
+    // on a successful spatial World projection during startup; wait for the
+    // shared capability catalog, then let the selected domain load itself.
+    if (initial.view !== "world") {
+      await capabilitiesPromise;
+      updateRoute(initial, "replace");
+      switchWebView(initial.view, { historyMode: null });
+      return;
+    }
     const humanRoute = { world: initial.world, container: initial.container };
     if (initial.focus && initial.view === "world") updateRoute(humanRoute, "replace");
     if (isExactID(initial.world) && storedHumanView(initial.world)) {
@@ -7828,11 +8676,14 @@ async function start() {
     } else {
       const opened = await loadWorld({ route: humanRoute, mode: "reset-human" });
       const selectedWorldID = state.snapshot?.selectedWorldID;
-      if (opened && !initial.container && storedHumanView(selectedWorldID)) {
+      if (opened && state.webView === "world" && !initial.container && storedHumanView(selectedWorldID)) {
         await restoreHumanViewForWorld(selectedWorldID, { historyMode: "replace" });
       }
     }
     await capabilitiesPromise;
+    // A user can leave the map while the initial projection is in flight.
+    // Only the active view owns the URL and focus after that point.
+    if (state.webView !== "world") return;
     rememberWorldRoute();
     if (initial.view === "world") {
       switchWebView("world", { historyMode: null });
@@ -7841,6 +8692,14 @@ async function start() {
       switchWebView(initial.view, { historyMode: null });
     }
   } catch (error) {
+    if (initial.view !== "world") {
+      if (error?.code === "hostOffline" || isNetworkWebError(error)) {
+        markHostOffline(error.requestID);
+      }
+      updateRoute(initial, "replace");
+      switchWebView(initial.view, { historyMode: null });
+      return;
+    }
     if (error?.code === "hostOffline") {
       markHostOffline(error.requestID);
       if (state.webView === "world") renderUnavailable("The local mikrokhoros host is not running.");
@@ -7855,8 +8714,6 @@ async function start() {
     }
   }
 }
-
-start();
 
 /*
  * mikrokhoros Web projections
@@ -8174,518 +9031,130 @@ function restoreWorkspaceScroll(view = state.webView, key = workspaceScrollKey(v
   });
 }
 
-function normalizedDomainSnapshot(view, value) {
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("mikrokhoros Web returned an invalid view.");
-  // `worlds` is additive to the Inventory wire shape. A browser can still
-  // talk to an older local host while the new sidebar simply has no world
-  // groups to display.
-  if (view === "inventory" && !Array.isArray(value.worlds)) value = { ...value, worlds: [] };
-  if (view === "inventory") {
-    // Folder/package-era keys are accepted at the transport compatibility
-    // boundary, but they are not part of the canonical Inventory UI model.
-    // Strip them before storing the snapshot so no later renderer can
-    // accidentally make the old hierarchy active again.
-    const { folders: _folders, ...withoutFolders } = value;
-    const sources = Array.isArray(value.sources)
-      ? value.sources.map((source) => {
-        if (!source || typeof source !== "object" || Array.isArray(source)) return source;
-        const { folderID: _folderID, ...withoutFolderID } = source;
-        return withoutFolderID;
-      })
-      : value.sources;
-    const counts = value.counts && typeof value.counts === "object" && !Array.isArray(value.counts)
-      ? { ...value.counts }
-      : value.counts;
-    if (counts && typeof counts === "object" && !Array.isArray(counts)) delete counts.folders;
-    value = { ...withoutFolders, sources, counts };
-  }
-  const arrays = {
-    agentManager: ["agents"],
-    // Inventory navigation is scoped by General/World.  Older hosts may
-    // still send `folders`; the compatibility decoder ignores that extra
-    // implementation detail instead of requiring it from canonical hosts.
-    inventory: ["sources", "worlds"],
-    templates: ["templates"],
-    settings: ["groups", "adapters"],
-  };
-  for (const key of arrays[view] || []) {
-    if (!Array.isArray(value[key])) throw new Error("mikrokhoros Web returned an incomplete view.");
-  }
-  const boundedText = (candidate, maximum = 1024) => (
-    typeof candidate === "string" && candidate.length <= maximum
-  );
-  const boundedString = (candidate, maximum = 1024) => (
-    boundedText(candidate, maximum) && candidate.length > 0
-  );
-  const boundedArray = (candidate, item = boundedString, maximum = 512) => (
-    Array.isArray(candidate) && candidate.length <= maximum && candidate.every(item)
-  );
-  const count = (candidate, maximum = 1_000_000) => (
-    Number.isSafeInteger(candidate) && candidate >= 0 && candidate <= maximum
-  );
-  const identifier = (candidate) => isExactID(candidate);
-  const optionalText = (candidate, maximum = 1024) => (
-    candidate === undefined || candidate === null || boundedText(candidate, maximum)
-  );
-  const optionalIdentifier = (candidate) => (
-    candidate === undefined || candidate === null || identifier(candidate)
-  );
-  const dateValue = (candidate) => boundedString(candidate, 128);
-  const coordinate = (candidate) => (
-    candidate
-    && typeof candidate === "object"
-    && !Array.isArray(candidate)
-    && Number.isSafeInteger(candidate.x)
-    && Number.isSafeInteger(candidate.y)
-  );
-  const visual = (candidate) => isVisualIdentity(candidate);
-  const optionalVisual = (candidate) => candidate === undefined || candidate === null || visual(candidate);
-  const validMap = (candidate, valueCheck, maximum = 512) => (
-    candidate
-    && typeof candidate === "object"
-    && !Array.isArray(candidate)
-    && Object.keys(candidate).length <= maximum
-    && Object.entries(candidate).every(([key, entry]) => boundedString(key, 256) && valueCheck(entry, key))
-  );
-  const boundedJSON = (candidate, depth = 0, maximumString = 512) => {
-    if (depth > 4) return false;
-    if (candidate === null || typeof candidate === "boolean") return true;
-    if (typeof candidate === "string") return boundedText(candidate, maximumString);
-    if (typeof candidate === "number") return Number.isFinite(candidate);
-    if (Array.isArray(candidate)) return candidate.length <= 64 && candidate.every((entry) => boundedJSON(entry, depth + 1, maximumString));
-    if (typeof candidate === "object") {
-      const keys = Object.keys(candidate);
-      return keys.length <= 64 && keys.every((key) => boundedString(key, 128))
-        && keys.every((key) => boundedJSON(candidate[key], depth + 1, maximumString));
-    }
-    return false;
-  };
+const catalogValidators = { isExactID, isVisualIdentity, strictWebObject, strictWebString };
 
-  const managementKinds = new Set(["text", "integer", "decimal", "boolean", "choice", "url", "path", "secret"]);
-  const managementControls = new Set([
-    "short_text", "long_text", "integer", "decimal", "toggle", "select",
-    "autocomplete", "list", "navigation", "object_selector", "secret",
-  ]);
-  const managementScopes = new Set(["inventory", "world", "both"]);
-  const managementSources = new Set(["summary", "configuration", "state"]);
-  const validKindMap = (candidate, allowedKeys = null) => validMap(
-    candidate,
-    (entry, key) => (!allowedKeys || allowedKeys.has(key)) && managementKinds.has(entry),
-    64,
-  );
-  const validManagementField = (field) => {
-    if (!field || typeof field !== "object" || Array.isArray(field)) return false;
-    if (!boundedString(field.id, 128) || !boundedString(field.label, 256) || !boundedText(field.summary, 1024)) return false;
-    if (!managementKinds.has(field.kind) || typeof field.required !== "boolean" || typeof field.deployable !== "boolean") return false;
-    if (field.control !== undefined && field.control !== null
-      && (!boundedString(field.control, 64) || !managementControls.has(field.control))) return false;
-    if (field.valueShape !== undefined && field.valueShape !== null
-      && !["scalar", "repeated"].includes(field.valueShape)) return false;
-    if (field.optionSource !== undefined && field.optionSource !== null
-      && !["static", "dynamic"].includes(field.optionSource)) return false;
-    if (field.completion !== undefined && field.completion !== null) {
-      const completion = field.completion;
-      if (!completion || typeof completion !== "object" || Array.isArray(completion)
-        || Object.keys(completion).some((key) => !["minimumCharacters", "maximumSuggestions", "caseSensitive"].includes(key))
-        || !Number.isSafeInteger(completion.minimumCharacters)
-        || completion.minimumCharacters < 0 || completion.minimumCharacters > 1_048_576
-        || !Number.isSafeInteger(completion.maximumSuggestions)
-        || completion.maximumSuggestions < 1 || completion.maximumSuggestions > 64
-        || typeof completion.caseSensitive !== "boolean") return false;
-    }
-    if (!boundedArray(field.choices, (entry) => boundedString(entry, 256), 64)) return false;
-    if (field.kind === "choice" && field.choices.length === 0 && field.optionSource !== "dynamic") return false;
-    if (!(["choice", "select", "autocomplete"].includes(field.kind)
-      || ["select", "autocomplete"].includes(field.control))
-      && field.choices.length !== 0) return false;
-    if (field.defaultValue !== undefined && field.defaultValue !== null) {
-      if (!boundedJSON(field.defaultValue) || field.kind === "secret") return false;
-    }
-    if (field.currentValue !== undefined && field.currentValue !== null) {
-      if (!boundedJSON(field.currentValue, 0, 256 * 1024) || field.kind === "secret") return false;
-    }
-    if (field.effectiveValue !== undefined && field.effectiveValue !== null) {
-      if (!boundedJSON(field.effectiveValue, 0, 256 * 1024) || field.kind === "secret") return false;
-    }
-    if (field.valueSource !== undefined && field.valueSource !== null
-      && !["stored", "inherited_from_general", "default", "redacted", "absent"].includes(field.valueSource)) return false;
-    if (field.credentialSource !== undefined && field.credentialSource !== null
-      && !["local", "general", "cleared", "absent"].includes(field.credentialSource)) return false;
-    if (field.kind !== "secret" && field.credentialSource !== undefined && field.credentialSource !== null) return false;
-    if (field.valueSource === "redacted"
-      && (field.currentValue !== undefined && field.currentValue !== null
-        || field.effectiveValue !== undefined && field.effectiveValue !== null)) return false;
-    if (field.minimum !== undefined && field.minimum !== null && !Number.isFinite(field.minimum)) return false;
-    if (field.maximum !== undefined && field.maximum !== null && !Number.isFinite(field.maximum)) return false;
-    if (field.minimum !== undefined && field.minimum !== null && field.maximum !== undefined && field.maximum !== null
-      && field.minimum > field.maximum) return false;
-    if (field.minimumCharacters !== undefined && field.minimumCharacters !== null
-      && (!Number.isSafeInteger(field.minimumCharacters) || field.minimumCharacters < 0)) return false;
-    if (field.maximumCharacters !== undefined && field.maximumCharacters !== null
-      && (!Number.isSafeInteger(field.maximumCharacters) || field.maximumCharacters < 0)) return false;
-    if (field.minimumCharacters !== undefined && field.minimumCharacters !== null
-      && field.maximumCharacters !== undefined && field.maximumCharacters !== null
-      && field.minimumCharacters > field.maximumCharacters) return false;
-    return true;
-  };
-  const validManagementAction = (action) => {
-    if (!action || typeof action !== "object" || Array.isArray(action)) return false;
-    if (!boundedString(action.id, 128) || !boundedText(action.summary, 1024)) return false;
-    if (!boundedArray(action.parameters, (entry) => boundedString(entry, 128), 32)
-      || new Set(action.parameters).size !== action.parameters.length) return false;
-    const parameters = new Set(action.parameters);
-    if (action.inputFields !== undefined && action.inputFields !== null) {
-      if (!boundedArray(action.inputFields, validManagementField, 32)) return false;
-      const inputFieldIDs = new Set();
-      if (!action.inputFields.every((field) => parameters.has(field.id)
-        && !inputFieldIDs.has(field.id)
-        && (inputFieldIDs.add(field.id) || true))) return false;
-    }
-    if (!validKindMap(action.inputTypes, parameters)) return false;
-    if (!validMap(action.inputDefaults, (entry, key) => parameters.has(key) && boundedJSON(entry), 32)) return false;
-    if (!validMap(
-      action.inputChoices,
-      (entry, key) => parameters.has(key) && boundedArray(entry, (choice) => boundedString(choice, 256), 64),
-      32,
-    )) return false;
-    if (typeof action.mutating !== "boolean" || !managementScopes.has(action.scope)) return false;
-    if (!boundedArray(action.requiredCapabilityIDs, (entry) => boundedString(entry, 128), 32)) return false;
-    if (!validKindMap(action.result)) return false;
-    return true;
-  };
-  const validManagementView = (viewValue) => (
-    viewValue
-    && typeof viewValue === "object"
-    && !Array.isArray(viewValue)
-    && boundedString(viewValue.id, 128)
-    && boundedText(viewValue.summary, 1024)
-    && boundedString(viewValue.source, 64)
-    && managementSources.has(viewValue.source)
-    && managementScopes.has(viewValue.scope)
-    && validKindMap(viewValue.result)
-  );
-  const validManagementReport = (report) => (
-    report
-    && typeof report === "object"
-    && !Array.isArray(report)
-    && boundedString(report.type, 128)
-    && boundedText(report.summary, 1024)
-    && Number.isSafeInteger(report.maximumTitleCharacters)
-    && report.maximumTitleCharacters > 0
-    && report.maximumTitleCharacters <= 8_192
-    && Number.isSafeInteger(report.maximumBodyCharacters)
-    && report.maximumBodyCharacters > 0
-    && report.maximumBodyCharacters <= 1_048_576
-    && (report.maximumPayloadBytes === undefined || report.maximumPayloadBytes === null
-      || (Number.isSafeInteger(report.maximumPayloadBytes) && report.maximumPayloadBytes > 0 && report.maximumPayloadBytes <= 1_048_576))
-    && validKindMap(report.payload)
-  );
-  const validManagementContract = (management) => (
-    management
-    && typeof management === "object"
-    && !Array.isArray(management)
-    && boundedArray(management.fields, validManagementField)
-    && boundedArray(management.actions, validManagementAction)
-    && boundedArray(management.views, validManagementView)
-    && boundedArray(
-      management.notifications !== undefined ? management.notifications : management.reports,
-      validManagementReport,
-    )
-    && !(management.notifications !== undefined && management.reports !== undefined)
-  );
-  const validInventoryComposition = (composition) => {
-    // Composition is optional for a legacy/partially available source, but a
-    // present value is a bounded definition graph, not arbitrary package
-    // metadata. Keep owned children inside their source and require one
-    // explicit root so the browser cannot manufacture extra Inventory cards.
-    if (composition === undefined || composition === null) return true;
-    if (!Array.isArray(composition) || composition.length === 0 || composition.length > 256) return false;
-    const nodeIDs = new Set();
-    let sourceCount = 0;
-    for (const entry of composition) {
-      if (!strictWebObject(entry)) return false;
-      const allowed = new Set(["nodeKey", "title", "summary", "parentNodeKey", "kind"]);
-      if (Object.keys(entry).some((key) => !allowed.has(key))) return false;
-      if (!strictWebString(entry.nodeKey, 128)
-        || !strictWebString(entry.title, 256)
-        || !strictWebString(entry.summary, 1_024, { empty: true })
-        || !["source", "owned"].includes(entry.kind)
-        || (entry.parentNodeKey !== undefined && entry.parentNodeKey !== null
-          && !strictWebString(entry.parentNodeKey, 128))
-        || nodeIDs.has(entry.nodeKey)) return false;
-      nodeIDs.add(entry.nodeKey);
-      if (entry.kind === "source") {
-        sourceCount += 1;
-        if (entry.nodeKey !== "root"
-          || (entry.parentNodeKey !== undefined && entry.parentNodeKey !== null)) return false;
-      } else if (entry.parentNodeKey === undefined || entry.parentNodeKey === null) {
-        return false;
-      }
-    }
-    if (sourceCount !== 1 || !nodeIDs.has("root")) return false;
-    return composition.every((entry) => (
-      entry.kind === "source"
-      || nodeIDs.has(entry.parentNodeKey)
-      && entry.parentNodeKey !== entry.nodeKey
-    ));
-  };
-  const validManagementSummary = (management) => (
-    management
-    && typeof management === "object"
-    && !Array.isArray(management)
-    && count(management.fieldCount, 512)
-    && count(management.actionCount, 512)
-    && count(management.viewCount, 512)
-  );
-  const validNotificationSummary = (notifications) => (
-    notifications
-    && typeof notifications === "object"
-    && !Array.isArray(notifications)
-    && count(notifications.unreadCount, 64)
-    && typeof notifications.canRetry === "boolean"
-  );
-  const validPresence = (presence) => {
-    if (presence === undefined || presence === null) return true;
-    if (
-      !presence
-      || typeof presence !== "object"
-      || Array.isArray(presence)
-      || typeof presence.isActive !== "boolean"
-      || !identifier(presence.worldID)
-      || !optionalText(presence.worldName, 128)
-      || !identifier(presence.containerID)
-      || !coordinate(presence.coordinate)
-      || !boundedArray(
-        presence.equipment,
-        (item) => item && typeof item === "object" && !Array.isArray(item)
-          && identifier(item.id) && boundedString(item.name, 128) && visual(item.visual),
-        4,
-      )
-      || !count(presence.equipmentCount, 4)
-      || presence.equipmentCount < presence.equipment.length
-      || !boundedArray(
-        presence.lifecycle,
-        (item) => item && typeof item === "object" && !Array.isArray(item)
-          && boundedString(item.role, 64) && boundedString(item.label, 128)
-          && identifier(item.id) && boundedString(item.name, 128) && visual(item.visual)
-          && (item.subtitle === undefined || item.subtitle === null || boundedString(item.subtitle, 128)),
-        16,
-      )
-      || !Array.isArray(presence.holdings)
-      || presence.holdings.length !== 4
-      || !presence.holdings.every((item) => (
-        item && typeof item === "object" && !Array.isArray(item)
-        && Number.isSafeInteger(item.slot) && item.slot >= 1 && item.slot <= 4
-        && optionalIdentifier(item.objectID) && optionalText(item.name, 128) && optionalVisual(item.visual)
-      ))
-      || new Set(presence.holdings.map((item) => item.slot)).size !== 4
-      || !optionalIdentifier(presence.primaryHoldingID)
-      || !validNotificationSummary(presence.notifications)
-    ) return false;
-    return true;
-  };
-
-  if (view === "agentManager") {
-    if (!value.agents.every((agent) => (
-      agent
-      && typeof agent === "object"
-      && !Array.isArray(agent)
-      && identifier(agent.id)
-      && boundedString(agent.name, 128)
-      && Number.isSafeInteger(agent.maximumActionsPerResponse)
-      && agent.maximumActionsPerResponse >= 0
-      && agent.maximumActionsPerResponse <= 1_000_000
-      && typeof agent.hasProfile === "boolean"
-      && (agent.profileValues === undefined || agent.profileValues === null || (
-        strictWebObject(agent.profileValues)
-        && Object.keys(agent.profileValues).every((key) => [
-          "adapter", "model", "name", "endpoint", "working-directory", "credential-env",
-          "temperature", "max-output-tokens", "reasoning", "service-tier",
-        ].includes(key))
-        && Object.entries(agent.profileValues).every(([key, item]) => strictWebString(
-          item,
-          key === "working-directory" ? 4_096 : key === "credential-env" ? 128 : 2_048,
-          { empty: true },
-        ))
-      ))
-      && visual(agent.visual)
-      && validNotificationSummary(agent.notifications)
-      && validPresence(agent.activePresence)
-      && (agent.worldAssignment === undefined || agent.worldAssignment === null || (
-        typeof agent.worldAssignment === "object"
-        && !Array.isArray(agent.worldAssignment)
-        && identifier(agent.worldAssignment.worldID)
-        && dateValue(agent.worldAssignment.assignedAt)
-        && optionalText(agent.worldAssignment.worldName, 128)
-      ))
-      && dateValue(agent.createdAt)
-      && dateValue(agent.updatedAt)
-    ))) throw new Error("mikrokhoros Web returned an invalid Agent Manager view.");
-    if (!count(value.count) || value.count < value.agents.length) throw new Error("mikrokhoros Web returned an invalid Agent Manager count.");
-  }
-  if (view === "inventory") {
-    if (!value.sources.every((source) => (
-      source
-      && typeof source === "object"
-      && !Array.isArray(source)
-      && identifier(source.id)
-      && boundedString(source.name, 128)
-      && Number.isSafeInteger(source.revision)
-      && source.revision >= 0
-      && boundedArray(source.configurationFieldIDs, (item) => boundedString(item, 128))
-      && boundedArray(source.credentialFieldIDs, (item) => boundedString(item, 128))
-      && boundedArray(source.requestedCapabilityIDs, (item) => boundedString(item, 256))
-      && boundedArray(source.grantedCapabilityIDs, (item) => boundedString(item, 256))
-      && source.readiness && typeof source.readiness === "object" && !Array.isArray(source.readiness)
-      && typeof source.readiness.isReady === "boolean"
-      && boundedArray(source.readiness.missingConfigurationFieldIDs, (item) => boundedString(item, 128))
-      && boundedArray(source.readiness.missingCredentialFieldIDs, (item) => boundedString(item, 128))
-      && boundedArray(source.readiness.missingCapabilityIDs, (item) => boundedString(item, 256))
-      && validManagementContract(source.management)
-      && validInventoryComposition(source.composition)
-      && (source.scope === undefined || ["general", "world"].includes(source.scope))
-      && (source.origin === undefined || ["general", "world_direct", "forked_from_general"].includes(source.origin))
-      && optionalIdentifier(source.worldID)
-      && optionalIdentifier(source.parentSourceID)
-      && (source.inheritsFromGeneral === undefined || typeof source.inheritsFromGeneral === "boolean")
-      && optionalIdentifier(source.worldBindingID)
-      && (source.forkProvenance === undefined || source.forkProvenance === null || (
-        typeof source.forkProvenance === "object" && !Array.isArray(source.forkProvenance)
-        && identifier(source.forkProvenance.parentSourceID)
-        && Number.isSafeInteger(source.forkProvenance.parentRevision)
-        && source.forkProvenance.parentRevision >= 0
-        && dateValue(source.forkProvenance.forkedAt)
-      ))
-      && (source.templateSource === undefined || source.templateSource === null || (
-        typeof source.templateSource === "object" && !Array.isArray(source.templateSource)
-        && boundedString(source.templateSource.templateID, 512)
-        && boundedString(source.templateSource.templateVersion, 128)
-        && boundedString(source.templateSource.componentKey, 512)
-      ))
-      && visual(source.visual)
-      && dateValue(source.updatedAt)
-    ))) throw new Error("mikrokhoros Web returned an invalid Inventory source.");
-    if (!value.worlds.every((world) => (
-      world && typeof world === "object" && !Array.isArray(world)
-      && identifier(world.id) && boundedString(world.name, 256) && count(world.sourceCount)
-    ))) throw new Error("mikrokhoros Web returned an invalid Inventory World group.");
-    if (!value.counts || typeof value.counts !== "object" || Array.isArray(value.counts)
-      || !count(value.counts.sources) || !count(value.counts.readySources)
-      || value.counts.sources < value.sources.length) {
-      throw new Error("mikrokhoros Web returned invalid Inventory counts.");
-    }
-  }
-  if (view === "templates") {
-    if (!value.templates.every((template) => (
-      template && typeof template === "object" && !Array.isArray(template)
-      && boundedString(template.id, 512)
-      && boundedString(template.version, 128)
-      && boundedString(template.displayName, 512)
-      && boundedText(template.summary, 2048)
-      && boundedString(template.contentHash, 512)
-      // `trusted` was the original template projection flag.  Newer
-      // projections may call the same user-facing distinction `isBuiltIn`
-      // (or `builtIn`/`origin`) while retaining the rest of this shape.  The
-      // renderer already normalizes all of those spellings through
-      // templateIsBuiltIn; keep the transport validator equally compatible
-      // instead of rejecting a valid canonical snapshot before rendering it.
-      && (template.trusted === undefined || template.trusted === null || typeof template.trusted === "boolean")
-      && (template.isBuiltIn === undefined || template.isBuiltIn === null || typeof template.isBuiltIn === "boolean")
-      && (template.builtIn === undefined || template.builtIn === null || typeof template.builtIn === "boolean")
-      && (template.origin === undefined || template.origin === null || boundedString(template.origin, 64))
-      && (template.scope === undefined || template.scope === null || boundedString(template.scope, 64))
-      && boundedArray(template.components, (item) => (
-        item && typeof item === "object" && !Array.isArray(item)
-        && boundedString(item.key, 512)
-        && boundedString(item.inventoryName, 256)
-        && coordinate(item.requestedCoordinate)
-        && boundedArray(item.ownedObjectKeys, (entry) => boundedString(entry, 512))
-      ))
-      && boundedArray(template.placements, (item) => (
-        item && typeof item === "object" && !Array.isArray(item)
-        && boundedString(item.componentKey, 512)
-        && boundedString(item.kind, 128)
-        && boundedString(item.id, 512)
-        && boundedString(item.displayName, 512)
-        && optionalText(item.parentID, 512)
-        && (item.requestedCoordinate === undefined || item.requestedCoordinate === null || coordinate(item.requestedCoordinate))
-      ))
-    ))) throw new Error("mikrokhoros Web returned an invalid Templates view.");
-    if (!count(value.count)) throw new Error("mikrokhoros Web returned an invalid Templates count.");
-  }
-  if (view === "settings") {
-    if (!value.groups.every((group) => (
-      group && typeof group === "object" && !Array.isArray(group)
-      && boundedString(group.id, 128) && boundedString(group.label, 256)
-      && boundedArray(group.settings, (setting) => (
-        setting && typeof setting === "object" && !Array.isArray(setting)
-        && boundedString(setting.key, 256) && boundedString(setting.label, 256)
-        && boundedText(setting.value, 2048)
-      ))
-    ))) throw new Error("mikrokhoros Web returned an invalid Settings group.");
-    if (!value.adapters.every((adapter) => (
-      adapter && typeof adapter === "object" && !Array.isArray(adapter)
-      && boundedString(adapter.id, 256)
-      && boundedString(adapter.label, 256)
-      && typeof adapter.declared === "boolean"
-      && typeof adapter.detected === "boolean"
-      && (adapter.status == null || boundedString(adapter.status, 64))
-      && (adapter.executable == null || boundedString(adapter.executable, 256))
-      && (adapter.version == null || boundedText(adapter.version, 512))
-      && (adapter.auth == null || boundedString(adapter.auth, 64))
-      && (adapter.modelSource == null || boundedString(adapter.modelSource, 64))
-      && (adapter.models == null || boundedArray(adapter.models, (model) => boundedString(model, 256)))
-      && (adapter.reasoning == null || boundedArray(adapter.reasoning, (effort) => boundedString(effort, 64)))
-      && (adapter.serviceTiers == null || boundedArray(adapter.serviceTiers, (tier) => boundedString(tier, 128)))
-    ))) throw new Error("mikrokhoros Web returned an invalid Settings adapter.");
-    if (!value.status || typeof value.status !== "object" || Array.isArray(value.status)
-      || !["ready", "degraded", "unavailable"].includes(value.status.state)
-      || typeof value.status.hasCurrentWorld !== "boolean") {
-      throw new Error("mikrokhoros Web returned an invalid Settings status.");
-    }
-    if (!value.counts || typeof value.counts !== "object" || Array.isArray(value.counts)
-      || !count(value.counts.worlds) || !count(value.counts.agents)
-      || !count(value.counts.inventorySources)
-      || !count(value.counts.templates)) {
-      throw new Error("mikrokhoros Web returned invalid Settings counts.");
-    }
-    if (value.currentWorld !== undefined && value.currentWorld !== null && (
-      typeof value.currentWorld !== "object" || Array.isArray(value.currentWorld)
-      || !identifier(value.currentWorld.id) || !boundedString(value.currentWorld.name, 128)
-    )) throw new Error("mikrokhoros Web returned an invalid current World.");
-  }
-
-  const rawAvailability = value.availability;
-  const availability = rawAvailability === undefined
-    ? { state: "ready", issues: [] }
-    : rawAvailability;
-  if (
-    !availability
-    || typeof availability !== "object"
-    || !["ready", "degraded"].includes(availability.state)
-    || !Array.isArray(availability.issues)
-    || availability.issues.length > 32
-    || !availability.issues.every((issue) => (
-      issue
-      && typeof issue === "object"
-      && boundedString(issue.code, 64)
-      && boundedString(issue.scope, 64)
-      && (issue.subjectID === null || issue.subjectID === undefined || boundedString(issue.subjectID, 128))
-    ))
-    || (availability.state === "ready" && availability.issues.length > 0)
-  ) throw new Error("mikrokhoros Web returned invalid availability metadata.");
-  return { ...value, availability };
+function catalogFocus(view) {
+  const route = currentRoute();
+  const selection = state.domainSelections[view];
+  if (view === "templates") return route.template || selection?.templateKey;
+  const id = view === "inventory" ? route.source || selection?.source : route.agent || selection?.agent;
+  return isExactID(id) ? id : null;
 }
 
-async function loadDomainSnapshot(view = state.webView, { quiet = false } = {}) {
+function setPageSelection(view, snapshot) {
+  let selection = {};
+  if (view === "agentManager") selection = { agent: snapshot.agents[0]?.id || null };
+  if (view === "templates") selection = { templateKey: templateSelectionKey(snapshot.templates[0]) || null };
+  if (view === "inventory") {
+    selection = { source: null, group: snapshot.sources.length ? inventorySourceGroupID(snapshot.sources[0]) : "general" };
+  }
+  state.domainSelections[view] = selection;
+  updateRoute({
+    view,
+    agent: selection.agent,
+    template: selection.templateKey,
+    source: selection.source,
+    inventoryGroup: selection.group,
+  }, "replace");
+}
+
+function searchCatalog() {
+  const view = state.webView;
+  const page = domainSnapshotFor(view)?.page;
+  window.clearTimeout(state.catalogSearchTimer);
+  if (!page || view === "settings" || (page.total <= page.limit && !domainStatusFor(view).query)) {
+    renderDomainView();
+    return;
+  }
+  // Invalidate before the debounce window so the previous query cannot win.
+  cancelDomainRequests();
+  state.catalogSearchTimer = window.setTimeout(() => {
+    if (view === state.webView) void loadDomainSnapshot(view, { quiet: true, offset: 0 });
+  }, 160);
+}
+
+function catalogPager(page, label, onPage, { busy = false } = {}) {
+  if (!page || (!page.offset && page.nextOffset == null)) return null;
+  const nav = node("nav", "catalog-pager");
+  nav.setAttribute("aria-label", label);
+  const from = page.offset + 1;
+  const to = Math.min(page.total, page.offset + page.limit);
+  const range = node("span", "catalog-range", `${from}–${to} of ${page.total}`);
+  range.setAttribute("aria-live", "polite");
+  const control = (text, offset) => {
+    const button = node("button", "catalog-page-button");
+    button.type = "button";
+    button.setAttribute("aria-label", `${text} ${label.toLowerCase()}`);
+    button.title = button.getAttribute("aria-label");
+    button.append(icon("arrow-left", "control-icon"));
+    markWebAction(button);
+    button.disabled = busy || offset == null || !webActionsAllowed();
+    button.addEventListener("click", () => {
+      if (button.disabled || offset == null || !guardWebAction()) return;
+      void onPage(offset);
+    });
+    return button;
+  };
+  nav.append(control("Previous", page.previousOffset), range, control("Next", page.nextOffset));
+  return nav;
+}
+
+function appendMenuPager(menu, page, label, onPage) {
+  const pager = catalogPager(page, label, onPage);
+  if (!pager) return;
+  pager.setAttribute("role", "group");
+  for (const button of pager.querySelectorAll("button")) button.setAttribute("role", "menuitem");
+  menu.append(pager);
+}
+
+function focusChoicePage(menu) {
+  if (menu.hidden || state.activeSurface?.panel !== menu) return;
+  menu.scrollTop = 0;
+  menuItems(menu)[0]?.focus({ preventScroll: true });
+}
+
+function appendPartsPager(section, view, record, focus) {
+  const pager = catalogPager(record.partPage, "Objects", async (partOffset) => {
+    const snapshot = await loadDomainSnapshot(view, { quiet: true, focus, partOffset });
+    if (snapshot && state.webView === view) {
+      elements.workspaceContent.querySelector(".catalog-pager button:enabled")?.focus({ preventScroll: true });
+    }
+  }, { busy: domainStatusFor(view).loading });
+  if (pager) section.append(pager);
+}
+
+async function loadDomainSnapshot(view = state.webView, { quiet = false, offset, focus, partOffset } = {}) {
   if (!DOMAIN_ENDPOINTS[view]) return null;
   const runtime = nativeState();
-  runtime.domainRequests.get(view)?.abort();
-  const controller = new AbortController();
-  const generation = (runtime.domainGenerations.get(view) || 0) + 1;
-  runtime.domainGenerations.set(view, generation);
+  if (state.webLifecycle === WEB_LIFECYCLE_STATES.hostOffline) {
+    const previousSnapshot = runtime.domainSnapshots.get(view) || null;
+    const requestID = boundedRequestID(state.webLifecycleRequestID);
+    const error = webClientError(
+      "hostOffline",
+      "The local mikrokhoros host is not running. Restart khoros web, then reopen the newest complete launch link or retry this connection.",
+      { requestID },
+    );
+    runtime.domainStatuses.set(view, {
+      ...domainStatusFor(view),
+      loading: false,
+      stale: Boolean(previousSnapshot),
+      snapshot: previousSnapshot,
+      error,
+      requestID,
+    });
+    if (state.webView === view) renderDomainView();
+    return null;
+  }
+  const request = startCatalogRequest(runtime, view);
   const previous = domainStatusFor(view);
-  runtime.domainRequests.set(view, controller);
+  const generation = request.generation;
+  const active = view === state.webView && view !== "settings";
+  const query = active ? elements.domainSearch.value.trim() : "";
+  const identity = focus || (active && offset === undefined ? catalogFocus(view) : null);
+  const path = catalogURL(DOMAIN_ENDPOINTS[view], {
+    offset: offset ?? (active && !identity && query === previous.query ? previous.snapshot?.page?.offset : undefined),
+    focus: identity, partOffset, query,
+  });
   runtime.domainStatuses.set(view, {
     ...previous,
     generation,
@@ -8700,19 +9169,19 @@ async function loadDomainSnapshot(view = state.webView, { quiet = false } = {}) 
   try {
     const snapshot = normalizedDomainSnapshot(
       view,
-      await requestJSON(DOMAIN_ENDPOINTS[view], { signal: controller.signal }),
+      await requestJSON(path, { signal: request.signal }),
+      catalogValidators,
     );
-    if (
-      runtime.domainRequests.get(view) !== controller
-      || runtime.domainGenerations.get(view) !== generation
-    ) return null;
+    if (!request.current()) return null;
     runtime.domainSnapshots.set(view, snapshot);
-    runtime.domainSelections[view] = domainSelectionFromRoute(view, snapshot);
+    if (offset !== undefined && state.webView === view) setPageSelection(view, snapshot);
+    else runtime.domainSelections[view] = domainSelectionFromRoute(view, snapshot);
     runtime.domainStatuses.set(view, {
       ...domainStatusFor(view),
       generation,
       loading: false,
       stale: false,
+      query,
       snapshot,
       availability: snapshot.availability,
       error: null,
@@ -8733,10 +9202,7 @@ async function loadDomainSnapshot(view = state.webView, { quiet = false } = {}) 
     ) {
       error = responseInvalidError(error.requestID);
     }
-    if (
-      runtime.domainRequests.get(view) === controller
-      && runtime.domainGenerations.get(view) === generation
-    ) {
+    if (request.current()) {
       runtime.domainStatuses.set(view, {
         ...domainStatusFor(view),
         generation,
@@ -8751,7 +9217,7 @@ async function loadDomainSnapshot(view = state.webView, { quiet = false } = {}) 
     }
     return null;
   } finally {
-    if (runtime.domainRequests.get(view) === controller) runtime.domainRequests.delete(view);
+    request.finish();
   }
 }
 
@@ -8792,8 +9258,12 @@ function sectionHeading(text) {
   return node("h2", "domain-sidebar-heading", text);
 }
 
-function noContent(title, copy, iconName = "sparkle") {
-  const empty = node("section", "native-empty-state");
+function noContent(title, copy, iconName = "sparkle", { state: stateKind = "empty" } = {}) {
+  const semanticState = ["loading", "error", "empty"].includes(stateKind)
+    ? stateKind
+    : "empty";
+  const empty = node("section", `native-empty-state native-state-${semanticState} is-${semanticState}`);
+  empty.dataset.state = semanticState;
   empty.tabIndex = -1;
   empty.append(icon(iconName, "native-empty-icon"), node("h2", "", title), node("p", "", copy));
   return empty;
@@ -9015,6 +9485,13 @@ function renderDomainSidebar(view, snapshot) {
   clearNode(elements.domainSidebarAction);
   const selected = nativeState().domainSelections[view] || {};
   if (!snapshot) return;
+  const pager = catalogPager(snapshot.page, WEB_VIEW_META[view].label, async (offset) => {
+    const updated = await loadDomainSnapshot(view, { offset, quiet: true });
+    if (!updated || view !== state.webView) return;
+    elements.domainSidebarContent.scrollTop = 0;
+    elements.domainSidebarContent.querySelector(".catalog-pager button:enabled")?.focus({ preventScroll: true });
+  }, { busy: domainStatusFor(view).loading });
+  if (pager) elements.domainSidebarContent.append(pager);
   if (view === "agentManager") {
     const filters = agentManagerFilterState();
     const filterControls = node("div", "domain-sidebar-action-stack");
@@ -9072,7 +9549,7 @@ function renderDomainSidebar(view, snapshot) {
       row.addEventListener("click", () => selectDomainEntity("agentManager", { agent: agent.id }));
       list.append(row);
     }
-    if (!agents.length) list.append(node("p", "domain-sidebar-empty", "No agents yet."));
+    if (!agents.length) list.append(node("p", "domain-sidebar-empty", snapshot.count ? "No matching agents on this page." : "No agents yet."));
     elements.domainSidebarContent.append(list);
     elements.domainSidebarAction.append(nativeActionButton("New agent", "user-plus", NATIVE_ACTION_CANDIDATES.newAgent, {}, { primary: true }));
     return;
@@ -9083,10 +9560,10 @@ function renderDomainSidebar(view, snapshot) {
     const visibleGroups = query
       ? groups.filter((group) => (
         String(group.name || "").toLocaleLowerCase().includes(query)
-        || group.sources.some((source) => String(source.name || "").toLocaleLowerCase().includes(query))
+        || group.sources.some((source) => `${source.name} ${source.id}`.toLocaleLowerCase().includes(query))
       ))
       : groups;
-    elements.domainSidebarContent.append(sectionHeading("Inventory"));
+    elements.domainSidebarContent.append(sectionHeading("Source groups"));
     const list = node("div", "domain-entity-list inventory-group-list");
     for (const group of visibleGroups) {
       const row = node("button", "domain-entity-row inventory-group-row");
@@ -9096,6 +9573,7 @@ function renderDomainSidebar(view, snapshot) {
       if (isSelected) row.setAttribute("aria-current", "page");
       row.append(icon(group.id === "general" ? "archive" : "globe", "domain-row-icon"));
       const copy = node("span", "domain-row-copy");
+      row.setAttribute("aria-label", `${group.name}, ${group.sources.length} source${group.sources.length === 1 ? "" : "s"}`);
       copy.append(node("span", "domain-row-label", group.name));
       copy.append(node("span", "domain-row-meta", `${group.sources.length} source${group.sources.length === 1 ? "" : "s"}`));
       row.append(copy);
@@ -9141,12 +9619,14 @@ function renderDomainSidebar(view, snapshot) {
   if (view === "settings") {
     elements.domainSidebarContent.append(sectionHeading("Settings"));
     const list = node("div", "domain-entity-list");
-    for (const group of settingsSections(snapshot)) {
+    const sections = filterDomainItems(settingsSections(snapshot), ["label"]);
+    for (const group of sections) {
       const row = domainButton(group.label, settingsIcon(group.id), () => selectDomainEntity("settings", { setting: group.id }), {
         selected: selected.setting === group.id,
       });
       list.append(row);
     }
+    if (!sections.length) list.append(node("p", "domain-sidebar-empty", "No matching settings."));
     elements.domainSidebarContent.append(list);
     const actions = node("div", "domain-sidebar-action-stack");
     actions.append(
@@ -9220,18 +9700,20 @@ function lastSuccessfulLabel(timestamp) {
 }
 
 function domainUnavailableContent(view, status) {
+  const offline = status.error?.code === "hostOffline";
   const card = noContent(
     webViewErrorTitle(view, status.error),
-    webViewErrorDescription(view, status.error),
-    status.error?.code === "hostOffline" ? "circle-notch" : "warning-circle",
+    offline
+      ? "The local mikrokhoros host is not running. Restart khoros web, then reopen the newest complete launch link or retry this connection."
+      : webViewErrorDescription(view, status.error),
+    offline ? "circle-notch" : "warning-circle",
+    { state: "error" },
   );
   const actions = node("div", "native-empty-actions");
-  if (status.error?.code !== "hostOffline") {
-    const retry = node("button", "native-button", "Retry");
-    retry.type = "button";
-    retry.addEventListener("click", () => retryDomainView(view));
-    actions.append(retry);
-  }
+  const retry = node("button", "native-button", offline ? "Retry connection" : "Retry");
+  retry.type = "button";
+  retry.addEventListener("click", offline ? retryWebConnection : () => retryDomainView(view));
+  actions.append(retry);
   if (status.requestID) {
     actions.append(node("code", "native-error-reference", `Request ${status.requestID}`));
   }
@@ -9242,7 +9724,11 @@ function domainUnavailableContent(view, status) {
 function renderDomainStatus(view, snapshot, status) {
   const target = elements.workspaceState;
   target.replaceChildren();
-  target.classList.remove("is-error", "is-stale");
+  target.classList.remove("is-error", "is-stale", "is-loading", "is-empty", "is-degraded");
+  for (const semanticState of ["loading", "error", "empty", "degraded"]) {
+    target.classList.remove(`state-${semanticState}`);
+  }
+  delete target.dataset.state;
   const availability = snapshot?.availability || status.availability;
   const degraded = availability?.state === "degraded";
   const issueCount = Array.isArray(availability?.issues) ? availability.issues.length : 0;
@@ -9251,22 +9737,28 @@ function renderDomainStatus(view, snapshot, status) {
   const showDegraded = Boolean(degraded && !status.error);
   target.hidden = !(showRefresh || showError || showDegraded);
   if (showError) {
-    target.classList.add("is-stale");
+    target.classList.add("is-stale", "is-error", "state-error");
+    target.dataset.state = "error";
     const lastSuccessful = lastSuccessfulLabel(status.lastSuccessfulAt);
+    const title = webViewErrorTitle(view, status.error);
+    if (title === RESPONSE_INVALID_TITLE) target.append(node("strong", "workspace-state-title", title));
     target.append(node("span", "workspace-state-copy", `Showing the last successful ${WEB_VIEW_META[view].label} data. ${webViewErrorDescription(view, status.error)}${lastSuccessful ? ` Last successful: ${lastSuccessful}.` : ""}`));
-    const retry = node("button", "workspace-state-action", "Retry");
+    const retry = node("button", "workspace-state-action", status.error?.code === "hostOffline" ? "Retry connection" : "Retry");
     retry.type = "button";
-    retry.addEventListener("click", () => retryDomainView(view));
+    retry.addEventListener("click", status.error?.code === "hostOffline" ? retryWebConnection : () => retryDomainView(view));
     target.append(retry);
     if (status.requestID) target.append(node("code", "workspace-state-reference", `Request ${status.requestID}`));
     return;
   }
   if (showRefresh) {
+    target.classList.add("is-loading", "state-loading");
+    target.dataset.state = "loading";
     target.append(node("span", "workspace-state-copy", `Refreshing ${WEB_VIEW_META[view].label}…`));
     return;
   }
   if (showDegraded) {
-    target.classList.add("is-stale");
+    target.classList.add("is-stale", "is-degraded", "state-degraded");
+    target.dataset.state = "degraded";
     target.append(node("span", "workspace-state-copy", `${WEB_VIEW_META[view].label} is partially available${issueCount ? ` · ${issueCount} issue${issueCount === 1 ? "" : "s"}` : ""}.`));
   }
 }
@@ -9289,23 +9781,24 @@ function renderDomainView() {
   clearNode(elements.webCapabilityContextActions);
   clearNode(elements.workspaceContent);
   if (status.loading && !snapshot) {
-    elements.workspaceContent.append(noContent("Loading", `Reading ${meta.label.toLocaleLowerCase()} from the local product.`, "circle-notch"));
+    elements.workspaceContent.append(noContent("Loading", `Reading ${meta.label.toLocaleLowerCase()} from the local product.`, "circle-notch", { state: "loading" }));
     state.activeWorkspaceScrollKey = scrollKey;
     restoreWorkspaceScroll(view, scrollKey);
     return;
   }
   if (status.error && !snapshot) {
-    if (status.error?.code === "hostOffline") {
-      state.activeWorkspaceScrollKey = scrollKey;
-      restoreWorkspaceScroll(view, scrollKey);
-      return;
-    }
     elements.workspaceContent.append(domainUnavailableContent(view, status));
     state.activeWorkspaceScrollKey = scrollKey;
     restoreWorkspaceScroll(view, scrollKey);
     return;
   }
   if (!snapshot) {
+    elements.workspaceContent.append(noContent(
+      "No view data",
+      `Open ${meta.label.toLocaleLowerCase()} after the local product is ready.`,
+      "info",
+      { state: "empty" },
+    ));
     state.activeWorkspaceScrollKey = scrollKey;
     restoreWorkspaceScroll(view, scrollKey);
     return;
@@ -9314,7 +9807,6 @@ function renderDomainView() {
   if (view === "inventory") renderDomainInventory(snapshot);
   if (view === "templates") renderTemplates(snapshot);
   if (view === "settings") renderSettings(snapshot);
-  installGlassSurfaces();
   state.activeWorkspaceScrollKey = scrollKey;
   restoreWorkspaceScroll(view, scrollKey);
 }
@@ -9340,10 +9832,55 @@ function renderDetailHeader({ visual, title, subtitle, meta = [], actions = [] }
   return header;
 }
 
+function cancelProfileRequest() {
+  state.profileRequest?.abort();
+  state.profileRequest = null;
+}
+
+function profileEditorButton(agent) {
+  const button = node("button", "native-button");
+  button.type = "button";
+  markWebAction(button);
+  const label = node("span", "", "Edit profile");
+  button.append(icon("identification-card", "control-icon"), label);
+  button.addEventListener("click", async () => {
+    if (!guardWebAction() || button.disabled) return;
+    cancelProfileRequest();
+    const open = (prefill) => openContextAction(NATIVE_ACTION_CANDIDATES.profileAgent, {
+      label: "Edit profile", prefill, trigger: button,
+    });
+    if (!agent.hasProfile) {
+      open({ agentID: agent.id });
+      return;
+    }
+    const controller = new AbortController();
+    state.profileRequest = controller;
+    const current = () => state.profileRequest === controller && button.isConnected
+      && state.webView === "agentManager" && state.domainSelections.agentManager?.agent === agent.id;
+    button.disabled = true;
+    button.setAttribute("aria-busy", "true");
+    label.textContent = "Loading profile…";
+    try {
+      const result = await requestJSON(`${DOMAIN_ENDPOINTS.agentManager}?profile=${agent.id}`, { signal: controller.signal });
+      if (current()) open(profileFields(result, agent.id));
+    } catch (error) {
+      if (error?.name !== "AbortError" && current()) {
+        showToast("The selected profile could not be loaded. Refresh Agents and try again.");
+        announce("The selected profile could not be loaded.");
+      }
+    } finally {
+      if (state.profileRequest === controller) state.profileRequest = null;
+      button.disabled = !webActionsAllowed();
+      button.removeAttribute("aria-busy");
+      label.textContent = "Edit profile";
+    }
+  });
+  return button;
+}
+
 function renderAgentManager(snapshot) {
   const selected = nativeState().domainSelections.agentManager?.agent;
   const agent = snapshot.agents.find((item) => item.id === selected) || snapshot.agents[0];
-  elements.webCapabilityContextActions.append(nativeActionButton("New agent", "user-plus", NATIVE_ACTION_CANDIDATES.newAgent, {}, { primary: true }));
   if (!agent) {
     elements.workspaceContent.append(noContent("No agents", "Create an identity to make it available to Worlds.", "user-plus"));
     return;
@@ -9358,13 +9895,9 @@ function renderAgentManager(snapshot) {
     agentID: agent.id,
     maxActions: String(agent.maximumActionsPerResponse),
   };
-  const profilePrefill = {
-    agentID: agent.id,
-    ...(agent.profileValues && typeof agent.profileValues === "object" ? agent.profileValues : {}),
-  };
   const identityActions = [
     nativeActionButton("Configure", "sliders-horizontal", NATIVE_ACTION_CANDIDATES.configureAgent, agentPrefill),
-    nativeActionButton("Edit profile", "identification-card", NATIVE_ACTION_CANDIDATES.profileAgent, profilePrefill),
+    profileEditorButton(agent),
   ];
   if (agent.hasProfile) {
     identityActions.push(nativeActionButton("Clear profile", "x", NATIVE_ACTION_CANDIDATES.clearAgentProfile, { agentID: agent.id }));
@@ -9381,7 +9914,7 @@ function renderAgentManager(snapshot) {
     identityActions.push(nativeActionButton("Place in World", "globe", ["agentAdd"], { agentID: agent.id }));
   }
   if (agent.worldAssignment?.worldID) {
-    identityActions.push(nativeActionButton("Open action session", "terminal-window", NATIVE_ACTION_CANDIDATES.agentSession, { agentID: agent.id }));
+    identityActions.push(nativeActionButton("Open action session", "terminal-window", NATIVE_ACTION_CANDIDATES.agentSession, { agentID: agent.id }, { primary: true }));
     const worldLink = node("button", "native-button");
     worldLink.type = "button";
     worldLink.append(icon("globe", "control-icon"), node("span", "", "Open assigned World"));
@@ -9436,8 +9969,10 @@ function renderAgentManager(snapshot) {
         card.addEventListener("click", () => openNativeWorldEntity(presence.worldID, item.id));
       }
       if (item.visual) card.append(domainIconMark(item.visual, "native-chip-symbol"));
-      card.append(node("h3", "", item.label || item.role || "Equipment"));
-      if (item.name) card.append(node("p", "", objectSubtitle(item)));
+      const label = item.label || item.role || "Equipment";
+      const subtitle = objectSubtitle(item);
+      card.append(node("h3", "", label));
+      if (item.name && subtitle !== label.toLocaleLowerCase()) card.append(node("p", "", subtitle));
       list.append(card);
     }
     elements.workspaceContent.append(contentSection("Agent equipment", list));
@@ -9452,7 +9987,9 @@ async function openNativeWorldEntity(worldID, objectID = null) {
   updateRoute({ world: worldID }, "push");
   const opened = await loadWorld({ route: { world: worldID }, mode: "reset-human" });
   if (!webGenerationCurrent(webGeneration)) return;
-  if (opened && isExactID(objectID)) await openObject(objectID, elements.appViewTrigger);
+  if (opened && state.webView === "world" && isExactID(objectID)) {
+    await openObject(objectID, elements.worldViewport);
+  }
 }
 
 function renderInventorySourceGrid(sources, selectedID = null) {
@@ -9469,9 +10006,13 @@ function renderInventorySourceGrid(sources, selectedID = null) {
     card.setAttribute("aria-label", `Configure ${source.name}, ${objectSubtitle(source)}, ${origin}`);
     card.title = `${source.name} · ${origin}`;
     if (source.id === selectedID) card.setAttribute("aria-current", "page");
-    card.append(domainIconMark(source.visual, "native-chip-symbol"));
+    const symbolFrame = node("span", "inventory-symbol-frame");
+    symbolFrame.append(domainIconMark(source.visual, "native-chip-symbol"));
+    card.append(symbolFrame);
     card.append(node("strong", "inventory-object-name", source.name));
-    card.append(node("span", "inventory-object-subtitle", objectSubtitle(source)));
+    const readiness = node("span", "inventory-object-subtitle", source.readiness.isReady ? "Ready" : "Needs setup");
+    readiness.classList.toggle("needs-setup", !source.readiness.isReady);
+    card.append(readiness);
     card.addEventListener("click", () => selectDomainEntity("inventory", {
       source: source.id,
       group: inventorySourceGroupID(source),
@@ -9507,22 +10048,32 @@ function renderDomainInventory(snapshot) {
         ),
       );
     }
+    const query = elements.domainSearch.value.trim().toLocaleLowerCase();
+    const matches = group.name.toLocaleLowerCase().includes(query)
+      ? group.sources : filterDomainItems(group.sources, ["name", "id"]);
+    const count = group.sources.length;
+    const total = `${count} source${count === 1 ? "" : "s"}`;
     elements.workspaceContent.append(renderDetailHeader({
       title: group.name,
       subtitle: group.id === "general"
         ? "Reusable object sources and their saved configuration."
         : "Objects installed in this World, including duplicates from General.",
-      meta: [`${group.sources.length} source${group.sources.length === 1 ? "" : "s"}`],
+      meta: [matches.length === count ? total : `${matches.length} of ${total}`],
     }));
-    const grid = renderInventorySourceGrid(group.sources);
+    const grid = renderInventorySourceGrid(matches);
     if (grid) {
       elements.workspaceContent.append(contentSection(
         group.id === "general" ? "General sources" : "World sources",
         grid,
       ));
+    } else if (count) {
+      elements.workspaceContent.append(noContent(
+        "No matching sources", "Try another source name or select a different group.", "magnifying-glass",
+      ));
     } else {
       elements.workspaceContent.append(noContent(
-        group.id === "general" ? "No General sources" : "No sources in this World",
+        !snapshot.sources.length ? "No Inventory sources"
+          : group.id === "general" ? "No General sources" : "No sources in this World",
         group.id === "general"
           ? "Add an object source, then configure it before duplicating it into a World."
           : "Install an object from General, or install a World-specific duplicate.",
@@ -9612,7 +10163,10 @@ function renderDomainInventory(snapshot) {
   );
   elements.workspaceContent.append(contentSection("Source", summary));
   const composition = renderInventoryComposition(source.composition);
-  if (composition) elements.workspaceContent.append(composition);
+  if (composition) {
+    appendPartsPager(composition, "inventory", source, source.id);
+    elements.workspaceContent.append(composition);
+  }
   const sourceContract = exactMetadataGrid([
     ["Requested capabilities", source.requestedCapabilityIDs, { empty: "No requested capabilities", label: "capability" }],
     ["Granted capabilities", source.grantedCapabilityIDs, { empty: "No granted capabilities", label: "capability" }],
@@ -9860,11 +10414,30 @@ function managementFieldConstraints(field) {
 }
 
 function managementContractUsesHostPaths(management) {
-  // Paths are ordinary local configuration values. The browser renders and
-  // edits them as bounded text; it does not infer a file chooser from a
-  // field's kind or label. Keep this hook for callers compiled against the
-  // old projection, but it no longer hides a complete object interface.
-  return false;
+  const kindMapUsesPath = (value) => strictWebObject(value)
+    && Object.values(value).some((kind) => String(kind).toLocaleLowerCase() === "path");
+  const fieldUsesPath = (field) => String(field?.kind || "").toLocaleLowerCase() === "path";
+  const schemaUsesPath = (schema, depth = 0) => {
+    if (!strictWebObject(schema) || depth > 8) return false;
+    if (schema.type === "scalar") return String(schema.kind || "").toLocaleLowerCase() === "path";
+    if (schema.type === "array") return schemaUsesPath(schema.element, depth + 1);
+    if (schema.type === "object") {
+      return Object.values(schema.fields || {}).some((field) => schemaUsesPath(field, depth + 1));
+    }
+    return false;
+  };
+  return (management?.fields || []).some(fieldUsesPath)
+    || (management?.actions || []).some((action) => (
+      (action.inputFields || []).some(fieldUsesPath)
+      || kindMapUsesPath(managementValue(action, "inputTypes", "input_types"))
+      || kindMapUsesPath(action.result)
+    ))
+    || (management?.views || []).some((view) => (
+      kindMapUsesPath(view.result) || schemaUsesPath(view.resultSchema)
+    ))
+    || (management?.notifications || management?.reports || []).some((notification) => (
+      kindMapUsesPath(notification.payload)
+    ));
 }
 
 function managementViewIsCLIOnly(view, hostPathRestricted) {
@@ -10089,7 +10662,7 @@ function managementControl(field, { form = null, descriptor = null } = {}) {
     const choice = webChoiceControl({
       name: field.id,
       choices: choices.map((value) => ({ value: String(value), label: String(value), title: String(value) })),
-      value: defaultText || String(choices[0]),
+      value: choices.some((value) => String(value) === defaultText) ? defaultText : "",
       placeholder: `Choose ${field.label || formatKey(field.id)}`,
       label: `Choose ${field.label || formatKey(field.id)}`,
     });
@@ -10145,24 +10718,34 @@ function appendManagementFieldControl(form, field, { required = false, descripto
   rendered.control.addEventListener("change", markDirty);
   wrap.append(rendered.root);
   if (field.summary && field.kind !== "boolean") wrap.append(node("span", "field-hint", field.summary));
+  connectFormField(wrap, rendered.control);
   form.append(wrap);
   return rendered.control;
+}
+
+function appendActionHeading(title, summary) {
+  const heading = node("header", "operation-heading");
+  const copy = node("div");
+  const name = node("h2", "", title);
+  name.id = "actionHeading";
+  copy.append(name);
+  if (summary) copy.append(node("p", "", summary));
+  heading.append(copy);
+  elements.operationDetail.append(heading);
 }
 
 function openManagementDialog({ title, summary, trigger }) {
   if (!guardWebAction()) return false;
   cancelWebActivity();
   state.actionReturnFocus = trigger || (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+  if (state.actionReturnFocus?.hasAttribute("aria-expanded")) {
+    state.actionReturnFocus.setAttribute("aria-expanded", "true");
+  }
   state.activeActionLabel = title;
   elements.actionBackdrop.hidden = false;
   elements.operationDetail.hidden = false;
   elements.operationDetail.replaceChildren();
-  const heading = node("header", "operation-heading");
-  const copy = node("div");
-  copy.append(node("h2", "", title));
-  if (summary) copy.append(node("p", "", summary));
-  heading.append(copy);
-  elements.operationDetail.append(heading);
+  appendActionHeading(title, summary);
   elements.actionDialog.focus({ preventScroll: true });
   return true;
 }
@@ -10298,7 +10881,7 @@ function openManagementFieldForm(source, field, trigger) {
   form.append(status, actions);
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
-    if (!form.reportValidity()) return;
+    if (!reportWebFormValidity(form)) return;
     setWebActionBusy(save, true);
     status.classList.remove("is-error");
     status.textContent = "Saving value…";
@@ -10377,7 +10960,7 @@ function openManagementActionForm({
   form.append(status, actions);
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
-    if (!form.reportValidity()) return;
+    if (!reportWebFormValidity(form)) return;
     status.classList.remove("is-error");
     status.textContent = action.mutating ? "Running action…" : "Opening action…";
     setWebActionBusy(run, true);
@@ -10516,10 +11099,7 @@ function templateSelectionKey(template) {
 }
 
 function templateCreateActions() {
-  return [
-    directTemplateCreateButton("Create new template", { primary: true }),
-    directWorldCreateButton("Create World…"),
-  ];
+  return [directWorldCreateButton("Create World…")];
 }
 
 function directWorldCreateButton(label, { templateSelection = null, primary = false } = {}) {
@@ -10533,26 +11113,17 @@ function directWorldCreateButton(label, { templateSelection = null, primary = fa
   return button;
 }
 
-function directTemplateCreateButton(label, { primary = false } = {}) {
-  const button = node("button", primary ? "native-button native-button-primary glass-control" : "native-button");
-  button.type = "button";
-  markWebAction(button);
-  button.append(icon("plus", "control-icon"), node("span", "", label));
-  button.addEventListener("click", () => openTemplateCreateDialog({ trigger: button }));
-  return button;
-}
-
 function renderTemplates(snapshot) {
   const key = nativeState().domainSelections.templates?.templateKey;
   const template = snapshot.templates.find((item) => templateSelectionKey(item) === key
     || `${item.id}@${item.version}` === key) || snapshot.templates[0];
-  elements.webCapabilityContextActions.append(...templateCreateActions());
   if (!template) {
     elements.workspaceContent.append(
       noContent("No templates", "Create a template or install a built-in template to make it available when you create a World.", "file-text"),
     );
     return;
   }
+  elements.webCapabilityContextActions.append(...templateCreateActions());
   const prefill = {
     templateID: template.id,
     template: template.id,
@@ -10560,11 +11131,17 @@ function renderTemplates(snapshot) {
     contentHash: template.contentHash,
   };
   elements.webCapabilityContextActions.append(
-    nativeActionButton("Check status in World…", "globe", NATIVE_ACTION_CANDIDATES.templateStatus, prefill),
     nativeActionButton("Apply to World…", "play", NATIVE_ACTION_CANDIDATES.templateApply, prefill, { primary: true }),
     compactOverflowControl({
       label: "More template actions",
       actions: [{
+        label: "Check status in World…",
+        icon: "globe",
+        onSelect: ({ trigger }) => openContextAction(
+          NATIVE_ACTION_CANDIDATES.templateStatus,
+          { label: "Check status in World…", prefill, trigger },
+        ),
+      }, {
         label: "Create World with this template…",
         icon: "plus",
         onSelect: ({ trigger }) => openWorldCreateDialog(template, { returnFocus: trigger }),
@@ -10594,8 +11171,8 @@ function renderTemplates(snapshot) {
     displayName: component.inventoryName || component.key,
     requestedCoordinate: component.requestedCoordinate,
   }));
-  const objectCount = rows.length;
-  const componentCount = components.size;
+  const objectCount = template.partPage?.total ?? rows.length;
+  const componentCount = template.componentCount ?? components.size;
   elements.workspaceContent.append(renderDetailHeader({
     title: template.displayName || template.id,
     subtitle: template.summary || (templateIsBuiltIn(template) ? "Built-in World template" : "Personal World template"),
@@ -10646,11 +11223,13 @@ function renderTemplates(snapshot) {
     row.append(object, definitionCell, placementCell);
     table.append(row);
   }
-  elements.workspaceContent.append(contentSection("Objects", table));
+  const objects = contentSection("Objects", table);
+  appendPartsPager(objects, "templates", template, templateSelectionKey(template));
+  elements.workspaceContent.append(objects);
   const placementNote = node(
     "p",
     "native-detail-copy",
-    `This template declares ${componentCount} root component${componentCount === 1 ? "" : "s"} and ${objectCount} placement${objectCount === 1 ? "" : "s"}; applying it creates those declared placements in the chosen World.`,
+    `This template declares ${componentCount} root component${componentCount === 1 ? "" : "s"} and ${objectCount} placement${objectCount === 1 ? "" : "s"}. Applying it creates those objects in the chosen World.`,
   );
   elements.workspaceContent.append(placementNote);
 }
@@ -10659,12 +11238,7 @@ function resetDialogFrame(title, summary) {
   clearNode(elements.operationDetail);
   elements.operationDetail.hidden = false;
   elements.operationDetail.tabIndex = -1;
-  const heading = node("header", "operation-heading");
-  const copy = node("div");
-  copy.append(node("h2", "", title));
-  if (summary) copy.append(node("p", "", summary));
-  heading.append(copy);
-  elements.operationDetail.append(heading);
+  appendActionHeading(title, summary);
 }
 
 function resetDialogCancel() {
@@ -11329,6 +11903,7 @@ function renderSettingsValues(settings) {
 
 function selectDomainEntity(view, selection) {
   if (!guardWebAction({ notify: false })) return;
+  cancelProfileRequest();
   if (state.webView === view && state.activeWorkspaceScrollKey) {
     rememberWorkspaceScroll(view, state.activeWorkspaceScrollKey);
   }
@@ -11362,7 +11937,7 @@ function prefillActionFields(form, values) {
   if (!values || typeof values !== "object") return;
   const normalized = (value) => String(value || "").replace(/[^a-z0-9]/gi, "").toLocaleLowerCase();
   const aliasValues = new Map(Object.entries(values).map(([key, value]) => [normalized(key), value]));
-  for (const control of form.querySelectorAll("[data-field-id]")) {
+  for (const control of form.querySelectorAll("input[data-field-id], select[data-field-id], textarea[data-field-id]")) {
     const id = normalized(control.dataset.fieldId || control.name);
     const candidates = [id];
     if (/agent/.test(id)) candidates.push("agentid");
@@ -11410,7 +11985,7 @@ function openContextAction(candidates, { label = "", prefill = {}, trigger = nul
   state.actionWorldLock = isExactID(worldLock) ? worldLock : null;
   state.actionReturnFocus = trigger || (document.activeElement instanceof HTMLElement ? document.activeElement : null);
   elements.actionBackdrop.hidden = false;
-  renderOperation(descriptor);
+  renderOperation(descriptor, descriptor.id === "agentProfileSet" ? prefill.agentID : null);
   const form = elements.operationDetail.querySelector("form");
   if (form) prefillActionFields(form, prefill);
   elements.actionDialog.focus({ preventScroll: true });
@@ -11440,22 +12015,20 @@ function closeActionSheet({ restoreFocus = true } = {}) {
   elements.operationDetail.hidden = true;
   const returnFocus = state.actionReturnFocus;
   state.actionReturnFocus = null;
+  if (returnFocus?.hasAttribute("aria-expanded")) {
+    returnFocus.setAttribute("aria-expanded", "false");
+  }
   state.activeActionLabel = null;
   state.actionWorldLock = null;
   if (restoreFocus && returnFocus?.isConnected) returnFocus.focus({ preventScroll: true });
 }
 
-function renderOperation(descriptor) {
+function renderOperation(descriptor, profileAgentID = null) {
   elements.operationDetail.hidden = false;
   elements.operationDetail.tabIndex = -1;
   clearNode(elements.operationDetail);
   state.privateRevealed = false;
-  const heading = node("header", "operation-heading");
-  const copy = node("div");
-  copy.append(node("h2", "", semanticActionLabel(descriptor)));
-  if (descriptor.summary) copy.append(node("p", "", descriptor.summary));
-  heading.append(copy);
-  elements.operationDetail.append(heading);
+  appendActionHeading(semanticActionLabel(descriptor), descriptor.summary);
   if (descriptor.mode === "privateViewer" || descriptor.mode === "download") {
     const notice = node("section", "prepared-panel private-data-warning");
     notice.append(node("h3", "", "Private local data"), node("p", "", "Review and save this local information only where you intend to protect it."));
@@ -11465,7 +12038,7 @@ function renderOperation(descriptor) {
   form.noValidate = true;
   form.dataset.operationId = descriptor.id;
   appendWorldField(form, descriptor);
-  for (const field of descriptor.fields) appendGeneratedField(form, descriptor, field);
+  for (const field of descriptor.fields) appendGeneratedField(form, descriptor, field, profileAgentID);
   const status = node("p", "inline-status");
   status.setAttribute("role", "status");
   status.setAttribute("aria-live", "polite");
@@ -11619,7 +12192,11 @@ async function loadCapabilities({ preserveSelection = true } = {}) {
 }
 
 function switchWebView(view, { historyMode = "push", focusMain = false } = {}) {
-  if (!guardWebAction({ notify: false })) return;
+  // A direct management projection can still explain the host-offline state
+  // and offer a reopen/retry path. Only an actively bootstrapping host blocks
+  // the view transition itself.
+  if (!guardWebAction({ notify: false })
+    && state.webLifecycle !== WEB_LIFECYCLE_STATES.hostOffline) return;
   if (view === "packages") view = "inventory";
   if (!ROUTABLE_WEB_VIEWS.includes(view)) view = "world";
   nativeState();
@@ -11628,6 +12205,7 @@ function switchWebView(view, { historyMode = "push", focusMain = false } = {}) {
     rememberWorkspaceScroll(previousView, state.activeWorkspaceScrollKey);
   }
   if (state.webView === "world" && view !== "world") rememberWorldRoute();
+  cancelDomainRequests();
   closeActiveSurface({ restoreFocus: false });
   closeHelp({ restoreFocus: false });
   closeActionSheet({ restoreFocus: false });
@@ -11636,11 +12214,22 @@ function switchWebView(view, { historyMode = "push", focusMain = false } = {}) {
   clearSensitiveFields();
   state.webView = view;
   const isWorld = view === "world";
+  elements.workspaceMain.dataset.view = view;
+  elements.workspaceMain.classList.toggle("is-template-view", view === "templates");
   elements.worldMain.hidden = !isWorld;
   elements.workspaceMain.hidden = isWorld;
   elements.worldContextPicker.hidden = !isWorld;
   elements.sidebarScroll.hidden = !isWorld;
   elements.domainSidebar.hidden = isWorld;
+  if (previousView !== view) elements.domainSearch.value = "";
+  const searchLabel = {
+    agentManager: "Search agents",
+    inventory: "Search inventory",
+    templates: "Search templates",
+    settings: "Search settings",
+  }[view] || "Search";
+  elements.domainSearch.placeholder = searchLabel;
+  elements.domainSearch.setAttribute("aria-label", searchLabel);
   if (isCompactSidebarViewport()) setSidebarCollapsed(true);
   const meta = WEB_VIEW_META[view] || WEB_VIEW_META.world;
   const appTriggerLabel = elements.appViewTrigger.querySelector(".control-label");
@@ -11654,6 +12243,9 @@ function switchWebView(view, { historyMode = "push", focusMain = false } = {}) {
     row.classList.toggle("is-selected", selected);
     row.setAttribute("aria-checked", selected ? "true" : "false");
     row.querySelector(".menu-check")?.toggleAttribute("hidden", !selected);
+  }
+  for (const link of elements.primaryNavigation.children) {
+    link.setAttribute("aria-current", link.dataset.view === view ? "page" : "false");
   }
   elements.settingsButton.setAttribute("aria-current", view === "settings" ? "page" : "false");
   if (historyMode) {
@@ -11670,7 +12262,13 @@ function switchWebView(view, { historyMode = "push", focusMain = false } = {}) {
   }
   if (isWorld) {
     state.selectedOperationID = null;
-    window.setTimeout(renderWorld, 0);
+    // A direct management link has no World projection yet. History navigation
+    // and explicit object links already load their own destination.
+    if (historyMode && !state.snapshot && webActionsAllowed()) {
+      void loadWorld({ route: currentRoute(), mode: "reset-human" });
+    } else {
+      window.setTimeout(renderWorld, 0);
+    }
     return;
   }
   const snapshot = domainSnapshotFor(view);
@@ -11741,7 +12339,9 @@ function renderHelpResults() {
   const topics = [
     { title: "Open help", summary: "Open this searchable reference from anywhere outside an editing field.", command: "/" },
     { title: "Close an overlay", summary: "Close Help, menus, dialogs, inspectors, and contextual actions.", command: "Escape" },
-    { title: "World view", summary: "Pan with drag or arrow keys; zoom with + and −; press 0 to recenter.", command: "Arrow keys · + · − · 0" },
+    { title: "Navigate the map", summary: "Drag or use the arrow keys to pan. Zoom with + and −. Press 0 to return to the origin at 100%.", command: "Arrow keys · + · − · 0" },
+    { title: "Inspect a cell", summary: "Open the menu for the current map position.", command: "Enter · Space" },
+    { title: "Inspect the last cell", summary: "Select Output, Agent or Object. Press C to keep or release the selected detail.", command: "1 · 2 · 3 · C" },
     ...(capabilityFailure ? [capabilityFailure] : []),
     ...state.capabilities.map((descriptor) => ({
       title: NATIVE_ACTION_LABELS[descriptor.id] || descriptor.command || formatKey(descriptor.id),
@@ -11764,7 +12364,7 @@ function renderHelpResults() {
       item.addEventListener("click", () => {
         closeHelp({ restoreFocus: false });
         if (topic.descriptor.view !== "world" && topic.descriptor.view !== "help") switchWebView(topic.descriptor.view);
-        openContextAction([topic.descriptor.id], { label: NATIVE_ACTION_LABELS[topic.descriptor.id] || "Continue", trigger: elements.appViewTrigger });
+        openContextAction([topic.descriptor.id], { label: NATIVE_ACTION_LABELS[topic.descriptor.id] || "Continue", trigger: elements.helpButton });
       });
     }
     item.append(node("h2", "", topic.title));
@@ -11807,7 +12407,7 @@ function setupInteractions() {
     elements.agentAddSubmit,
     elements.workspaceRefresh,
   ]) markWebAction(control);
-  elements.domainSearch.addEventListener("input", renderDomainView);
+  elements.domainSearch.addEventListener("input", searchCatalog);
   elements.actionDialogClose.addEventListener("click", () => closeActionSheet());
   elements.actionBackdrop.addEventListener("pointerdown", (event) => {
     if (event.target === elements.actionBackdrop) closeActionSheet();
@@ -11826,6 +12426,28 @@ function setupInteractions() {
   });
   document.addEventListener("keydown", (event) => {
     if (elements.actionBackdrop.hidden) return;
+    // A portaled SDK menu lives outside the dialog DOM tree but still belongs
+    // to its focused field. Escape dismisses that topmost surface first;
+    // only a second Escape may close the containing action dialog.
+    if (event.key === "Escape" && state.activeSurface
+      && elements.actionDialog.contains(state.activeSurface.trigger)) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      closeActiveSurface();
+      return;
+    }
+    if (event.key === "Escape" && state.webCombobox) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      closeWebCombobox({ restoreFocus: true });
+      return;
+    }
+    if (event.key === "Escape" && state.webAutocomplete) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      closeWebAutocomplete({ restoreFocus: true });
+      return;
+    }
     if (event.key === "Tab") {
       trapModalFocus(event, elements.actionDialog);
       return;
@@ -11837,3 +12459,5 @@ function setupInteractions() {
     }
   }, true);
 }
+
+start();

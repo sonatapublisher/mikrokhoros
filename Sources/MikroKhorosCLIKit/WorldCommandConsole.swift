@@ -24,7 +24,7 @@ public enum WorldCommandConsolePolicy {
     case .help, .worldTemplateStatus, .worldShow, .worldObjectList,
       .worldObjectViewList, .worldObjectMove:
       true
-    case .web, .initialize, .status, .doctor, .configShow, .configPath,
+    case .version, .web, .initialize, .status, .doctor, .configShow, .configPath,
       .configKeys, .configGet, .configSet, .configReset, .configValidate,
       .dataReset,
       .adapters, .agentCreate, .agentList, .agentShow, .agentConfigure,
@@ -57,7 +57,7 @@ public enum WorldCommandConsolePolicy {
     switch kind {
     case .worldObjectMove:
       true
-    case .help, .web, .initialize, .status, .doctor, .configShow, .configPath,
+    case .help, .version, .web, .initialize, .status, .doctor, .configShow, .configPath,
       .configKeys, .configGet, .configSet, .configReset, .configValidate,
       .dataReset,
       .adapters, .agentCreate, .agentList, .agentShow, .agentConfigure,

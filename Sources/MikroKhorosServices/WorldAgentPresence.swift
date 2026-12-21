@@ -46,9 +46,12 @@ public struct WorldAgentPresenceOptions: Codable, Equatable, Sendable {
   public let worldID: String
   public let agents: [WorldAgentPresenceEntry]
 
-  public init(worldID: String, agents: [WorldAgentPresenceEntry]) {
+  public let page: WebCatalogPage?
+
+  public init(worldID: String, agents: [WorldAgentPresenceEntry], page: WebCatalogPage? = nil) {
     self.worldID = worldID
     self.agents = agents
+    self.page = page
   }
 }
 
@@ -88,8 +91,7 @@ public enum WorldAgentPresenceError: Error, Equatable, Sendable {
 /// non-CLI surfaces for `agent add`. It preserves the exact AgentStore/World
 /// assignment rules and publishes the cross-store change atomically.
 public final class WorldAgentPresenceService: @unchecked Sendable {
-  /// Agent selectors are user-owned persisted data. The browser receives a
-  /// deterministic prefix rather than an unbounded catalog response.
+  /// A stable ID order keeps each page bounded across both browser hosts.
   public static let maximumOptionEntries = 256
 
   public let layout: ProductLayout
@@ -106,12 +108,12 @@ public final class WorldAgentPresenceService: @unchecked Sendable {
     self.readLockTimeout = readLockTimeout
   }
 
-  public func options(worldID: String) throws -> WorldAgentPresenceOptions {
+  public func options(worldID: String, offset: Int = 0) throws -> WorldAgentPresenceOptions {
     let context = try ProductReadContext(
       layout: layout,
       acquisitionTimeout: readLockTimeout ?? 30
     )
-    return try options(worldID: worldID, readContext: context)
+    return try options(worldID: worldID, readContext: context, offset: offset)
   }
 
   /// Resolves agent options within an existing product read transaction. The
@@ -120,7 +122,7 @@ public final class WorldAgentPresenceService: @unchecked Sendable {
   /// product lock.
   public func options(
     worldID: String,
-    readContext: ProductReadContext
+    readContext: ProductReadContext, offset: Int = 0
   ) throws -> WorldAgentPresenceOptions {
     guard readContext.layout == layout else {
       throw WebProjectionFailure.invalidRequiredState
@@ -138,7 +140,9 @@ public final class WorldAgentPresenceService: @unchecked Sendable {
     }
     let runtime = try readContext.worldRuntime(worldID: worldRecord.id)
 
-    let entries = try agents.allAgents().prefix(optionLimit).map { source in
+    let all = agents.allAgents()
+    let page = WebCatalogPage(total: all.count, offset: offset, limit: optionLimit)
+    let entries = try page.slice(all).map { source in
       let concrete = runtime.harness.findAgent(source.id)
       if concrete != nil,
         let assignment = source.worldAssignment,
@@ -161,7 +165,9 @@ public final class WorldAgentPresenceService: @unchecked Sendable {
         visual: StableVisualIdentity.snapshot(for: source.id)
       )
     }
-    return WorldAgentPresenceOptions(worldID: worldRecord.id, agents: entries)
+    return WorldAgentPresenceOptions(
+      worldID: worldRecord.id, agents: entries,
+      page: all.count > optionLimit || offset > 0 ? page : nil)
   }
 
   public func addAgent(
@@ -198,6 +204,8 @@ public final class WorldAgentPresenceService: @unchecked Sendable {
     if let assignment = source.worldAssignment, assignment.worldID != worldRecord.id {
       throw WorldAgentPresenceError.assignedElsewhere
     }
+    let document = try ProductMigrationService(layout: layout).worldForMutation(
+      worldRecord, maximumBytes: configuration.runtime.maximumWorldBytes, whileHolding: lock)
     let inventory = try InventoryStore(
       url: layout.inventoryURL,
       packageDirectory: layout.packagesDirectoryURL,
@@ -209,11 +217,6 @@ public final class WorldAgentPresenceService: @unchecked Sendable {
       maximumBytes: configuration.runtime.maximumWorldBytes
     ).load()
     let worldURL = try layout.worldURL(for: worldRecord.id)
-    let document = try WorldStore.loadMigratingIfNeeded(
-      from: worldURL,
-      maximumBytes: configuration.runtime.maximumWorldBytes,
-      root: layout.canonicalRoot
-    )
     guard document.worldID == worldRecord.id, document.credit != nil else {
       throw WorldAgentPresenceError.unavailable
     }
@@ -298,64 +301,28 @@ public final class WorldAgentPresenceService: @unchecked Sendable {
       throw WorldAgentPresenceError.alreadyPresent
     }
 
-    let priorAgents = agents.document
-    let priorInventory = inventory.document
-    let transaction = LegacyProductTransactionBoundary(
-      root: layout.canonicalRoot,
-      targets: [agents.url, inventory.url, worldURL],
-      affectedWorldIDs: [worldID]
-    )
-    do {
-      let result = try transaction.runLegacy {
-        let agent = try runtime.registerAgent(source)
-        let placement = try runtime.addAgent(
-          agent,
-          at: coordinate,
-          autoAdapt: autoAdapt
-        )
-        _ = try agents.assign(source.id, toWorld: worldID)
-        try saveWorld(runtime, to: worldURL)
-        try agents.save()
-        return WorldAgentAdditionResult(
-          worldID: worldID,
-          agentID: source.id,
-          name: source.name,
-          requested: WorldCoordinateSnapshot(placement.requested),
-          actual: WorldCoordinateSnapshot(placement.actual),
-          adapted: placement.adapted
-        )
-      }
-      return result
-    } catch let operationError {
-      // The transaction has already restored durable files.  Restore the
-      // caller's lock-confined repository snapshots as well; never hide a
-      // failure here because a stale in-memory assignment can overwrite the
-      // recovered files on the next command.
-      var recoveryErrors: [String] = []
-      do {
-        try agents.restoreDocument(priorAgents, persist: false)
-      } catch let error {
-        recoveryErrors.append("agents: " + String(describing: error))
-      }
-      do {
-        try inventory.restoreDocument(priorInventory, persist: false)
-      } catch let error {
-        recoveryErrors.append("inventory: " + String(describing: error))
-      }
-      if !recoveryErrors.isEmpty {
-        throw MikroKhorosError.runtime(
-          "product.transaction_recovery_required",
-          "agent placement failed and its in-memory product state could not be restored",
-          details: [
-            "operation_error": String(describing: operationError),
-            "recovery_error": recoveryErrors.joined(separator: "; "),
-          ],
-          suggestions: [
-            "run `khoros doctor` after restoring access to the affected product files"
-          ]
-        )
-      }
-      throw operationError
+    return try ProductApplicationTransactionCoordinator(layout: layout).runLoaded(
+      .crossStoreWorld(
+        worldID: worldID, includesCatalog: false, includesAgents: true, includesInventory: true
+      ), whileHolding: productLock, inventory: inventory, agents: agents, runtime: runtime
+    ) {
+      let agent = try runtime.registerAgent(source)
+      let placement = try runtime.addAgent(
+        agent,
+        at: coordinate,
+        autoAdapt: autoAdapt
+      )
+      _ = try agents.assign(source.id, toWorld: worldID)
+      try ProductWorldWriter.save(runtime, to: worldURL)
+      try agents.save()
+      return WorldAgentAdditionResult(
+        worldID: worldID,
+        agentID: source.id,
+        name: source.name,
+        requested: WorldCoordinateSnapshot(placement.requested),
+        actual: WorldCoordinateSnapshot(placement.actual),
+        adapted: placement.adapted
+      )
     }
   }
 
@@ -367,30 +334,5 @@ public final class WorldAgentPresenceService: @unchecked Sendable {
       throw WorldAgentPresenceError.invalidSelector
     }
     return record
-  }
-
-  private func saveWorld(_ runtime: WorldRuntime, to worldURL: URL) throws {
-    let references = runtime.activeInventoryArtifactReferences
-    if let inventory = runtime.inventory {
-      let retained = inventory.worldReferences(for: runtime.harness.world.hash)
-        .union(references)
-      try inventory.synchronizeWorldReferences(
-        worldID: runtime.harness.world.hash,
-        credentialHandles: retained.credentialHandles,
-        packageHashes: retained.packageHashes
-      )
-    }
-    try WorldStore.save(
-      runtime.document,
-      to: worldURL,
-      maximumBytes: runtime.configuration.runtime.maximumWorldBytes
-    )
-    if let inventory = runtime.inventory {
-      try inventory.synchronizeWorldReferences(
-        worldID: runtime.harness.world.hash,
-        credentialHandles: references.credentialHandles,
-        packageHashes: references.packageHashes
-      )
-    }
   }
 }

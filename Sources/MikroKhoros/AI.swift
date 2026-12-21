@@ -529,7 +529,7 @@ public struct AIProviderContinuation: Codable, Equatable, Sendable {
   }
 }
 
-public struct AICompletionInvocation: Sendable {
+public struct AICompletionInvocation: Equatable, Sendable {
   public let profile: AIProfile
   public let request: AgentModelRequest
   public let history: [AIConversationMessage]

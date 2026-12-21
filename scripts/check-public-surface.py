@@ -448,6 +448,14 @@ def expected_assets() -> list[dict[str, Any]]:
             "role": "design reference",
             "provenance": "tracked repository asset; reviewed without geometry or color changes",
         },
+        {
+            "path": "assets/mikrokhoros-lab.png",
+            "sha256": "744aafa1a0e10aec4e45318328d974916db50bc0087e71ae24cbb6919caa90ea",
+            "width": 2560,
+            "height": 1600,
+            "role": "beta World view",
+            "provenance": "local browser capture from a fresh default world with one unprofiled agent",
+        },
     ]
 
 
@@ -521,7 +529,7 @@ def expected_facts_shape() -> dict[str, Any]:
             "license": LICENSE_URL,
         },
         "assetReview": {
-            "baselineRevision": "4c993ecb86c73b18512e94fb0787ae36660bbe87",
+            "baselineRevision": "a95d15c0aeae6ca3ad99e88b3f5495fdbc449aad",
             "geometryUnchanged": True,
             "colorsUnchanged": True,
         },
@@ -835,6 +843,9 @@ def public_text_for_case_check(text: str, relative_path: str = "") -> str:
         text = TECHNICAL_LEGACY_FACADE_REFERENCE.sub(
             "technical-facade-reference", text
         )
+    if relative_path == "docs/module-dependencies.json":
+        # Only an exact JSON module identifier is case-sensitive.
+        text = text.replace(f'"{PRODUCT_ROOT}"', '"technical-package-name"')
     if relative_path == "Package.swift":
         # Package target/product names are case-sensitive SwiftPM identifiers.
         text = text.replace(PRODUCT_ROOT, "technical-package-name")
@@ -1072,6 +1083,8 @@ def validate_resource_inventory() -> None:
 
 
 def resource_kind(relative_path: str) -> str | None:
+    if relative_path == "Sources/MikroKhorosWeb/Resources/brand.svg":
+        return "brand"
     suffix = Path(relative_path).suffix.lower()
     if "/fonts/" in relative_path and suffix in {".woff", ".woff2", ".ttf", ".otf"}:
         return "font"

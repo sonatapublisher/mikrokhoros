@@ -28,7 +28,6 @@ Use only this disposable folder for the writable tour mount.
 ## 2. Create a world-bound object source
 
 ```bash
-khoros inventory install builtin:user-workspace
 khoros --world default-khoros inventory duplicate 'User Workspace' \
   --name 'Tour Workspace'
 khoros inventory action run 'Tour Workspace' mount-add \
@@ -58,21 +57,22 @@ anchored to their resource binding.
 
 ## 4. Enter the projection and edit the file
 
-Continue from Tour 3, where a Pencil is already installed at `(6,5)` and the agent
-has returned to `(0,0)` holding its Eye. Agent equipment follows the agent lifecycle;
-there is no `inventory deploy ... --to agent` operation. Put the Pencil into the
+Continue from Tour 3, where the Pencil was left at `(6,4)` and the agent
+has returned to `(0,0)` holding its Eye. Agent equipment follows the agent lifecycle.
+There is no `inventory deploy ... --to agent` operation. Put the Pencil into the
 agent's primary holding, then walk to the mounted file:
 
 ```bash
 khoros shell agent \
   --action 'drop west' \
   --action 'move east 6' \
-  --action 'move south 5' \
+  --action 'move south 4' \
   --action pickup \
   --action 'move east 2' \
-  --action 'move north 5' \
+  --action 'move north 4' \
   --action 'container in' \
-  --action 'container in' \
+  --action 'container in'
+khoros shell agent \
   --action 'move east 10' \
   --action 'move west 9' \
   --action 'object (append (-1) (0) ("Written from the world.\\n"))'

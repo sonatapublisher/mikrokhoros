@@ -63,6 +63,14 @@ public enum CommandResultStream: Sendable {
 }
 
 final class CapturingCommandIO: CommandIO, @unchecked Sendable {
+  private var stagedExport: WorldDocument?
+
+  func stageExport(_ document: WorldDocument) {
+    lock.withPresentationLock { stagedExport = document }
+  }
+
+  var worldExport: WorldDocument? { lock.withPresentationLock { stagedExport } }
+
   private let base: any CommandIO
   private let maximumBytes: Int?
   private let lock = NSLock()
@@ -486,6 +494,24 @@ enum YAMLValueRenderer {
 }
 
 enum HumanResultRenderer {
+  static func exportField(
+    key: String, value: JSONValue, environment: PresentationEnvironment, showTitle: Bool,
+    showKey: Bool
+  ) -> String {
+    let style = HumanStyle(color: environment.colorEnabled)
+    var lines: [String] = []
+    if showTitle {
+      lines.append(style.heading(CommandCatalog.definition(for: .worldExport).summary))
+    }
+    if showKey {
+      lines += render(
+        .object([key: value]), indentation: 0, style: style, unicode: environment.unicodeEnabled)
+    } else {
+      lines += render(value, indentation: 2, style: style, unicode: environment.unicodeEnabled)
+    }
+    return lines.joined(separator: "\n") + "\n"
+  }
+
   static func render(
     _ result: CommandResult,
     color: Bool,

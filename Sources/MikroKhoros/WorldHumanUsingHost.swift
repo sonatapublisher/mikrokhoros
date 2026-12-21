@@ -210,7 +210,8 @@ private final class WorldHumanUsingAuthority: @unchecked Sendable {
       return try configureMarketplaceStock(request.payload)
     case FirstPartyPackageID.marketplaceStockStatusOperation:
       return try marketplaceStockStatus(request.payload)
-    case FirstPartyPackageID.messengerSendOperation,
+    case FirstPartyPackageID.messengerCreateThreadOperation,
+      FirstPartyPackageID.messengerSendOperation,
       FirstPartyPackageID.messengerReadOperation,
       FirstPartyPackageID.messengerAcknowledgeOperation:
       guard isMessengerUsingObject else {
@@ -335,67 +336,166 @@ private final class WorldHumanUsingAuthority: @unchecked Sendable {
     enteredValues: [String: JSONValue]
   ) throws -> [ObjectManagementOption] {
     switch (actionID, fieldID) {
-    case ("send", "agent"), ("read", "agent"), ("acknowledge", "agent"):
-      return try messengerAgentOptions()
+    case ("thread-create", "contact"), ("send", "contact"), ("read", "contact"),
+      ("acknowledge", "contact"):
+      return try messengerContactOptions()
     case ("send", "thread"), ("read", "thread"):
-      guard let agentID = enteredValues["agent"]?.stringValue else { return [] }
-      return try messengerThreadOptions(for: agentID)
+      guard let contactValue = enteredValues["contact"]?.stringValue else { return [] }
+      return try messengerThreadOptions(
+        for: MessengerContact.parse(selectionValue: contactValue)
+      )
     case ("acknowledge", "message-id"):
-      guard let agentID = enteredValues["agent"]?.stringValue else { return [] }
-      return try messengerMessageOptions(for: agentID)
+      guard let contactValue = enteredValues["contact"]?.stringValue else { return [] }
+      return try messengerMessageOptions(
+        for: MessengerContact.parse(selectionValue: contactValue)
+      )
     default:
       return []
     }
   }
 
-  private func messengerAgentOptions() throws -> [ObjectManagementOption] {
-    try runtime.harness.activeAgents
+  private func openedMessenger() throws -> MessengerObject {
+    guard
+      let messenger = try runtime.exactPinnableWorldUsingObject(callerObjectID)
+        as? MessengerObject,
+      messenger.hash == callerObjectID
+    else {
+      throw MikroKhorosError.runtime(
+        "object.human_using_object_mismatch",
+        "the opened object is not the exact registered Messenger"
+      )
+    }
+    return messenger
+  }
+
+  private func messengerContactOptions() throws -> [ObjectManagementOption] {
+    let agents = try runtime.harness.activeAgents
       .sorted { left, right in
         let comparison = left.name.localizedCaseInsensitiveCompare(right.name)
         return comparison == .orderedSame ? left.hash < right.hash : comparison == .orderedAscending
       }
       .map { agent in
-        try ObjectManagementOption(
-          value: agent.hash,
+        let contact = MessengerContact.agent(agent.hash)
+        return try ObjectManagementOption(
+          value: contact.selectionValue,
           label: agent.name,
-          summary: "Agent Messenger · \(agent.hash.prefix(12))"
+          summary: "Agent · \(agent.hash.prefix(12))",
+          resolvedValues: [
+            "contact": .string(contact.selectionValue),
+            "contact-kind": .string(contact.kind.rawValue),
+            "contact-id": .string(contact.id),
+          ]
         )
       }
+    let objects = try runtime.pinnableWorldUsingObjects()
+      .filter { $0.hash != callerObjectID }
+      .sorted { left, right in
+        let comparison = left.name.localizedCaseInsensitiveCompare(right.name)
+        return comparison == .orderedSame ? left.hash < right.hash : comparison == .orderedAscending
+      }
+      .map { object in
+        let contact = MessengerContact.object(object.hash)
+        return try ObjectManagementOption(
+          value: contact.selectionValue,
+          label: object.name,
+          summary: "Object · \(object.hash.prefix(12))",
+          resolvedValues: [
+            "contact": .string(contact.selectionValue),
+            "contact-kind": .string(contact.kind.rawValue),
+            "contact-id": .string(contact.id),
+          ]
+        )
+      }
+    return Array((agents + objects).prefix(256))
   }
 
-  private func messengerThreadOptions(for agentID: String) throws -> [ObjectManagementOption] {
-    let agent = try runtime.harness.resolveAgent(agentID)
-    let messenger = try runtime.harness.messenger(for: agent)
-    let messages = try mergedMessengerMessages(for: agent)
-    return try messenger.threads.map { thread in
+  private func messengerThreadOptions(
+    for contact: MessengerContact
+  ) throws -> [ObjectManagementOption] {
+    let messenger = try runtime.messengerConversationStore(
+      using: openedMessenger(),
+      contact: contact
+    )
+    let messages = try mergedMessengerMessages(for: contact)
+    return try messenger.threads(for: contact).map { thread in
       let unread = messages.filter {
         $0.threadID == thread.id && !$0.isRead
       }.count
       return try ObjectManagementOption(
         value: thread.id,
         label: thread.title,
-        summary: "\(unread) unread"
+        summary: "\(unread) unread",
+        resolvedValues: [
+          "contact": .string(contact.selectionValue),
+          "thread": .string(thread.id),
+        ]
       )
     }
   }
 
-  private func messengerMessageOptions(for agentID: String) throws -> [ObjectManagementOption] {
-    let agent = try runtime.harness.resolveAgent(agentID)
-    return try mergedMessengerMessages(for: agent).suffix(128).map { message in
-      try ObjectManagementOption(
-        value: message.id,
-        label: String(message.body.prefix(96)),
-        summary: "\(message.sender) · \(message.threadID)"
-      )
+  private func messengerMessageOptions(
+    for contact: MessengerContact
+  ) throws -> [ObjectManagementOption] {
+    let threadIDs = Set(
+      try runtime.messengerConversationStore(using: openedMessenger(), contact: contact)
+        .threads(for: contact).map(\.id)
+    )
+    let messages: [MessengerMessage]
+    switch contact.kind {
+    case .agent:
+      // Only the durable human-inbox copy can be acknowledged by this human
+      // surface. Do not expose outbound human messages whose read bit is the
+      // Agent's receipt and can change only through the Agent runtime.
+      let agent = try runtime.harness.resolveAgent(contact.id)
+      messages = try runtime.harness.humanInbox(for: agent).filter {
+        $0.senderAgentID == agent.hash && $0.sender == agent.name
+      }
+    case .object:
+      // Object-addressed human transcripts are recorded as already read and
+      // have no recipient inbox to acknowledge.
+      messages = []
     }
+    return try messages.filter { threadIDs.contains($0.threadID) }
+      .suffix(128).map { message in
+        try ObjectManagementOption(
+          value: message.id,
+          label: String(message.body.prefix(96)),
+          summary: "\(message.sender) · \(message.threadID)",
+          resolvedValues: [
+            "contact": .string(contact.selectionValue),
+            "message-id": .string(message.id),
+          ]
+        )
+      }
   }
 
   private func performMessenger(_ operationID: String, payload: JSONValue) throws -> JSONValue {
     let values = try payloadObject(payload)
     switch operationID {
+    case FirstPartyPackageID.messengerCreateThreadOperation:
+      try requireKeys(values, exactly: ["contact", "title"])
+      try requireMutationAuthorization()
+      let contact = try MessengerContact.parse(
+        selectionValue: requiredString("contact", in: values)
+      )
+      let title = try requiredText("title", in: values, maximum: 255)
+      let thread = try runtime.createMessengerThread(
+        using: openedMessenger(),
+        contact: contact,
+        title: title
+      )
+      return .object([
+        "thread_id": .string(thread.id),
+        "contact_id": .string(contact.id),
+        "contact_kind": .string(contact.kind.rawValue),
+      ])
+
     case FirstPartyPackageID.messengerSendOperation:
-      try requireKeys(values, exactly: ["agent", "thread", "message", "priority"])
-      let agent = try runtime.harness.resolveAgent(try requiredString("agent", in: values))
+      try requireKeys(values, exactly: ["contact", "thread", "message", "priority"])
+      try requireMutationAuthorization()
+      let contact = try MessengerContact.parse(
+        selectionValue: requiredString("contact", in: values)
+      )
       let threadID = try requiredString("thread", in: values)
       let body = try requiredText(
         "message",
@@ -409,56 +509,111 @@ private final class WorldHumanUsingAuthority: @unchecked Sendable {
       } else {
         priority = try BroadcastPriority.parse(priorityValue)
       }
-      let message = try runtime.sendMessage(
-        to: agent,
-        body: body,
-        sender: "human",
+      let message = try runtime.sendHumanMessengerMessage(
+        using: openedMessenger(),
+        contact: contact,
         threadID: threadID,
+        body: body,
         priority: priority
       )
       return .object([
         "message_id": .string(message.id),
-        "agent_id": .string(agent.hash),
+        "contact_id": .string(contact.id),
+        "contact_kind": .string(contact.kind.rawValue),
         "thread_id": .string(message.threadID),
       ])
 
     case FirstPartyPackageID.messengerReadOperation:
-      try requireKeys(values, exactly: ["agent", "thread"])
-      let agent = try runtime.harness.resolveAgent(try requiredString("agent", in: values))
+      try requireKeys(values, exactly: ["contact", "thread"])
+      let contact = try MessengerContact.parse(
+        selectionValue: requiredString("contact", in: values)
+      )
       let threadID = try requiredString("thread", in: values)
-      let messenger = try runtime.harness.messenger(for: agent)
-      guard messenger.threads.contains(where: { $0.id == threadID }) else {
+      let messenger = try runtime.messengerConversationStore(
+        using: openedMessenger(),
+        contact: contact
+      )
+      guard
+        messenger.threads.contains(where: {
+          $0.id == threadID && $0.contact == contact && $0.id != "#athena"
+        })
+      else {
         throw MikroKhorosError.runtime(
           "object.human_using_thread_not_found",
-          "the selected conversation does not exist"
+          "the selected conversation does not belong to this contact"
         )
       }
       return .object([
-        "agent_id": .string(agent.hash),
+        "contact_id": .string(contact.id),
+        "contact_kind": .string(contact.kind.rawValue),
         "thread_id": .string(threadID),
         "messages": .array(
-          try mergedMessengerMessages(for: agent)
+          try mergedMessengerMessages(for: contact)
             .filter { $0.threadID == threadID }
             .suffix(128)
-            .map { messengerMessageJSON($0, agentID: agent.hash) }
+            .map { messengerMessageJSON($0, contact: contact) }
         ),
       ])
 
     case FirstPartyPackageID.messengerAcknowledgeOperation:
-      try requireKeys(values, exactly: ["agent", "message-id"])
+      try requireKeys(values, exactly: ["contact", "message-id"])
       try requireMutationAuthorization()
-      let agent = try runtime.harness.resolveAgent(try requiredString("agent", in: values))
-      let messageID = try requiredString("message-id", in: values)
-      let messenger = try runtime.harness.messenger(for: agent)
-      let result = try runtime.runAuthorizedNativeManagementAction(
-        "ack",
-        inputs: [messageID],
-        on: messenger,
-        mutationAuthorization: mutationAuthorization!
+      let contact = try MessengerContact.parse(
+        selectionValue: requiredString("contact", in: values)
       )
-      var output = result.objectValue ?? [:]
+      let messageID = try requiredString("message-id", in: values)
+      let messenger = try runtime.messengerConversationStore(
+        using: openedMessenger(),
+        contact: contact
+      )
+      let contactThreadIDs = Set(messenger.threads(for: contact).map(\.id))
+      guard
+        messenger.messages.contains(where: {
+          $0.id == messageID && contactThreadIDs.contains($0.threadID)
+        })
+      else {
+        throw MikroKhorosError.runtime(
+          "object.human_using_message_not_found",
+          "the selected message does not belong to this contact"
+        )
+      }
+      if contact.kind == .agent {
+        // This is the human-side receipt for an Agent -> human delivery. A
+        // human-authored message stored in the Agent Messenger is unread
+        // until the Agent reads it; acknowledging it merely because a human
+        // opened the conversation would fabricate that Agent receipt.
+        let agent = try runtime.harness.resolveAgent(contact.id)
+        guard
+          try runtime.harness.humanInbox(for: agent).contains(where: {
+            $0.id == messageID && $0.senderAgentID == agent.hash && $0.sender == agent.name
+          })
+        else {
+          throw MikroKhorosError.runtime(
+            "object.human_using_message_not_found",
+            "only an incoming Agent message can receive a human read receipt"
+          )
+        }
+      }
+      let acknowledged: Bool
+      if contact.kind == .agent {
+        let result = try runtime.runAuthorizedNativeManagementAction(
+          "ack",
+          inputs: [messageID],
+          on: messenger,
+          mutationAuthorization: mutationAuthorization!
+        )
+        acknowledged = result.objectValue?["acknowledged"]?.boolValue ?? false
+      } else {
+        acknowledged = try runtime.acknowledgeMessengerMessage(
+          messenger,
+          messageID: messageID,
+          contact: contact
+        )
+      }
+      var output: [String: JSONValue] = ["acknowledged": .bool(acknowledged)]
       output["message_id"] = .string(messageID)
-      output["agent_id"] = .string(agent.hash)
+      output["contact_id"] = .string(contact.id)
+      output["contact_kind"] = .string(contact.kind.rawValue)
       return .object(output)
 
     default:
@@ -472,19 +627,24 @@ private final class WorldHumanUsingAuthority: @unchecked Sendable {
   private func renderMessengerView(_ request: ObjectHumanUsingViewRequest) throws -> JSONValue {
     let values = request.enteredValues
     switch request.viewID {
-    case FirstPartyPackageID.messengerAgentsViewOperation:
+    case FirstPartyPackageID.messengerContactsViewOperation,
+      FirstPartyPackageID.messengerAgentsViewOperation:
       return .object([
-        "agents": .array(
-          try messengerAgentOptions().map { option in
-            .object([
-              "id": .string(option.value),
+        "contacts": .array(
+          try messengerContactOptions().map { option in
+            let contact = try MessengerContact.parse(selectionValue: option.value)
+            return .object([
+              "id": .string(contact.id),
               "name": option.label.map(JSONValue.string) ?? .null,
+              "kind": .string(contact.kind.rawValue),
               "summary": option.summary.map(JSONValue.string) ?? .null,
               // Region selection is a generic Human Using interaction.  A
               // renderer merges these values into the next declared region
               // without knowing that this object is Messenger.
               "resolved_values": .object([
-                "agent": .string(option.value)
+                "contact": .string(option.value),
+                "contact-kind": .string(contact.kind.rawValue),
+                "contact-id": .string(contact.id),
               ]),
             ])
           }
@@ -492,80 +652,70 @@ private final class WorldHumanUsingAuthority: @unchecked Sendable {
       ])
 
     case FirstPartyPackageID.messengerThreadsViewOperation:
-      if let agentID = values["agent"]?.stringValue {
-        let agent = try runtime.harness.resolveAgent(agentID)
-        let messenger = try runtime.harness.messenger(for: agent)
-        let messages = try mergedMessengerMessages(for: agent)
-        return .object([
-          "agent_id": .string(agent.hash),
-          "threads": .array(
-            messenger.threads.map { thread in
-              let unread = messages.filter {
-                $0.threadID == thread.id && !$0.isRead
-              }.count
-              return .object([
-                "id": .string(thread.id),
-                "title": .string(thread.title),
-                "unread": ManagementValueCodec.encodeInteger(unread),
-                "resolved_values": .object([
-                  "agent": .string(agent.hash),
-                  "thread": .string(thread.id),
-                ]),
-              ])
-            }
-          ),
-        ])
+      guard let contactValue = values["contact"]?.stringValue else {
+        return .object(["threads": .array([])])
       }
-      let allThreads = try runtime.harness.activeAgents.flatMap { agent in
-        let messenger = try runtime.harness.messenger(for: agent)
-        let messages = try mergedMessengerMessages(for: agent)
-        return messenger.threads.map { thread in
-          let unread = messages.filter {
-            $0.threadID == thread.id && !$0.isRead
-          }.count
-          return JSONValue.object([
-            "agent_id": .string(agent.hash),
-            "id": .string(thread.id),
-            "title": .string(thread.title),
-            "unread": ManagementValueCodec.encodeInteger(unread),
-            "resolved_values": .object([
-              "agent": .string(agent.hash),
-              "thread": .string(thread.id),
-            ]),
-          ])
-        }
-      }
-      return .object(["threads": .array(Array(allThreads.prefix(128)))])
+      let contact = try MessengerContact.parse(selectionValue: contactValue)
+      let messenger = try runtime.messengerConversationStore(
+        using: openedMessenger(),
+        contact: contact
+      )
+      let messages = try mergedMessengerMessages(for: contact)
+      return .object([
+        "contact_id": .string(contact.id),
+        "contact_kind": .string(contact.kind.rawValue),
+        "threads": .array(
+          messenger.threads(for: contact).map { thread in
+            let unread = messages.filter {
+              $0.threadID == thread.id && !$0.isRead
+            }.count
+            return .object([
+              "id": .string(thread.id),
+              "title": .string(thread.title),
+              "unread": ManagementValueCodec.encodeInteger(unread),
+              "resolved_values": .object([
+                "contact": .string(contact.selectionValue),
+                "thread": .string(thread.id),
+              ]),
+            ])
+          }
+        ),
+      ])
 
     case FirstPartyPackageID.messengerConversationViewOperation:
-      guard let agentID = values["agent"]?.stringValue,
+      guard let contactValue = values["contact"]?.stringValue,
         let threadID = values["thread"]?.stringValue
       else { return .object(["messages": .array([])]) }
-      let agent = try runtime.harness.resolveAgent(agentID)
+      let contact = try MessengerContact.parse(selectionValue: contactValue)
+      let messenger = try runtime.messengerConversationStore(
+        using: openedMessenger(),
+        contact: contact
+      )
+      guard messenger.threads(for: contact).contains(where: { $0.id == threadID }) else {
+        return .object(["messages": .array([])])
+      }
       return .object([
-        "agent_id": .string(agent.hash),
+        "contact_id": .string(contact.id),
+        "contact_kind": .string(contact.kind.rawValue),
         "thread_id": .string(threadID),
         "messages": .array(
-          try mergedMessengerMessages(for: agent)
+          try mergedMessengerMessages(for: contact)
             .filter { $0.threadID == threadID }
             .suffix(128)
-            .map { messengerMessageJSON($0, agentID: agent.hash) }
+            .map { messengerMessageJSON($0, contact: contact) }
         ),
       ])
 
     case FirstPartyPackageID.messengerInboxViewOperation,
       FirstPartyPackageID.messengerUnreadViewOperation:
-      let agents: [Agent]
-      if let agentID = values["agent"]?.stringValue {
-        agents = [try runtime.harness.resolveAgent(agentID)]
-      } else {
-        agents = runtime.harness.activeAgents
+      guard let contactValue = values["contact"]?.stringValue else {
+        return .object(["messages": .array([])])
       }
+      let contact = try MessengerContact.parse(selectionValue: contactValue)
       let unreadOnly = request.viewID == FirstPartyPackageID.messengerUnreadViewOperation
-      let messages = try agents.flatMap { agent in
-        try mergedMessengerMessages(for: agent).filter { !unreadOnly || !$0.isRead }
-          .map { messengerMessageJSON($0, agentID: agent.hash) }
-      }
+      let messages = try mergedMessengerMessages(for: contact)
+        .filter { !unreadOnly || !$0.isRead }
+        .map { messengerMessageJSON($0, contact: contact) }
       return .object(["messages": .array(Array(messages.suffix(128)))])
 
     default:
@@ -576,23 +726,35 @@ private final class WorldHumanUsingAuthority: @unchecked Sendable {
     }
   }
 
-  private func mergedMessengerMessages(for agent: Agent) throws -> [MessengerMessage] {
-    let messenger = try runtime.harness.messenger(for: agent)
+  private func mergedMessengerMessages(
+    for contact: MessengerContact
+  ) throws -> [MessengerMessage] {
+    let messenger = try runtime.messengerConversationStore(
+      using: openedMessenger(),
+      contact: contact
+    )
     var merged = messenger.messages
-    for message in try runtime.harness.humanInbox(for: agent) {
-      if let index = merged.firstIndex(where: { $0.id == message.id }) {
-        merged[index] = message
-      } else {
-        merged.append(message)
+    if contact.kind == .agent {
+      let agent = try runtime.harness.resolveAgent(contact.id)
+      for message in try runtime.harness.humanInbox(for: agent) {
+        if let index = merged.firstIndex(where: { $0.id == message.id }) {
+          merged[index] = message
+        } else {
+          merged.append(message)
+        }
       }
     }
     return merged
   }
 
-  private func messengerMessageJSON(_ message: MessengerMessage, agentID: String) -> JSONValue {
+  private func messengerMessageJSON(
+    _ message: MessengerMessage,
+    contact: MessengerContact
+  ) -> JSONValue {
     .object([
       "id": .string(message.id),
-      "agent_id": .string(agentID),
+      "contact_id": .string(contact.id),
+      "contact_kind": .string(contact.kind.rawValue),
       "thread": .string(message.threadID),
       "sender": .string(message.sender),
       "body": .string(message.body),
