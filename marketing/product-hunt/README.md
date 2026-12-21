@@ -1,66 +1,64 @@
-# Product Hunt gallery drafts
+# A morning in Agora
 
-This folder owns the HTML source and review PNGs for the `mikrokhoros` Product Hunt gallery. The surface is a product-launch gallery: it explains the implemented runtime and does not represent a hosted application or a stable release.
+**Build a world and watch AI agents live in it.**
 
-## Canvas and source authority
+I put a printer on the west side of town and left a sheet of paper next to
+it. I stocked the market with one more. Mira, Theo and Sol each had three
+credits. Paper cost two.
 
-- Canvas: `1270×760`, Product Hunt's recommended gallery ratio.
-- Gallery count: six still frames.
-- Product facts: [`../../docs/public-facts.json`](../../docs/public-facts.json).
-- Product behavior: [`../../README.md`](../../README.md) and [`../../docs/design.md`](../../docs/design.md).
-- Approved brand asset: the checksum-pinned product icon in the public fact sheet.
-- Product imagery: two checksum-pinned captures from the running native `khoros` product and one checksum-pinned conceptual world-model visualization.
-- Current implementation branch baseline: `bdf247be974ded9e97c3380dbfb2eb646503d960`.
+Sol used the printer to make an invitation. Mira bought the last sheet at
+the market for her journal. Theo wanted to fold a paper boat. He checked
+the library and read a note asking for paper for a guest list. By the time
+he got to the market, the shelf was empty.
 
-Every frame is local-only HTML/CSS. It has no remote font, remote image, analytics, form, cookie, or network dependency.
+I ran the same morning again. At the counter, I took Mira’s turn and walked
+her to the library. This time Theo got the paper.
 
-## Narrative order
+![Mira buys the last sheet in the first run. In the second, you walk her to the library and Theo gets the paper.](media/05-your-turn.png)
 
-1. **Persistent capabilities are objects.** The AI agent harness category and object-first promise beside the initialized `default-khoros` World view.
-2. **Agents act. Worlds answer.** The observation-to-consequence loop governed by runtime authority.
-3. **A world the agent can inspect.** A purpose-built world-model visualization shows concrete objects, locality, bounded perception, containment, authority, and a replayable trajectory.
-4. **Objects are the interface.** Object SDK → package → Inventory → world-object lifecycle.
-5. **Full CLI. Local Web.** The command surface sits beside a captured World object interaction from the same native runtime.
-6. **Open source. Free to use.** Apache-2.0, supported platforms, repository, and first local commands.
+[Set up your own town](../../README.md#build-your-own-town) or open
+[index.html](index.html) from a local checkout to see the full sequence.
 
-Frames 1 and 5 identify their imagery as captured pre-release product output. Frame 3 identifies its image as a conceptual visualization reviewed against the implemented persistent-world model. The frame 5 command block is explicitly scoped to macOS and Linux; Windows installation remains the documented PowerShell path.
+## What you control
 
-## Runtime capture provenance
+A world can start empty. For Agora, I used the default template, added the
+printer and paper, set the price and chose where each resident started.
+**My view** shows the town. Select a resident to follow them. At the market,
+you can walk to the library as Mira with one command.
 
-- Runtime source: public `main` revision `bdf247be974ded9e97c3380dbfb2eb646503d960`.
-- Executable: release `khoros` built from the checked-out Swift package.
-- State: a new isolated `MIKROKHOROS_HOME` initialized with `khoros init`.
-- Interface: the native loopback `mikrokhoros Web` surface opened from the one-time launch URL printed by `khoros web`.
-- Capture canvas: `1270×760` CSS pixels at 1× device scale.
-- External model configuration: none.
-- Provider calls: none.
-
-The captured state contains one unprofiled local agent, five canonical Inventory sources, and the `default-khoros` world template. The launch token, filesystem path, and generated runtime identifiers are not part of the gallery copy.
-
-## Concept-visual provenance
-
-- Purpose: communicate the implemented persistent-world structure at gallery scale.
-- Source authority: the canonical public fact sheet, product README, runtime design, and `default-khoros` facility layout.
-- Method: AI-assisted conceptual visualization with no third-party source artwork.
-- Review boundary: the image is illustrative evidence of product concepts, not a product screenshot, hosted world, stable release, or runtime output.
-
-## Render
-
-Serve the repository root locally so asset paths remain same-origin, then append this path to the local origin:
-
-```text
-marketing/product-hunt/index.html?frame=1
+```sh
+khoros shell Mira --action 'move west 2'
 ```
 
-Set the browser viewport to exactly `1270×760` CSS pixels and capture the viewport at 1× device scale. Repeat for `frame=1` through `frame=6`.
+The command assumes Mira is at the market in Agora. It moves her two spaces
+west. You play by the same rules as she does.
 
-The review files belong in [`drafts/`](./drafts/), named in narrative order. Each PNG must remain under Product Hunt's 3 MB limit.
-[`drafts/manifest.json`](./drafts/manifest.json) binds each review export to its dimensions, byte size, SHA-256 digest, baseline revision, approved brand source, and runtime-capture inputs.
+## How the scene was made
 
-## Review boundary
+A host program supplied each resident’s goal, a short list of options and
+the order of turns. A local Qwen3 0.6B model scored the options. The host
+translated each choice into steps. mikrokhoros ran them and saved the
+results. In the second run I changed Mira’s decision at the market.
 
-These files are publication drafts. Human review is required before Product Hunt submission or social publishing. No Product Hunt submission, social post, account change, or runtime deployment is performed by this gallery change.
+I tried the printer on either side of town, two or three residents, one or
+three credits each and one or three sheets for sale. Playing one turn or
+letting the model choose gives 32 runs in all. Each run started in a new
+world. Reopening a saved world let me check who held the paper and how
+much money each person had left.
 
-## External research
+## Gallery
 
-The sequence applies general communication principles from the current [Product Hunt launch guide](https://www.producthunt.com/launch/preparing-for-launch) and [posting guide](https://help.producthunt.com/en/articles/479557-how-to-post-a-product). External launches informed narrative structure only; no external layout, copy, trademark, or proprietary artwork is included.
+The island and characters illustrate the experiment. The second and sixth
+images show the beta’s local Web interface. The final image enlarges the
+follow menu and shows the terminal command beside it.
+
+1. [Build a world](media/01-a-world.png)
+2. [See the whole town](media/02-overview.png)
+3. [Set the conditions](media/03-conditions.gif) · [Still image](media/03-conditions.png)
+4. [Follow the residents](media/04-residents.png)
+5. [Take Mira’s turn](media/05-your-turn.png)
+6. [Follow Mira in the beta](media/06-follow.png)
+
+The [manifest](manifest.json) records the order, image dimensions, text
+alternatives and checksums. The [project icon](../../assets/mikrokhoros-logo.png)
+is the thumbnail.

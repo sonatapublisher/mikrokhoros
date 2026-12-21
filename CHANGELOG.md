@@ -5,6 +5,21 @@ runtime and the capabilities available in the current source tree.
 
 ## 0.1.0-beta.1 (release candidate)
 
+### Play a turn in Agora
+
+- [Build a town](README.md#build-your-own-town), choose where to put a
+  printer and set a limit on the number of sheets the market can sell.
+  Follow Mira on the map or play her turn in the terminal.
+- [See what happened at the market](marketing/product-hunt/README.md)
+  when a player took Mira to the library.
+
+### Marketplace and replay
+
+- A saved purchase now reopens with the same quoted or unquoted arguments
+  accepted by the agent shell. An empty item selector is rejected before payment.
+- Agents can buy an item and pick it up in the same turn. Replay preserves the
+  pickup, the original charge and any replacement stock.
+
 ### Installing and upgrading
 
 - Follow [two moves in a fresh world](README.md#start-a-local-world).

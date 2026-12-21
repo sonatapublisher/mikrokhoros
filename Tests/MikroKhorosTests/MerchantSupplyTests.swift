@@ -664,3 +664,210 @@ final class MerchantSupplyTests: XCTestCase {
     )
   }
 }
+
+extension MerchantSupplyTests {
+  private struct BuyClient: AICompleting {
+    let actions: String
+
+    func complete(_ invocation: AICompletionInvocation) async throws -> AICompletionResult {
+      AICompletionResult(assistantText: actions)
+    }
+  }
+
+  func testTurnPurchaseReopensWithEverySupportedArgumentSpelling() throws {
+    for style in ["quoted", "flat", "nested"] {
+      let fixture = try fixture()
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      let runtime = try runtime(fixture)
+      let agent = try buyer(in: runtime)
+      let rule = try runtime.createRestockRule(
+        inventoryID: fixture.source.id, merchantQuery: merchant(in: runtime).hash,
+        price: 2, totalCap: 2
+      )
+      let item = try XCTUnwrap(rule.createdObjectIDs.first)
+      let wallet = agent.wallet.hash
+      let command: String
+      switch style {
+      case "quoted": command = "object (buy (\"\(item)\") (\"\(wallet)\"))"
+      case "flat": command = "OBJECT BuY \(item) \(wallet)"
+      default: command = "object (buy ((\(item.prefix(16)))) (\(wallet)))"
+      }
+      let turn = try runtime.run("holding select 2\ncontainer in\n\(command)", for: agent)
+      XCTAssertEqual(turn.status, .success, style)
+      let restored = try testWorldRuntime(document: runtime.document, inventory: fixture.inventory)
+      XCTAssertEqual(try restored.creditService.balance(for: wallet).minorUnits, 9800)
+      XCTAssertEqual(restored.harness.findObject(item)?.lockInfo?.allowedAgentIDs, [agent.hash])
+      XCTAssertEqual(try restored.resolveRestockRule(rule.id).totalCreated, 2)
+    }
+  }
+
+  func testTurnPurchaseAndPickupReplayAtTheOriginalActionForPlayerAndModel() async throws {
+    for model in [false, true] {
+      let fixture = try fixture()
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      let runtime = try runtime(fixture)
+      let agent = try buyer(in: runtime)
+      let rule = try runtime.createRestockRule(
+        inventoryID: fixture.source.id, merchantQuery: merchant(in: runtime).hash,
+        price: 2, at: Coordinate(x: 1, y: 0), totalCap: 2
+      )
+      let item = try XCTUnwrap(rule.createdObjectIDs.first)
+      let wallet = agent.wallet.hash
+      let actions = """
+        holding select 2
+        container in
+        object (buy ("\(item)") ("\(wallet)"))
+        move east
+        pickup
+        container out
+        """
+      let turn: AgentTurn
+      if model {
+        let profile = try AIProfile(
+          name: "Local", adapterID: "codex", transport: .localCLI, model: "test"
+        )
+        try runtime.attachProfile(profile, to: agent)
+        _ = try runtime.sendMessage(to: agent, body: "Buy the paper", sender: "human")
+        let response = try await runtime.handlePendingRequest(
+          for: agent, using: BuyClient(actions: actions)
+        )
+        turn = try XCTUnwrap(response)
+      } else {
+        turn = try runtime.run(actions, for: agent)
+      }
+      XCTAssertEqual(turn.results.count, 6)
+      XCTAssertEqual(turn.status, .success)
+      XCTAssertEqual(agent.primaryHeldObject?.hash, item)
+      var document = runtime.document
+      for _ in 1...2 {
+        let restored = try testWorldRuntime(document: document, inventory: fixture.inventory)
+        let buyer = try restored.harness.resolveAgent(agent.hash)
+        XCTAssertEqual(buyer.primaryHeldObject?.hash, item)
+        XCTAssertNil(buyer.primaryHeldObject?.lockInfo)
+        XCTAssertEqual(try restored.creditService.balance(for: wallet).minorUnits, 9800)
+        XCTAssertEqual(try restored.resolveRestockRule(rule.id).totalCreated, 2)
+        let sales = restored.document.operations.filter { !$0.purchases.isEmpty }
+        XCTAssertEqual(sales.count, 1)
+        XCTAssertEqual(sales.first?.actionIndex, 2)
+        XCTAssertEqual(sales.first?.receipts.count, 1)
+        XCTAssertEqual(sales.first?.unread.count, 1)
+        document = restored.document
+      }
+    }
+  }
+
+  func testTurnEmptySelectorDoesNotBuyTheOnlyItem() throws {
+    let fixture = try fixture()
+    defer { try? FileManager.default.removeItem(at: fixture.root) }
+    let runtime = try runtime(fixture)
+    let agent = try buyer(in: runtime)
+    let rule = try runtime.createRestockRule(
+      inventoryID: fixture.source.id, merchantQuery: merchant(in: runtime).hash, price: 2
+    )
+    let turn = try runtime.run(
+      "holding select 2\ncontainer in\nobject (buy (\"\") (\(agent.wallet.hash)))", for: agent
+    )
+    XCTAssertEqual(turn.results.last?.status, .error)
+    XCTAssertEqual(try runtime.creditService.balance(for: agent.wallet.hash).minorUnits, 10000)
+    XCTAssertEqual(try runtime.resolveRestockRule(rule.id).totalCreated, 1)
+    _ = try testWorldRuntime(document: runtime.document, inventory: fixture.inventory)
+  }
+}
+
+extension MerchantSupplyTests {
+  func testTurnReplayStillRequiresTheSignedItemAndWalletAfterSameTurnPickup() throws {
+    let fixture = try fixture()
+    defer { try? FileManager.default.removeItem(at: fixture.root) }
+    let runtime = try runtime(fixture)
+    let agent = try buyer(in: runtime)
+    let other = try runtime.createAgent(name: "other")
+    let rule = try runtime.createRestockRule(
+      inventoryID: fixture.source.id, merchantQuery: merchant(in: runtime).hash,
+      price: 2, at: Coordinate(x: 1, y: 0), targetStock: 2, totalCap: 3
+    )
+    let item = rule.createdObjectIDs[0]
+    let wallet = agent.wallet.hash
+    let turn = try runtime.run(
+      """
+      holding select 2
+      container in
+      object (buy ("\(item)") ("\(wallet)"))
+      move east
+      pickup
+      """, for: agent
+    )
+    XCTAssertEqual(turn.status, .success)
+    let sale = try XCTUnwrap(runtime.document.operations.first { !$0.purchases.isEmpty })
+    for command in [
+      "object (buy (\"\(item)\") (\"\(other.wallet.hash)\"))",
+      "object (buy (\"\(rule.createdObjectIDs[1])\") (\"\(wallet)\"))",
+      "object (buy (\"\") (\"\(wallet)\"))",
+      "object (buy (\"\(item)\") (\"\(wallet)\") (extra))",
+      "object (buy (\"\(item)\") (\"\(wallet)\")) extra",
+      "object (catalog)",
+    ] {
+      var document = runtime.document
+      document.events = document.events.map { event in
+        guard
+          case .actions(
+            let id, let who, var actions, let indexes, let drained, let ids, let dates) = event,
+          id == sale.operationID, let offset = indexes.firstIndex(of: sale.actionIndex)
+        else { return event }
+        actions[offset] = command
+        return .actions(
+          operationID: id, agentID: who, commands: actions, actionIndexes: indexes,
+          drainedBroadcasts: drained, generatedIDs: ids, generatedDates: dates
+        )
+      }
+      XCTAssertThrowsError(try testWorldRuntime(document: document, inventory: fixture.inventory)) {
+        XCTAssertTrue(String(describing: $0).contains("canonical buy command"))
+      }
+    }
+  }
+}
+
+extension MerchantSupplyTests {
+  func testTurnAtStockCapReplaysTheNoticeAtTheSaleThatTriggeredIt() throws {
+    for count in [1, 2] {
+      let fixture = try fixture()
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      let runtime = try runtime(fixture)
+      let agent = try buyer(in: runtime)
+      let rule = try runtime.createRestockRule(
+        inventoryID: fixture.source.id, merchantQuery: merchant(in: runtime).hash,
+        price: 2, at: Coordinate(x: 1, y: 0), targetStock: count, totalCap: count
+      )
+      let purchases = rule.createdObjectIDs.map { "object (buy (\($0)) (\(agent.wallet.hash)))" }
+      let actions = ["holding select 2", "container in"] + purchases + ["move east", "pickup"]
+      let turn = try runtime.run(actions.joined(separator: "\n"), for: agent)
+      XCTAssertEqual(turn.status, .success)
+      let restored = try testWorldRuntime(document: runtime.document, inventory: fixture.inventory)
+      XCTAssertEqual(restored.restockNotifications.count, 1)
+      XCTAssertEqual(restored.restockNotifications.first?.saleableStock, count - 1)
+      XCTAssertTrue(try restored.resolveRestockRule(rule.id).exhaustionNotified)
+      XCTAssertEqual(
+        try restored.harness.resolveAgent(agent.hash).primaryHeldObject?.hash,
+        rule.createdObjectIDs.first)
+      XCTAssertEqual(
+        try restored.creditService.balance(for: agent.wallet.hash).minorUnits,
+        10000 - Int64(count * 200))
+
+      var missing = runtime.document
+      missing.events.removeAll {
+        if case .restockNotificationDelivered = $0 { true } else { false }
+      }
+      XCTAssertThrowsError(try testWorldRuntime(document: missing, inventory: fixture.inventory))
+      var early = runtime.document
+      let update = try XCTUnwrap(
+        early.events.lastIndex {
+          if case .restockRuleUpdated = $0 { true } else { false }
+        })
+      early.events = Array(early.events.prefix(update + 1))
+      early.operations = early.events.compactMap {
+        guard case .operationEnvelope(let value) = $0 else { return nil }
+        return value
+      }
+      XCTAssertThrowsError(try testWorldRuntime(document: early, inventory: fixture.inventory))
+    }
+  }
+}

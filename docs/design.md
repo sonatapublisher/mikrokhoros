@@ -858,6 +858,14 @@ buyer claim and stays in place until the agent picks it up. Existing stock and
 purchased instances retain their own price, state, and lineage; future replacements
 capture the current World-bound source revision.
 
+The live interpreter and the purchase journal parse the same object invocation.
+A buy requires a nonempty, unambiguous item selector and the exact payer Wallet ID.
+A successful action captures the signed record, receipt, notification, buyer claim
+and replacement evidence before the next action can move the item. During replay
+the indexed purchase is validated and applied at that action. The later envelope
+event checks the journal without reinstating a claim cleared by a subsequent pickup.
+This also applies to batches returned by a model. The document format is unchanged.
+
 When a lifetime cap prevents a rule from restoring its target, the host emits one
 persisted human `Notification` per exhaustion episode. Repeated checks do not spam
 the human; the episode resets after the deficit is resolved or the cap/target change

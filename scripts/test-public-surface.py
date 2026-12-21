@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import importlib.util
 import copy
+import hashlib
 import html
 import json
 import os
@@ -45,6 +46,54 @@ TERMINAL_SPEC.loader.exec_module(TERMINAL)
 
 
 class PublicSurfaceTests(unittest.TestCase):
+    def test_world_description_stays_in_sync_with_the_beta(self) -> None:
+        facts = CHECK.load_facts()
+        product = facts["product"]
+        CHECK.validate_claim_consistency(facts)
+        original = CHECK.read_text
+        for path, key, label in (
+            ("README.md", "primaryStatement", "world-building pitch"),
+            ("README.md", "description", "canonical description"),
+            ("CITATION.cff", "description", "citation description"),
+            ("marketing/product-hunt/README.md", "primaryStatement", "gallery pitch"),
+        ):
+            with self.subTest(path=path, key=key):
+                def changed(name: str) -> str:
+                    text = original(name)
+                    return text.replace(product[key], "Obsolete copy.") if name == path else text
+
+                with mock.patch.object(CHECK, "read_text", side_effect=changed):
+                    with self.assertRaisesRegex(CHECK.PublicSurfaceError, label):
+                        CHECK.validate_claim_consistency(facts)
+
+    def test_agora_gallery_matches_the_reviewed_files(self) -> None:
+        folder = ROOT / "marketing/product-hunt"
+        manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual((manifest["width"], manifest["height"]), (1270, 760))
+        items = manifest["items"]
+        names = ["01-a-world.png", "02-overview.png", "03-conditions.gif",
+                 "04-residents.png", "05-your-turn.png", "06-follow.png"]
+        self.assertEqual([item["name"] for item in items], names)
+        self.assertEqual(items[2]["still"]["name"], "03-conditions.png")
+        page = (folder / "index.html").read_text(encoding="utf-8")
+        self.assertIn("prefers-reduced-motion: reduce", page)
+        self.assertEqual([page.index("media/" + name) for name in names],
+                         sorted(page.index("media/" + name) for name in names))
+        for item in items:
+            self.assertTrue(item["alt"].strip())
+            self.assertIn('alt="' + html.escape(item["alt"]) + '"', page)
+        for item in [*items, items[2]["still"]]:
+            path = folder / "media" / item["name"]
+            data = path.read_bytes()
+            self.assertIn("media/" + item["name"], page)
+            self.assertEqual(hashlib.sha256(data).hexdigest(), item["sha256"])
+            if path.suffix == ".gif":
+                self.assertEqual(data[:6], b"GIF89a")
+                size = tuple(int.from_bytes(data[i:i + 2], "little") for i in (6, 8))
+            else:
+                size = CHECK.png_dimensions(path)
+            self.assertEqual(size, (1270, 760))
+
     def test_unicode_normalization_is_applied_before_policy_checks(self) -> None:
         compatibility = "ＭｉｋｒｏＫｈｏｒｏｓ"
         self.assertEqual(CHECK.normalized(compatibility), PRODUCT_TOKEN)

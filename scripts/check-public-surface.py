@@ -48,14 +48,11 @@ RESOURCE_INVENTORY_PATH = "docs/shipped-resource-inventory.json"
 PRODUCT_ROOT = "Mikro" + "Khoros"
 
 DESCRIPTION = (
-    "Open source AI agent harness for object-first worlds. Every persistent world "
-    "capability an agent can invoke is an exact concrete object with declared "
-    "functions, identity, state, location, authority, and history; the runtime "
-    "enforces locality, possession, permissions, bounded actions, and replayable "
-    "trajectories."
+    "Choose who lives in your world, place tools on the map and stock the market. "
+    "Watch from above, follow one AI agent or play their next turn yourself."
 )
-CATEGORY = "AI agent harness"
-PRIMARY_STATEMENT = "An open source AI agent harness for object-first worlds."
+CATEGORY = "AI agent simulation lab"
+PRIMARY_STATEMENT = "Build a world and watch AI agents live in it."
 REPOSITORY_URL = "https://github.com/sonatapublisher/mikrokhoros"
 HOMEPAGE_URL = "https://mikrokhoros.org/"
 LICENSE_URL = "https://www.apache.org/licenses/LICENSE-2.0"
@@ -1183,7 +1180,12 @@ def validate_claim_consistency(facts: dict[str, Any]) -> None:
     canonical = facts["canonical"]
     runtime = facts["runtime"]
     urls = facts["urls"]
+    require_text("README.md", product["primaryStatement"], "world-building pitch")
     require_text("README.md", product["description"], "description")
+    require_text("CITATION.cff", "abstract: " + product["description"], "citation description")
+    require_text(
+        "marketing/product-hunt/README.md", product["primaryStatement"], "gallery pitch"
+    )
     require_text("README.md", canonical["publicName"], "public name")
     require_text("README.md", canonical["repositorySlug"], "repository slug")
     require_text("README.md", product["executable"], "executable")

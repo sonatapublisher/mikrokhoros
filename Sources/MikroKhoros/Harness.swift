@@ -1261,6 +1261,9 @@ public final class Harness {
         "purchase operation identity conflicts with a non-purchase credit record"
       )
     }
+    guard !itemSelector.isEmpty else {
+      throw MikroKhorosError.runtime("purchase.item_unknown", "an item id is required")
+    }
     let candidates: [String]
     if let replayRecord {
       guard replayRecord.unsigned.causalItemIDs.count == 1,

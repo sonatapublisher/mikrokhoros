@@ -86,6 +86,8 @@ def check(binary: Path, home: Path) -> None:
         raise RuntimeError("the README commands, build or exported world disagree")
     print("README.md passed (10 commands, 5/4/2 facilities, replay verified)", flush=True)
 
+    check_agora(binary, home, environment, guide)
+
     for page in sorted((ROOT / "docs/tours").glob("0[1-4]-*.md")):
         count = 0
         outputs = []
@@ -119,6 +121,47 @@ def check(binary: Path, home: Path) -> None:
         if page.name.startswith("04") and note.read_text(encoding="utf-8").count("Written from the world.") != 1:
             raise RuntimeError("the projected file did not record exactly one edit")
         print(f"{page.name} passed ({count} commands)", flush=True)
+
+
+def check_agora(binary: Path, home: Path, environment: dict[str, str], guide: str) -> None:
+    section = guide.split("## Build your own town\n", 1)[1].split("\n## ", 1)[0]
+    commands = [
+        shlex.split(line)[1:] for block in re.findall(r"```sh\n(.*?)```", section, re.S)
+        for line in block.splitlines() if line.startswith("khoros ")
+    ]
+    if len(commands) != 19 or commands.pop() != ["web", "--available-port"]:
+        raise RuntimeError("unexpected README town commands")
+
+    for x, sheets in ((-2, 1), (2, 3)):
+        env = dict(environment, MIKROKHOROS_HOME=str(home / f"agora-{sheets}"))
+
+        def run(*args: str) -> str:
+            return subprocess.run(
+                [str(binary), *args], cwd=home, env=env, stdin=subprocess.DEVNULL,
+                capture_output=True, timeout=90, check=True,
+            ).stdout.decode("utf-8")
+
+        for args in commands:
+            # Only substitute the two independent settings suggested by the tour.
+            changes = {
+                "-2,-1": f"{x},-1", "-2,-2": f"{x},-2",
+                "target-stock=1": f"target-stock={sheets}", "total-cap=1": f"total-cap={sheets}",
+            }
+            output = run(*(changes.get(arg, arg) for arg in args))
+            if args[-1] == "object (look)" and 'center: "(0,2)"' not in output:
+                raise RuntimeError("Mira missed the market")
+        world = json.loads(run("--output", "json", "world", "show"))["world"]
+        positions = {a["name"]: a["position"] for a in world["agents"]}
+        objects = {o["name"]: o["position"] for o in world["objects"]}
+        if positions != {"Mira": "(-2,2)@world", "Theo": "(-1,1)@world", "Sol": "(0,-1)@world"}:
+            raise RuntimeError("the town did not preserve its residents and their positions")
+        if objects.get("Printer fork") != f"({x},-1)" or objects.get("Paper fork") != f"({x},-2)":
+            raise RuntimeError("printer or paper misplaced")
+        stock = json.loads(run("--output", "json", "world", "object", "view", "show",
+                               "Marketplace fork", "stock"))
+        if stock["saleable_count"] != sheets:
+            raise RuntimeError("Mira's walk changed the stock")
+    print("README.md Agora passed (18 commands in each of two towns, player turn verified)", flush=True)
 
 
 if __name__ == "__main__":

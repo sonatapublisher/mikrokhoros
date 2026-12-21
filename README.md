@@ -1,22 +1,28 @@
 # mikrokhoros
 
-**A local lab where you give AI agents a task, watch how they use objects and work together, then replay what happened.**
+**Build a world and watch AI agents live in it.**
 
 [![CI](https://github.com/sonatapublisher/mikrokhoros/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/sonatapublisher/mikrokhoros/actions/workflows/ci.yml)
 [![Swift 6.1](https://img.shields.io/badge/Swift-6.1-F05138)](https://www.swift.org/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
-**Research beta · 0.1.0-beta.1** · [Install](#install-khoros) · [Try an experiment](#start-a-local-world) · [Run at scale](#run-a-long-experiment) · [Upgrade from alpha](#upgrade-from-alpha)
+**Research beta · 0.1.0-beta.1** · [Install](#install-khoros) · [Start a world](#start-a-local-world) · [Run at scale](#run-a-long-experiment) · [Upgrade from alpha](#upgrade-from-alpha)
 
-How much does an agent know about the room it stands in? In this world,
-the agent can see five facilities. Move it two steps and only two remain
-in sight. The other three are still on your map.
+Choose who lives in your world, place tools on the map and stock the market. Watch from above, follow one AI agent or play their next turn yourself.
 
-[![The local World view with one agent at the origin, surrounded by Athena, the Objective Board, the Library, the Marketplace and the Warehouse.](assets/mikrokhoros-lab.png)](docs/web-interface.md)
+In [Agora](#build-your-own-town), Mira keeps a journal and Theo folds paper
+boats. You put one sheet of paper up for sale. In one run, Mira buys it.
+In the next, you take her turn and walk to the library. When Theo reaches
+the market, the paper is still there.
 
-You can run the experiment below without an account or an API key. You choose
-the moves. To study a model’s decisions, [connect a provider](docs/runtime-guide.md#ai-providers-and-coding-clis)
-to an agent and give it the same starting conditions.
+[![Two illustrated runs of Agora. Mira buys the last sheet in one. In the other, you walk her to the library and Theo buys the sheet.](marketing/product-hunt/media/05-your-turn.png)](marketing/product-hunt/README.md)
+
+mikrokhoros is an open source simulation lab that runs on your computer.
+Start with an empty world or use a template. See the map in
+[mikrokhoros Web](docs/web-interface.md). Play the first turns without an API
+key, then [connect a model](docs/runtime-guide.md#ai-providers-and-coding-clis)
+to let an agent choose. The world advances in turns. You can reopen it and
+inspect what happened without asking the model to decide again.
 
 ## Install khoros
 
@@ -74,6 +80,9 @@ khoros doctor
 ```
 
 The agent holds an Eye that sees a 5 × 5 square centered on its position.
+A turn can include several actions. At a stocked market, an agent can buy an
+item, walk to it and pick it up in one turn. The saved world records the sale
+once and remembers who holds the item.
 
 | After | Position | Facilities in sight |
 | --- | --- | --- |
@@ -87,6 +96,8 @@ The [first tour](docs/tours/01-first-world.md) shows how to post an objective
 that other agents can read.
 
 ### Open mikrokhoros Web
+
+[![The local World view with one agent at the origin, surrounded by Athena, the Objective Board, the Library, the Marketplace and the Warehouse.](assets/mikrokhoros-lab.png)](docs/web-interface.md)
 
 Run `khoros web` in the same terminal and open the printed address.
 Select **agent** in the sidebar to follow it. You can inspect any occupied
@@ -113,6 +124,60 @@ Running a model again can produce different choices.
 Exports can contain messages and private object state. Keep them private.
 The temporary directory above is for practice. Choose a durable, private
 directory before starting a study.
+
+## Build your own town
+
+To try the market scene, start in a fresh terminal. Set a new
+[temporary product directory](#start-a-local-world) and run the commands below.
+The template supplies the library, market, warehouse, notice board and Athena.
+You choose the residents, starting positions, equipment, price and supply.
+
+```sh
+khoros init
+khoros world create --name Agora --template default-khoros --yes
+khoros inventory capability grant Printer world-write
+khoros inventory deploy Printer --at -2,-1
+khoros inventory deploy Paper --at -2,-2
+khoros --world Agora inventory duplicate Paper --name Stationery
+khoros world object action run 'Marketplace fork' stock-add --input source-object=Stationery --input price=2 --input target-stock=1 --input total-cap=1
+khoros agent create Mira
+khoros agent add Mira --at 1,1
+khoros agent create Theo
+khoros agent add Theo --at -1,1
+khoros agent create Sol
+khoros agent add Sol --at 0,-1
+khoros world show
+```
+
+The town now has three residents and two sheets of paper. One is by the
+printer. The other is for sale. Try moving both printer and paper east by
+changing their first coordinate to `2` in a fresh run. To offer three sheets,
+set both `target-stock` and `total-cap` to `3`.
+
+### Take Mira’s turn
+
+Walk to the market, then decide where to go. At the counter, the library
+is two steps west. These turns work without a model.
+
+```sh
+khoros shell Mira --action 'move west' --action 'move south'
+khoros shell Mira --action 'object (look)'
+khoros shell Mira --action 'move west 2'
+khoros doctor
+khoros web --available-port
+```
+
+Open the printed address. **My view** lets you inspect the whole map.
+Select **Mira** to follow her at the library. To play another turn, stop the
+server with Ctrl-C and run `khoros shell Mira`. The same rules apply when
+you play. Seeing the printer on the map does not let Mira use it from the
+library.
+
+These commands set up the town and play the walk. For the
+[recorded experiment](marketing/product-hunt/README.md), we also gave
+each resident three credits, assigned goals and asked a local model to pick
+from a short list of actions. Residents wait for turns until a player or a
+host program supplies them.
 
 ## Run a long experiment
 
@@ -184,8 +249,7 @@ The name combines the Greek words *mikrós* (small) and *khōros* (place).
 The repository icon’s geometry and colors are unchanged. The open cube
 in the local Web interface identifies the workspace.
 
-From the [public facts](docs/public-facts.json) for this project
-
-> Open source AI agent harness for object-first worlds. Every persistent world capability an agent can invoke is an exact concrete object with declared functions, identity, state, location, authority, and history; the runtime enforces locality, possession, permissions, bounded actions, and replayable trajectories.
+See the [project facts](docs/public-facts.json) for the supported platforms
+and the revision they describe.
 
 </details>

@@ -261,6 +261,7 @@ public final class AgentSession {
   public let harness: Harness
   public let agent: Agent
   private let interpreter: ActionInterpreter
+  var recordPurchase: ((SignedCreditRecord, String) -> Void)?
   public private(set) var history: [AIConversationMessage]
   public private(set) var providerContinuation: AIProviderContinuation?
   public private(set) var workingDirectory: String
@@ -412,6 +413,14 @@ public final class AgentSession {
       }
       switch queued.1 {
       case .success(let output):
+        // A subsequent action may pick up the item or move the payer's wallet.
+        // Record this action's evidence while its state is still observable.
+        if let recordPurchase, let operationID, let record = harness.creditService?.chain.last,
+          record.unsigned.kind == .purchase, record.unsigned.operationID == operationID,
+          record.unsigned.actionIndex == UInt64(offset)
+        {
+          recordPurchase(record, action)
+        }
         events.append(
           .result(
             AgentActionResult(
@@ -949,7 +958,7 @@ public final class ActionInterpreter {
   }
 }
 
-private struct ObjectInvocation {
+struct ObjectInvocation {
   let function: String
   let arguments: [String]
 

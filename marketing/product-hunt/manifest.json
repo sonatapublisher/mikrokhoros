@@ -1,0 +1,46 @@
+{
+  "width": 1270,
+  "height": 760,
+  "items": [
+    {
+      "name": "01-a-world.png",
+      "title": "Build a world",
+      "alt": "Illustration of Agora. Three AI residents share an island with a printer, a market, a library, a notice board and a warehouse. You choose what goes in the world.",
+      "sha256": "d94bb2ecfa8098f384a070083d1a4a425e385ff41d3b50b93ef4daeac5d2f07d"
+    },
+    {
+      "name": "02-overview.png",
+      "title": "The world from above",
+      "alt": "Screenshot of the beta. In My view, you can see Mira, Sol and Theo on the same map as the seven objects you placed or kept from the template.",
+      "sha256": "7f2163e4f3646b1255000b27b281ebfc57b2730115ff8cd98abaa3b8193e4a73"
+    },
+    {
+      "name": "03-conditions.gif",
+      "title": "What goes into Agora",
+      "alt": "In this illustrated setup a market appears with one sheet for 2 credits. There is another sheet by the printer. Three residents arrive with 3 credits each.",
+      "sha256": "d8cc02f7276bdeeda9194d044c1b45f517b6e1a9131d083fb7a697b8248ce3bf",
+      "still": {
+        "name": "03-conditions.png",
+        "sha256": "4b6b8d16da6d07f16f4674c3585e93b714781b11fc77a021547ea88f091246c6"
+      }
+    },
+    {
+      "name": "04-residents.png",
+      "title": "Three choices",
+      "alt": "Three scenes from a recorded run. Sol uses the paper by the printer for an invitation. Mira buys the last sheet at the market. Theo reads a request on the notice board.",
+      "sha256": "3b197f6fbcf60b55dec5a3f20c30881441607a43bc86320e7703f7d1b064b03d"
+    },
+    {
+      "name": "05-your-turn.png",
+      "title": "The turn that changes things",
+      "alt": "Illustrations of two runs. Mira buys the last sheet in the first. In the second, you walk to the library as Mira, leaving Theo a sheet to buy.",
+      "sha256": "f9942c6b5c8aec468324b866275560028f0ea2a3e50f4d33ab6c7296f63ebece"
+    },
+    {
+      "name": "06-follow.png",
+      "title": "Play a turn as Mira",
+      "alt": "The beta shows Mira at the library after the player moves her two steps west. The enlarged menu shows Follow Mira is active. The command is khoros shell Mira --action 'move west 2'.",
+      "sha256": "2ec2822ce59007aceb3b8ec55acc3c57e7fb2bfb0250450f5b0d5c3846832854"
+    }
+  ]
+}

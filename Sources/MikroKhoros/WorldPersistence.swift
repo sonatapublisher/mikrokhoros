@@ -2628,19 +2628,13 @@ private struct WorldOperationIdentity: Hashable {
 private func persistedPurchaseActionArguments(
   _ command: String
 ) -> (itemSelector: String, walletID: String)? {
-  let pattern = #"(?i)^\s*object\s*\(\s*buy\s*\(\s*([^\s()]+)\s*\)\s*\(\s*([^\s()]+)\s*\)\s*\)\s*$"#
-  guard let expression = try? NSRegularExpression(pattern: pattern) else { return nil }
-  let range = NSRange(command.startIndex..<command.endIndex, in: command)
-  guard let match = expression.firstMatch(in: command, range: range),
-    let itemRange = Range(match.range(at: 1), in: command),
-    let walletRange = Range(match.range(at: 2), in: command)
-  else {
-    return nil
-  }
-  return (
-    itemSelector: String(command[itemRange]),
-    walletID: String(command[walletRange])
-  )
+  let parts = command.split(maxSplits: 1, whereSeparator: { $0.isWhitespace })
+  guard parts.count == 2, (try? AgentActionCatalog.kind(for: String(parts[0]))) == .object,
+    let invocation = try? ObjectInvocation.parse(String(parts[1])),
+    invocation.function.lowercased() == "buy", invocation.arguments.count == 2,
+    !invocation.arguments[0].isEmpty, !invocation.arguments[1].isEmpty
+  else { return nil }
+  return (invocation.arguments[0], invocation.arguments[1])
 }
 
 private struct ReplayWalletLocation: Equatable {
@@ -2686,6 +2680,11 @@ public final class WorldRuntime {
   /// callback, while the action event is the replay boundary; ordering the
   /// notice after it lets replay validate the post-purchase stock exactly.
   private var pendingRestockNotifications: [RestockNotification] = []
+  // Automatic stock updates precede the action batch in the journal. An
+  // exhaustion flag on a still-full shelf needs a matching signed sale in
+  // that batch, followed immediately by its exact notification.
+  private var pendingExhaustionSales: [String: RestockRule] = [:]
+  private var expectedExhaustionNotices: [RestockNotification] = []
   public private(set) var restockRules: [String: RestockRule] = [:]
   private var activityWindow = WorldActivityWindow()
   public var activity: [ActivityRecord] { activityWindow.ordered }
@@ -3489,6 +3488,8 @@ public final class WorldRuntime {
     let previousChain = creditService.chain
     entropy.beginRecording()
     let operationID = harness.nextRuntimeIdentity()
+    let purchases = capturePurchases(in: session, operationID: operationID)
+    defer { session.recordPurchase = nil }
     let turn = session.runTurn(response, operationID: operationID, observe: observe)
     let generated = entropy.finishRecording()
     let activities = actionActivity(
@@ -3522,6 +3523,7 @@ public final class WorldRuntime {
       records: creditRecords(after: creditService.chain, comparedTo: previousChain),
       actor: CreditActor.agent.rawValue,
       operationID: operationID,
+      purchases: purchases,
       activity: activities
     )
     appendActivity(activities)
@@ -7544,6 +7546,8 @@ public final class WorldRuntime {
     }
     entropy.beginRecording()
     let operationID = harness.nextRuntimeIdentity()
+    let purchases = capturePurchases(in: session, operationID: operationID)
+    defer { session.recordPurchase = nil }
     let turn: AgentTurn?
     do {
       turn = try await session.handlePendingRequest(
@@ -7610,6 +7614,7 @@ public final class WorldRuntime {
       records: creditRecords(after: creditService.chain, comparedTo: previousChain),
       actor: CreditActor.agent.rawValue,
       operationID: operationID,
+      purchases: purchases,
       acknowledgements: acknowledgements,
       activity: activities
     )
@@ -8790,12 +8795,30 @@ public final class WorldRuntime {
         )
       }
     }
+    guard pendingExhaustionSales.isEmpty, expectedExhaustionNotices.isEmpty else {
+      throw MikroKhorosError.persistence("a stock exhaustion event is incomplete")
+    }
     guard ordinal == document.eventCount, remaining == 0, pageRun == runs.count else {
       throw WorldJournal.invalid
     }
   }
 
   private func replay(_ event: WorldEvent) throws {
+    if !expectedExhaustionNotices.isEmpty {
+      guard case .restockNotificationDelivered = event else {
+        throw MikroKhorosError.persistence("missing stock exhaustion notification after a purchase")
+      }
+    }
+    if !pendingExhaustionSales.isEmpty {
+      switch event {
+      case .actions, .restockRuleUpdated, .objectDeployed, .nestedInvocationReceipt,
+        .objectStateChanged, .messengerMessageRecorded, .externalEffectReceipt,
+        .objectReportDelivered, .objectiveAcknowledged, .messengerAcknowledged:
+        break
+      default:
+        throw MikroKhorosError.persistence("a stock exhaustion update is missing its purchase")
+      }
+    }
     if case .operationEnvelope(let envelope) = event {
       try envelope.validateForPersistence()
       guard envelope.worldID == harness.world.hash else {
@@ -8889,6 +8912,12 @@ public final class WorldRuntime {
         operationID: operationID,
         actionIndex: actionIndex
       )
+      if !pendingExhaustionSales.isEmpty,
+        let purchase = try replayEnvelope(operationID: operationID, actionIndex: actionIndex)?
+          .purchases.first
+      {
+        try replayExhaustionSale(purchase)
+      }
       if let before {
         recordReplayCustodyTransitions(
           before: before,
@@ -8908,10 +8937,36 @@ public final class WorldRuntime {
         try preapplyReplayEnvelope(envelope)
       }
     }
+    guard pendingExhaustionSales.isEmpty else {
+      throw MikroKhorosError.persistence("the action batch did not exhaust the expected stock")
+    }
     if commands.isEmpty, drainedBroadcasts {
       _ = harness.drainBroadcasts(for: agent)
     }
     try entropy.finishReplay()
+  }
+
+  private func replayExhaustionSale(_ purchase: WorldPurchaseMutation) throws {
+    guard let item = harness.findObject(purchase.itemID),
+      let id = item.lineage?.restockRuleID, let rule = pendingExhaustionSales[id]
+    else { return }
+    guard rule == restockRules[id], rule.merchantID == purchase.merchantID,
+      rule.createdObjectIDs.contains(purchase.itemID),
+      let merchant = harness.findObject(purchase.merchantID) as? MerchantObject
+    else {
+      throw MikroKhorosError.persistence("stock exhaustion does not match the purchased item")
+    }
+    let shop = try validateRestockMerchant(merchant)
+    let saleable = saleableStockCount(for: rule, merchant: merchant, shop: shop)
+    guard saleable < rule.targetStock else { return }
+    // Replay pre-applies the signed claim instead of invoking automatic
+    // restock. Consume the notification identity and time at the live point.
+    let notice = makeRestockNotification(
+      id: harness.nextRuntimeIdentity(), timestamp: harness.runtimeDate(), rule: rule,
+      merchant: merchant, saleableCount: saleable
+    )
+    expectedExhaustionNotices.append(notice)
+    pendingExhaustionSales[id] = nil
   }
 
   private func replayEnvelope(
@@ -9530,13 +9585,19 @@ public final class WorldRuntime {
         merchant: merchant,
         shop: shop
       )
-      let expected = makeRestockNotification(
-        id: notification.id,
-        timestamp: notification.timestamp,
-        rule: rule,
-        merchant: merchant,
-        saleableCount: currentSaleable
-      )
+      let expected: RestockNotification
+      if let captured = expectedExhaustionNotices.first, captured.restockRuleID == rule.id {
+        expected = captured
+        expectedExhaustionNotices.removeFirst()
+      } else {
+        expected = makeRestockNotification(
+          id: notification.id,
+          timestamp: notification.timestamp,
+          rule: rule,
+          merchant: merchant,
+          saleableCount: currentSaleable
+        )
+      }
       guard notification == expected else {
         throw MikroKhorosError.persistence(
           "restock exhaustion notification content does not match the current merchant state"
@@ -9723,13 +9784,18 @@ public final class WorldRuntime {
     for record in envelope.signedCreditRecords {
       try creditService.apply(record)
     }
-    guard try unreadRecords(for: envelope.signedCreditRecords) == envelope.unread else {
-      throw MikroKhorosError.persistence(
-        "operation envelope unread records conflict with their signed credit records"
-      )
-    }
-    for purchase in envelope.purchases {
-      try replayPurchaseMutation(purchase)
+    // The exact indexed envelope was checked in preapplyReplayEnvelope before
+    // executing buy. Later actions in this turn can legitimately move the item
+    // or change custody. Never reapply a claim after its successful pickup.
+    if envelope.purchases.isEmpty || !preappliedReplayOperationEnvelopes.contains(operation) {
+      guard try unreadRecords(for: envelope.signedCreditRecords) == envelope.unread else {
+        throw MikroKhorosError.persistence(
+          "operation envelope unread records conflict with their signed credit records"
+        )
+      }
+      for purchase in envelope.purchases {
+        try replayPurchaseMutation(purchase)
+      }
     }
     for receipt in envelope.receipts where receipt.kind == "objective_acknowledgement" {
       guard replayedObjectiveAcknowledgements.contains(receipt.value) else {
@@ -10065,13 +10131,31 @@ public final class WorldRuntime {
       throw MikroKhorosError.persistence("a persisted restock rule merchant shop is invalid")
     }
     let saleable = saleableStockCount(for: rule, merchant: merchant, shop: shop)
-    guard
-      !rule.exhaustionNotified
-        || (rule.totalCreated >= rule.totalCap && saleable < rule.targetStock)
-    else {
-      throw MikroKhorosError.persistence(
-        "a persisted restock rule has an inconsistent exhaustion notification state"
-      )
+    if rule.exhaustionNotified {
+      guard rule.totalCreated == rule.totalCap else {
+        throw MikroKhorosError.persistence("stock exhaustion requires the lifetime cap")
+      }
+      if saleable >= rule.targetStock {
+        // Only the flag can change while an otherwise full shelf awaits
+        // its own sale. Creation, administrative edits and final validation
+        // must always agree with the currently materialized inventory.
+        guard harness.isReplayingWorldEvents, let index = replayEventIndex,
+          document.residentEvents.indices.contains(index),
+          case .restockRuleUpdated(let update) = document.residentEvents[index],
+          update == rule, rule.enabled, rule.targetStock > 0,
+          var previous = restockRules[rule.id],
+          !previous.exhaustionNotified || pendingExhaustionSales[rule.id] == rule
+        else {
+          throw MikroKhorosError.persistence(
+            "a persisted restock rule has an inconsistent exhaustion notification state"
+          )
+        }
+        previous.exhaustionNotified = true
+        guard previous == rule else {
+          throw MikroKhorosError.persistence("a pending sale changed its stock configuration")
+        }
+        pendingExhaustionSales[rule.id] = rule
+      }
     }
     // A historical rule event can only authenticate deployments that have
     // already appeared in the journal.  Once replay is complete, use the
@@ -10286,6 +10370,42 @@ public final class WorldRuntime {
       result[record.recordID] = modes
     }
     return result
+  }
+
+  private struct PurchaseCheckpoint {
+    let record: SignedCreditRecord
+    let unread: [WorldUnreadRecord]
+    let mutations: [WorldPurchaseMutation]
+    let receipts: [WorldOperationReceipt]
+  }
+
+  private final class TurnPurchases {
+    var entries: [String: Result<PurchaseCheckpoint, Error>] = [:]
+  }
+
+  /// Capture the exact graph, custody and restock checks at the purchase boundary.
+  /// The session is synchronous while applying actions. Defer any validation error
+  /// to the enclosing persistence transaction so a partial turn cannot be saved.
+  private func capturePurchases(in session: AgentSession, operationID: String) -> TurnPurchases {
+    let purchases = TurnPurchases()
+    session.recordPurchase = { [weak self] record, action in
+      guard let self, record.unsigned.operationID == operationID else { return }
+      purchases.entries[record.recordID] = Result {
+        guard let arguments = persistedPurchaseActionArguments(action),
+          record.unsigned.sourceWalletID == arguments.walletID,
+          record.unsigned.causalItemIDs.first?.hasPrefix(arguments.itemSelector) == true
+        else {
+          throw MikroKhorosError.persistence("purchase does not match the executing buy command")
+        }
+        let unread = try self.unreadRecords(for: [record])
+        let components = try self.purchaseEnvelopeComponents(for: [record], unread: unread)
+        return PurchaseCheckpoint(
+          record: record, unread: unread, mutations: components.mutations,
+          receipts: components.receipts
+        )
+      }
+    }
+    return purchases
   }
 
   private func purchaseEnvelopeComponents(
@@ -10591,6 +10711,7 @@ public final class WorldRuntime {
     actor: String,
     operationID: String? = nil,
     actionIndex: UInt64 = 0,
+    purchases: TurnPurchases? = nil,
     acknowledgements: [WorldUnreadAcknowledgement] = [],
     activity: [ActivityRecord] = []
   ) throws {
@@ -10656,11 +10777,19 @@ public final class WorldRuntime {
           groupActivity.append(record)
         }
       }
-      let groupUnread = try unreadRecords(for: group)
-      let purchaseComponents = try purchaseEnvelopeComponents(
-        for: group,
-        unread: groupUnread
-      )
+      let purchase: PurchaseCheckpoint?
+      if group.contains(where: { $0.unsigned.kind == .purchase }) {
+        guard group.count == 1,
+          let checkpoint = try purchases?.entries[group[0].recordID]?.get(),
+          checkpoint.record == group[0]
+        else {
+          throw MikroKhorosError.persistence("missing or conflicting purchase checkpoint")
+        }
+        purchase = checkpoint
+      } else {
+        purchase = nil
+      }
+      let groupUnread = try purchase?.unread ?? unreadRecords(for: group)
       envelopes.append(
         WorldOperationEnvelope(
           operationID: group[0].unsigned.operationID,
@@ -10669,8 +10798,8 @@ public final class WorldRuntime {
           timestamp: group[0].unsigned.time,
           actionIndex: group[0].unsigned.actionIndex,
           signedCreditRecords: group,
-          purchases: purchaseComponents.mutations,
-          receipts: purchaseComponents.receipts,
+          purchases: purchase?.mutations ?? [],
+          receipts: purchase?.receipts ?? [],
           unread: groupUnread,
           acknowledgements: offset == 0 ? acknowledgements : [],
           activity: groupActivity
