@@ -67,8 +67,9 @@ remove_owned_target() {
 }
 
 if [ -e "$manifest_path" ] || [ -L "$manifest_path" ]; then
-  [ -f "$manifest_path" ] && [ ! -L "$manifest_path" ] \
-    || die "install manifest is not a regular file"
+  if [ ! -f "$manifest_path" ] || [ -L "$manifest_path" ]; then
+    die "install manifest is not a regular file"
+  fi
   khoros_install_manifest_validate "$manifest_path" \
     || die "install manifest is invalid; no installed files were removed"
 

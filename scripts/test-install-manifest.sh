@@ -38,7 +38,9 @@ assert_directory() {
 }
 
 assert_absent() {
-  [ ! -e "$1" ] && [ ! -L "$1" ] || fail "expected path to be absent: $1"
+  if [ -e "$1" ] || [ -L "$1" ]; then
+    fail "expected path to be absent: $1"
+  fi
 }
 
 assert_rejected() {

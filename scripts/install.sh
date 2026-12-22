@@ -103,8 +103,9 @@ fi
 
 old_manifest_present=0
 if [ -e "$manifest_path" ] || [ -L "$manifest_path" ]; then
-  [ -f "$manifest_path" ] && [ ! -L "$manifest_path" ] \
-    || die "existing install manifest is not a regular file"
+  if [ ! -f "$manifest_path" ] || [ -L "$manifest_path" ]; then
+    die "existing install manifest is not a regular file"
+  fi
   khoros_install_manifest_validate "$manifest_path" \
     || die "existing install manifest is invalid; refusing to alter installed files"
   old_manifest_present=1
@@ -124,8 +125,9 @@ mkdir -p "$install_directory"
 # these states before moving anything so a failed upgrade cannot consume user
 # data or redirect writes outside the selected install root.
 if [ -e "$install_directory/khoros" ] || [ -L "$install_directory/khoros" ]; then
-  [ -f "$install_directory/khoros" ] && [ ! -L "$install_directory/khoros" ] \
-    || die "refusing to replace non-regular executable target"
+  if [ ! -f "$install_directory/khoros" ] || [ -L "$install_directory/khoros" ]; then
+    die "refusing to replace non-regular executable target"
+  fi
 fi
 
 # Stage the executable, every SwiftPM runtime bundle, and their ownership
@@ -195,8 +197,9 @@ while IFS=' ' read -r entry_kind entry_name entry_extra; do
   entry_name=${entry_name%"$khoros_install_manifest_cr"}
   case "$entry_kind" in
     executable)
-      [ "$entry_name" = 'khoros' ] && [ -z "${entry_extra:-}" ] \
-        || die "staged install manifest contains an invalid executable entry"
+      if [ "$entry_name" != 'khoros' ] || [ -n "${entry_extra:-}" ]; then
+        die "staged install manifest contains an invalid executable entry"
+      fi
       ;;
     bundle)
       [ -z "${entry_extra:-}" ] || die "staged install manifest contains an invalid bundle entry"
@@ -208,10 +211,9 @@ while IFS=' ' read -r entry_kind entry_name entry_extra; do
         if ! khoros_install_manifest_owns_bundle "$manifest_path" "$entry_name"; then
           die "refusing to replace unowned resource bundle $entry_name; remove it only after verifying ownership, then rerun the installer"
         fi
-      fi
-      if [ -e "$destination" ] || [ -L "$destination" ]; then
-        [ -d "$destination" ] && [ ! -L "$destination" ] \
-          || die "refusing to replace non-directory resource bundle $entry_name"
+        if [ ! -d "$destination" ] || [ -L "$destination" ]; then
+          die "refusing to replace non-directory resource bundle $entry_name"
+        fi
       fi
       ;;
   esac
@@ -225,8 +227,9 @@ if [ "$old_manifest_present" -eq 1 ]; then
     [ "$entry_kind" = 'bundle' ] || continue
     destination="$install_directory/$entry_name"
     if [ -e "$destination" ] || [ -L "$destination" ]; then
-      [ -d "$destination" ] && [ ! -L "$destination" ] \
-        || die "refusing to replace non-directory resource bundle $entry_name"
+      if [ ! -d "$destination" ] || [ -L "$destination" ]; then
+        die "refusing to replace non-directory resource bundle $entry_name"
+      fi
     fi
   done < "$manifest_path"
 fi

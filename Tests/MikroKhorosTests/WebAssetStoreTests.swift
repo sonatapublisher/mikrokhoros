@@ -89,13 +89,22 @@ final class WebAssetStoreTests: XCTestCase {
 
   func testAdjacentBundleFallbackIsAvailable() throws {
     let testBundle = Bundle(for: WebAssetStoreTests.self)
-    let directory = try XCTUnwrap(testBundle.resourceURL)
+    // SwiftPM can copy the Web bundle into the test resources or place it
+    // next to the .xctest product. Both layouts must use the built assets.
+    var directories = [testBundle.resourceURL].compactMap { $0 }
+    if testBundle.bundleURL.pathExtension == "xctest" {
+      directories.append(testBundle.bundleURL.deletingLastPathComponent())
+    }
     let bundle = try XCTUnwrap(
-      ["bundle", "resources"].lazy.compactMap { suffix in
-        Bundle(
-          url: directory.appendingPathComponent(
-            "MikroKhoros_MikroKhorosWeb.\(suffix)", isDirectory: true))
-      }.first)
+      directories.lazy.compactMap { directory in
+        ["bundle", "resources"].lazy.compactMap { suffix in
+          Bundle(
+            url: directory.appendingPathComponent(
+              "MikroKhoros_MikroKhorosWeb.\(suffix)", isDirectory: true))
+        }.first
+      }.first,
+      "Missing built Web resources in \(directories.map(\.path))"
+    )
     let store = WebAssetStore(bundle: bundle)
 
     XCTAssertTrue(store.isAvailable)

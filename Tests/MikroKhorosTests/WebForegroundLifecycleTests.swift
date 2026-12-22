@@ -63,7 +63,7 @@ final class WebForegroundLifecycleTests: XCTestCase {
   }
 
   func testSecondSignalUsesInjectedForceTerminationWithoutExitingTestProcess() async throws {
-    let host = BlockingWebHost()
+    let host = DelayedStopWebHost()
     let signals = ManualWebTerminationSignalSource()
     let forced = SignalRecorder()
     let lifecycle = ForegroundWebLifecycle(
@@ -77,11 +77,15 @@ final class WebForegroundLifecycleTests: XCTestCase {
     }
     await signals.waitUntilInstalled()
     signals.send(.interrupt)
+    // Once stop finishes the handler is removed. Deliver the second signal
+    // while shutdown is in progress, even on a fast scheduler.
+    await host.waitUntilStopStarted()
     signals.send(.terminate)
+    host.releaseStop()
 
     let result = try await task.value
     XCTAssertEqual(result, .terminated(signal: .interrupt))
-    XCTAssertEqual(forced.value, .terminate)
+    XCTAssertEqual(forced.values, [.terminate])
     let stopCount = await host.stopCount()
     XCTAssertEqual(stopCount, 1)
     XCTAssertEqual(signals.restoreCount, 1)
