@@ -12,7 +12,7 @@ Choose who lives in your world, place tools on the map and stock the market. Wat
 
 You start as the host. You can see the whole map and decide what goes where.
 When you take a resident’s turn, you can only use what they can reach.
-Try [placing a sheet of paper just out of sight](https://mikrokhoros.org/#build).
+Try [placing a sheet of paper just out of sight](#make-a-world-from-scratch).
 
 In [Agora](#build-your-own-town), the sample town, Mira needs paper for her
 journal. Theo wants to fold a boat. Put one sheet up for sale and see who
@@ -180,8 +180,8 @@ khoros --world Cove shell Mira --action 'object (look)'
 
 Mira starts three squares from the paper. Her Eye sees two squares in each
 direction. After one step east, **Paper fork** appears at the edge of her
-view. Try [moving the paper on the practice map](https://mikrokhoros.org/#build)
-to see how that changes her first turn.
+view. On the [practice map](https://mikrokhoros.org/), choose **Build a
+world** and move the paper to see how that changes her first turn.
 
 Use `khoros world list` to see both worlds. Switch back with
 `khoros world use default-khoros`. Run `khoros world use Cove` to return.
