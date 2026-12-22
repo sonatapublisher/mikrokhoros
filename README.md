@@ -205,8 +205,10 @@ the [measurements](docs/long-experiments.md#reference-runs) and
 
 ## Upgrade from alpha
 
-1. Stop writers and back up the **whole product directory**, including hidden
-   files and companion directories. The default is `~/.mikrokhoros`.
+1. Let pending model calls finish, stop writers and back up the **whole
+   product directory**, including hidden files and companion directories.
+   The default is `~/.mikrokhoros`. Keep `provider-requests/` inside that
+   directory. The beta checks for symbolic links before sending a request.
 2. Point `MIKROKHOROS_HOME` at a private copy. Run `khoros init` with the beta
    executable, then `khoros doctor`.
 3. Check `khoros world list` and `khoros world show` against your original

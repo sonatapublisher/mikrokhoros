@@ -168,6 +168,94 @@ final class ProviderWaitTests: XCTestCase {
     XCTAssertEqual(reopened.harness.findAgent(agent)?.coordinate.x, 1)
   }
 
+  func testProviderLeaseUsesTheOriginalAgentAndGenerationSpelling() async throws {
+    let (layout, world, agent) = try await product()
+    let root = layout.canonicalRoot
+    let marker = root.deletingLastPathComponent()
+      .appendingPathComponent(".\(root.lastPathComponent).reset-generation")
+    let generation = String(repeating: "abC901D4", count: 4)
+    try Data("\(generation)\n".utf8).write(to: marker)
+    let owner = root.appendingPathComponent("provider-requests")
+      .appendingPathComponent("\(agent)-\(generation)")
+      .appendingPathComponent("command.lock/owner")
+    let turn = try await PendingAgentTurns(layout: layout, worldID: world).process(
+      agentID: agent,
+      using: Client { _ in
+        XCTAssertTrue(FileManager.default.fileExists(atPath: owner.path))
+        return AICompletionResult(assistantText: "move east")
+      })
+    XCTAssertEqual(turn?.status, .success)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: owner.path))
+  }
+
+  func testProviderRejectsNonASCIIGenerationBeforeCreatingAnyLease() async throws {
+    let (layout, world, agent) = try await product()
+    let root = layout.canonicalRoot
+    let marker = root.deletingLastPathComponent()
+      .appendingPathComponent(".\(root.lastPathComponent).reset-generation")
+    try Data(String(repeating: "Ａ", count: 32).utf8).write(to: marker)
+    do {
+      _ = try await PendingAgentTurns(layout: layout, worldID: world).process(
+        agentID: agent,
+        using: Client { _ in
+          XCTFail("an invalid generation must never reach a provider")
+          return AICompletionResult(assistantText: "move east")
+        })
+      XCTFail("expected the invalid generation to be rejected")
+    } catch let error as MikroKhorosError {
+      XCTAssertTrue(
+        ["agent.request_changed", "product.reset_recovery_failed"].contains(error.issue.code))
+    }
+    XCTAssertFalse(
+      FileManager.default.fileExists(atPath: root.appendingPathComponent("provider-requests").path))
+  }
+
+  #if !os(Windows)
+    func testProviderRejectsLinksAtEveryLeaseLevelAndKeepsTheTurnForRetry() async throws {
+      let (layout, world, agent) = try await product()
+      let root = layout.canonicalRoot
+      let manager = FileManager.default
+      let service = PendingAgentTurns(layout: layout, worldID: world)
+      let outside = root.deletingLastPathComponent().appendingPathComponent("outside")
+      try manager.createDirectory(at: outside, withIntermediateDirectories: false)
+      let marker = outside.appendingPathComponent("marker")
+      let contents = Data("untouched".utf8)
+      try contents.write(to: marker)
+      let parent = root.appendingPathComponent("provider-requests")
+      let directory = parent.appendingPathComponent(agent)
+      let lock = directory.appendingPathComponent("command.lock")
+      let owner = lock.appendingPathComponent("owner")
+      for link in [parent, directory, lock, owner] {
+        try manager.createDirectory(
+          at: link.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try manager.createSymbolicLink(
+          at: link, withDestinationURL: link == owner ? marker : outside)
+        do {
+          _ = try await service.process(
+            agentID: agent,
+            using: Client { _ in
+              XCTFail("a redirected lease must never reach the provider")
+              return AICompletionResult(assistantText: "move east")
+            })
+          XCTFail("expected the redirected lease to be rejected")
+        } catch let error as MikroKhorosError {
+          XCTAssertEqual(error.issue.code, "agent.request_changed")
+        }
+        XCTAssertEqual(try manager.contentsOfDirectory(atPath: outside.path), ["marker"])
+        XCTAssertEqual(try Data(contentsOf: marker), contents)
+        try manager.removeItem(at: link)
+      }
+      try manager.removeItem(at: lock)
+      let retry = try await service.process(
+        agentID: agent,
+        using: Client { _ in
+          XCTAssertTrue(FileManager.default.fileExists(atPath: owner.path))
+          return AICompletionResult(assistantText: "move east")
+        })
+      XCTAssertEqual(retry?.status, .success)
+    }
+  #endif
+
   func testProviderFailurePreservesUnreadMessageForRetry() async throws {
     let (layout, world, agent) = try await product()
     let service = PendingAgentTurns(layout: layout, worldID: world)

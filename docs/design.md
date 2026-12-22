@@ -299,8 +299,12 @@ the number of rejected lines. Interactive and one-shot behavior is unchanged.
 generation. The installer reacquires the lock, recovers, checks the host's
 precondition and source policy, and publishes against the current limits and
 Inventory. An overload receiving a caller-owned lock accepts local data only.
-A pending agent request holds a separate per-agent lease. The provider receives
-one immutable invocation outside the product lock. After reacquiring it, the
+A pending agent request holds a separate per-agent lease. Its directory name
+is the agent ID or, after a reset, the agent ID joined to the reset generation
+with a hyphen. Each part preserves the original 32 ASCII hex digits. The host
+checks the path through the owner file for links before it acquires the lease.
+The provider receives one immutable invocation outside the product lock.
+After reacquiring the product lock, the
 service checks the reset generation, configuration, exact invocation and
 revisions of the agent, Inventory, treasury and world documents. A stale answer
 is discarded before acknowledgement. A matching answer runs through the normal

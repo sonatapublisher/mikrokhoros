@@ -60,6 +60,8 @@ runtime and the capabilities available in the current source tree.
 - Package acquisition and pending provider calls release the product lock
   while waiting. Returning work checks current limits, identity and reset
   generation. Duplicate provider requests for one agent are rejected.
+  A redirected lease path or an invalid lease ID stops the request before
+  the provider is contacted. The notification stays available for retry.
 - Long worlds now store immutable history pages beside an atomic head.
   Replay indexes operation identities, checks the full ordered history and
   preserves the last 10,000 activities for display. Existing worlds convert

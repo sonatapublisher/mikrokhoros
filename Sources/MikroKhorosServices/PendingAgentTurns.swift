@@ -93,18 +93,39 @@ package struct PendingAgentTurns: Sendable {
     return try (plan, providerLease(agentID: agentID, generation: generation))
   }
 
+  /// Rebuild each component from the on-disk ASCII alphabet. Preserve case
+  /// so older clients and restored roots still contend for the same lease.
+  private static func leaseComponent(_ value: String) throws -> String {
+    let alphabet = "0123456789abcdefABCDEF".utf8
+    guard value.utf8.count == 32 else { throw changed }
+    let digits = try value.utf8.map { byte in
+      guard let digit = alphabet.first(where: { $0 == byte }) else { throw changed }
+      return digit
+    }
+    return String(decoding: digits, as: UTF8.self)
+  }
+
   /// Acquire while the product is locked, then keep only this per-agent
   /// lease during the network wait. Reset can delete the whole directory.
   /// A late release must never unlink a new generation's active lease.
   private func providerLease(agentID: String, generation: String) throws -> ProductStateLock {
-    let key = generation.isEmpty ? agentID : "\(agentID)-\(generation)"
-    let directory = layout.canonicalRoot
+    var key = try Self.leaseComponent(agentID)
+    if !generation.isEmpty { key += "-" + (try Self.leaseComponent(generation)) }
+    let parent = layout.canonicalRoot.resolvingSymlinksInPath()
       .appendingPathComponent("provider-requests", isDirectory: true)
-      .appendingPathComponent(key, isDirectory: true)
-    let expected = layout.canonicalRoot.resolvingSymlinksInPath()
-      .appendingPathComponent("provider-requests", isDirectory: true)
-      .appendingPathComponent(key, isDirectory: true)
-    guard directory.resolvingSymlinksInPath().path == expected.path else { throw Self.changed }
+    let directory = parent.appendingPathComponent(key, isDirectory: true)
+    let lock = directory.appendingPathComponent("command.lock", isDirectory: true)
+    let owner = lock.appendingPathComponent("owner", isDirectory: false)
+    let manager = FileManager.default
+    for item in [parent, directory, lock, owner] {
+      guard (try? manager.destinationOfSymbolicLink(atPath: item.path)) == nil,
+        item.resolvingSymlinksInPath().path == item.path
+      else { throw Self.changed }
+      if manager.fileExists(atPath: item.path) {
+        let type = try manager.attributesOfItem(atPath: item.path)[.type] as? FileAttributeType
+        guard type == (item == owner ? .typeRegular : .typeDirectory) else { throw Self.changed }
+      }
+    }
     do {
       return try ProductStateLock(root: directory, acquisitionTimeout: 0)
     } catch ProductStateLockError.timedOut {

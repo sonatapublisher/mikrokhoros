@@ -680,7 +680,12 @@ Read projections can recover earlier work but their stores cannot later save
 changes. The command must reload the relevant stores under its own lock.
 
 Network acquisition and provider requests do not retain the product lock.
-A pending provider invocation has a separate per-agent lease. Both paths
+A pending provider invocation has a separate per-agent lease. Before contacting
+the provider, the host builds each ID in the lease name from a fixed ASCII
+hexadecimal alphabet and checks the directories and owner file for symbolic
+links. An invalid path leaves the notification unread. These checks assume
+that only trusted processes can modify the product directory during a request.
+Both acquisition and provider requests
 check the durable reset generation before applying delayed work. This also
 protects an exact restore after reset. A stale provider response leaves the
 new generation untouched. Side effects already performed by an external
