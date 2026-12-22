@@ -107,7 +107,8 @@ jobs:
           swift-version: "6.1.0"
       - name: Set up Swift 6.1 on Windows
         if: runner.os == 'Windows'
-        uses: compnerd/gha-setup-swift@eeda069c5bc95ac8a9ac5cea7d4f588ae5420ca5 # v0.4.0
+        # Support the pre-split WinSDK maps and the Swift UCRT header in Swift 6.1.
+        uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
         with:
           source: swift.org
           swift-version: swift-6.1-release
