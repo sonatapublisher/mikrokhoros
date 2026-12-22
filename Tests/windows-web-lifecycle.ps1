@@ -326,7 +326,7 @@ function Exercise-WebHTTP($Ready) {
       $staticResponse.Dispose()
     }
 
-    foreach ($projection in @('world', 'agents', 'inventory', 'packages', 'templates', 'settings')) {
+    foreach ($projection in @('world', 'agents', 'inventory', 'templates', 'settings')) {
       $projectionRequest = [System.Net.Http.HttpRequestMessage]::new(
         [System.Net.Http.HttpMethod]::Get,
         "$base/api/v1/$projection")
@@ -338,6 +338,18 @@ function Exercise-WebHTTP($Ready) {
       }
       $projectionResponse.Dispose()
       $projectionRequest.Dispose()
+    }
+
+    # Match WebProcessIntegrationTests. Package storage is private to Inventory.
+    $retired = $client.GetAsync("$base/api/v1/packages").GetAwaiter().GetResult()
+    try {
+      Assert-HTTPStatus $retired 404 'Retired packages route'
+      $rejection = $retired.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+      if ($rejection -cne '{"error":"request_rejected"}') {
+        throw 'Retired packages route returned an unexpected body'
+      }
+    } finally {
+      $retired.Dispose()
     }
   } finally {
     $client.Dispose()
