@@ -3,7 +3,7 @@
 The project is in pre-release development. These notes describe the public
 runtime and the capabilities available in the current source tree.
 
-## 0.1.0-beta.1 (release candidate)
+## 0.1.0-beta.1
 
 ### Play a turn in Agora
 
