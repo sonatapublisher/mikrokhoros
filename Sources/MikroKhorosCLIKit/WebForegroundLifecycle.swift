@@ -448,7 +448,7 @@ public final class ProcessWebTerminationSignalSource: WebTerminationSignalSource
     private static let registrationLock = NSLock()
     private var installed = false
 
-    private static let consoleHandler: @convention(c) (DWORD) -> Bool = { controlType in
+    private static let consoleHandler: PHANDLER_ROUTINE = { controlType in
       let signal: WebTerminationSignal
       switch controlType {
       case DWORD(CTRL_C_EVENT), DWORD(CTRL_BREAK_EVENT):
@@ -465,7 +465,7 @@ public final class ProcessWebTerminationSignalSource: WebTerminationSignalSource
       // removed (or was never installed): Windows must continue dispatching
       // the control event instead of allowing a stale global callback to
       // swallow Ctrl-C.
-      return source?.deliver(signal) ?? false
+      return WindowsBool(source?.deliver(signal) ?? false)
     }
 
     public init() {}
@@ -580,7 +580,7 @@ public final class ProcessWebTerminationSignalSource: WebTerminationSignalSource
     /// as well as debug builds so the Windows lifecycle contract cannot drift
     /// between the two configurations.
     internal static func consoleControlResultForTesting(_ controlType: DWORD) -> Bool {
-      consoleHandler(controlType)
+      consoleHandler(controlType).boolValue
     }
 
     /// Installs a synchronous registration seam for lifecycle tests.  The
