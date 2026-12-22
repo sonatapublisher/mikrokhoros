@@ -198,9 +198,6 @@ extension Harness {
 
   private func administrativeLineageSnapshot(_ lineage: ObjectLineage) -> JSONValue {
     .object([
-      "package_id": .string(lineage.packageID),
-      "package_version": .string(lineage.packageVersion),
-      "package_content_hash": .string(lineage.packageHash),
       "inventory_object_id": .string(lineage.inventoryObjectID),
       "inventory_revision": .number(Double(lineage.inventoryRevision)),
       "deployment_id": .string(lineage.deploymentID),

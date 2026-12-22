@@ -1,0 +1,63 @@
+{
+  "products": {
+    "Crypto": "swift-crypto",
+    "NIOCore": "swift-nio",
+    "NIOHTTP1": "swift-nio",
+    "NIOPosix": "swift-nio",
+    "Subprocess": "swift-subprocess"
+  },
+  "targets": {
+    "MikroKhorosDomain": [],
+    "MikroKhorosObjectSDK": ["MikroKhorosDomain"],
+    "MikroKhorosArtifacts": ["MikroKhorosDomain", "MikroKhorosObjectSDK", "Crypto"],
+    "MikroKhorosInventory": ["MikroKhorosDomain", "MikroKhorosObjectSDK"],
+    "MikroKhorosWorld": ["MikroKhorosDomain", "MikroKhorosObjectSDK"],
+    "MikroKhorosTemplates": ["MikroKhorosDomain", "MikroKhorosObjectSDK"],
+    "MikroKhorosApplication": [
+      "MikroKhorosArtifacts", "MikroKhorosDomain", "MikroKhorosInventory",
+      "MikroKhorosObjectSDK", "MikroKhorosTemplates", "MikroKhorosWorld"
+    ],
+    "MikroKhorosPersistence": [
+      "MikroKhorosArtifacts", "MikroKhorosDomain", "MikroKhorosInventory",
+      "MikroKhorosTemplates", "MikroKhorosWorld"
+    ],
+    "MikroKhorosPresentation": [
+      "MikroKhorosApplication", "MikroKhorosDomain", "MikroKhorosObjectSDK"
+    ],
+    "MikroKhoros": ["MikroKhorosApplication", "Crypto", "Subprocess"],
+    "MikroKhorosServices": [
+      "MikroKhoros", "MikroKhorosApplication", "MikroKhorosDomain", "MikroKhorosObjectSDK",
+      "MikroKhorosTemplates", "Crypto"
+    ],
+    "MikroKhorosWeb": [
+      "MikroKhoros", "MikroKhorosApplication", "MikroKhorosServices",
+      "MikroKhorosTemplates", "NIOCore", "NIOHTTP1", "NIOPosix"
+    ],
+    "MikroKhorosCLIKit": [
+      "MikroKhoros", "MikroKhorosApplication", "MikroKhorosDomain",
+      "MikroKhorosServices", "MikroKhorosTemplates", "Crypto"
+    ],
+    "MikroKhorosCLI": ["MikroKhorosCLIKit", "MikroKhorosWeb"],
+    "MikroKhorosTests": [
+      "MikroKhoros", "MikroKhorosApplication", "MikroKhorosCLIKit", "MikroKhorosDomain",
+      "MikroKhorosServices", "MikroKhorosTemplates", "MikroKhorosWeb", "Crypto", "NIOCore", "NIOPosix"
+    ],
+    "MikroKhorosArchitectureTests": [
+      "MikroKhorosApplication", "MikroKhorosArtifacts", "MikroKhorosDomain", "MikroKhorosInventory",
+      "MikroKhorosObjectSDK", "MikroKhorosPersistence", "MikroKhorosPresentation",
+      "MikroKhorosTemplates", "MikroKhorosWorld"
+    ]
+  },
+  "platformImports": {
+    "MikroKhorosDomain": ["Foundation"],
+    "MikroKhorosArtifacts": ["Foundation"],
+    "MikroKhorosTemplates": ["Foundation"],
+    "MikroKhorosPersistence": ["Foundation"],
+    "MikroKhoros": ["Darwin", "Foundation", "FoundationNetworking", "Glibc", "WinSDK"],
+    "MikroKhorosServices": ["Foundation"],
+    "MikroKhorosWeb": ["Darwin", "Foundation", "Glibc", "WinSDK"],
+    "MikroKhorosCLIKit": ["Darwin", "Dispatch", "Foundation", "Glibc", "WinSDK"],
+    "MikroKhorosTests": ["Darwin", "Foundation", "FoundationNetworking", "Glibc", "Testing", "WinSDK", "XCTest"],
+    "MikroKhorosArchitectureTests": ["Foundation", "XCTest"]
+  }
+}

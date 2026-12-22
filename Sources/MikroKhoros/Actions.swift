@@ -261,7 +261,10 @@ public final class AgentSession {
   public let harness: Harness
   public let agent: Agent
   private let interpreter: ActionInterpreter
+  var recordPurchase: ((SignedCreditRecord, String) -> Void)?
   public private(set) var history: [AIConversationMessage]
+  public private(set) var providerContinuation: AIProviderContinuation?
+  public private(set) var workingDirectory: String
   private var historyCharacterLimit: Int
 
   public var maximumHistoryCharacters: Int {
@@ -278,12 +281,17 @@ public final class AgentSession {
     harness: Harness,
     agent: Agent,
     history: [AIConversationMessage] = [],
+    providerContinuation: AIProviderContinuation? = nil,
+    workingDirectory: String = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+      .resolvingSymlinksInPath().standardizedFileURL.path,
     maximumHistoryCharacters: Int? = nil
   ) {
     self.harness = harness
     self.agent = agent
     self.interpreter = ActionInterpreter(harness: harness)
     self.history = history
+    self.providerContinuation = providerContinuation
+    self.workingDirectory = workingDirectory
     self.historyCharacterLimit = min(
       max(0, maximumHistoryCharacters ?? harness.limits.maximumModelHistoryCharacters),
       harness.limits.maximumModelHistoryCharacters
@@ -352,6 +360,12 @@ public final class AgentSession {
     maximumActions: Int? = nil,
     operationID: String? = nil
   ) -> AgentTurn {
+    runTurn(response, maximumActions: maximumActions, operationID: operationID, observe: true)
+  }
+
+  func runTurn(
+    _ response: String, maximumActions: Int? = nil, operationID: String?, observe: Bool
+  ) -> AgentTurn {
     let limit = min(
       maximumActions ?? agent.maximumActionsPerResponse,
       harness.limits.maximumActionsPerResponse
@@ -364,10 +378,11 @@ public final class AgentSession {
         limits: harness.limits
       )
     } catch let error as MikroKhorosError {
-      return rejectionTurn(error.issue)
+      return rejectionTurn(error.issue, observe: observe)
     } catch {
       return rejectionTurn(
-        RuntimeIssue(code: "command.invalid", message: "model response was rejected")
+        RuntimeIssue(code: "command.invalid", message: "model response was rejected"),
+        observe: observe
       )
     }
 
@@ -398,6 +413,14 @@ public final class AgentSession {
       }
       switch queued.1 {
       case .success(let output):
+        // A subsequent action may pick up the item or move the payer's wallet.
+        // Record this action's evidence while its state is still observable.
+        if let recordPurchase, let operationID, let record = harness.creditService?.chain.last,
+          record.unsigned.kind == .purchase, record.unsigned.operationID == operationID,
+          record.unsigned.actionIndex == UInt64(offset)
+        {
+          recordPurchase(record, action)
+        }
         events.append(
           .result(
             AgentActionResult(
@@ -450,8 +473,8 @@ public final class AgentSession {
         )
       )
     }
-    let observation = (try? harness.selfState(agent)) ?? "unavailable"
-    return AgentTurn(events: events, observation: observation, limits: harness.limits)
+    return AgentTurn(
+      events: events, observation: observation(render: observe), limits: harness.limits)
   }
 
   func replayPersisted(_ commands: [String], operationID: String? = nil) throws {
@@ -507,6 +530,38 @@ public final class AgentSession {
     }
   }
 
+  /// Preview exactly what a provider would receive without draining the
+  /// source. The host can now wait for a provider outside a product lock.
+  package func pendingInvocation() throws -> AICompletionInvocation? {
+    guard let profile = agent.aiProfile else {
+      throw MikroKhorosError.runtime("ai.profile_missing", "agent has no AI profile attached")
+    }
+    let broadcasts = try Self.uniqueBroadcasts(agent.pendingBroadcasts)
+    guard !broadcasts.isEmpty else { return nil }
+    let savedHistory = history
+    defer { history = savedHistory }
+    return try invocation(profile: profile, broadcasts: broadcasts)
+  }
+
+  private func invocation(
+    profile: AIProfile, broadcasts: [AgentBroadcastEvent]
+  ) throws -> AICompletionInvocation {
+    let request = try self.request(broadcasts: broadcasts)
+    let availableHistoryCharacters = max(
+      0,
+      min(
+        maximumHistoryCharacters,
+        harness.limits.maximumModelContextCharacters - request.system.count - request.input.count
+      )
+    )
+    compactHistoryIfNeeded(limit: availableHistoryCharacters)
+    try PromptSafety.validateModelContext(
+      request: request, history: history, limits: harness.limits)
+    return AICompletionInvocation(
+      profile: profile, request: request, history: history,
+      continuation: providerContinuation, workingDirectory: workingDirectory)
+  }
+
   private func handlePendingRequestUnlocked(
     using client: any AICompleting,
     operationID: String?
@@ -527,38 +582,23 @@ public final class AgentSession {
       throw error
     }
     guard !broadcasts.isEmpty else { return nil }
-    let request: AgentModelRequest
+    let requestInvocation: AICompletionInvocation
     do {
-      request = try self.request(broadcasts: broadcasts)
+      requestInvocation = try invocation(profile: profile, broadcasts: broadcasts)
     } catch {
       agent.pendingBroadcasts.insert(contentsOf: broadcasts, at: 0)
       throw error
     }
-    let availableHistoryCharacters = max(
-      0,
-      min(
-        maximumHistoryCharacters,
-        harness.limits.maximumModelContextCharacters - request.system.count - request.input.count
-      )
-    )
+    let request = requestInvocation.request
+    let completion: AICompletionResult
     do {
-      compactHistoryIfNeeded(limit: availableHistoryCharacters)
-      try PromptSafety.validateModelContext(
-        request: request,
-        history: history,
-        limits: harness.limits
-      )
+      completion = try await client.complete(requestInvocation)
     } catch {
+      providerContinuation = nil
       agent.pendingBroadcasts.insert(contentsOf: broadcasts, at: 0)
       throw error
     }
-    let response: String
-    do {
-      response = try await client.complete(profile: profile, request: request, history: history)
-    } catch {
-      agent.pendingBroadcasts.insert(contentsOf: broadcasts, at: 0)
-      throw error
-    }
+    let response = completion.assistantText
     let turn: AgentTurn
     var responseAccepted = false
     do {
@@ -600,9 +640,32 @@ public final class AgentSession {
     // acceptance, and model-history persistence all succeeded.  Failed
     // provider transport and rejected output leave the unread event retryable.
     if responseAccepted {
+      providerContinuation = completion.continuation
       acknowledgeDeliveredBroadcasts(broadcasts)
+    } else {
+      providerContinuation = nil
+      restorePendingBroadcasts(broadcasts)
     }
     return turn
+  }
+
+  public func invalidateProviderContinuation() {
+    providerContinuation = nil
+  }
+
+  /// Updates the provider execution identity before a request is submitted.
+  /// A native session is valid only for the exact profile and canonical
+  /// working directory that created it.
+  public func configureProvider(profile: AIProfile?, workingDirectory: String) {
+    let identityChanged =
+      self.workingDirectory != workingDirectory
+      || providerContinuation.map {
+        guard let profile else { return true }
+        return $0.profileID != profile.id || $0.adapterID != profile.adapterID
+      } == true
+    if identityChanged { providerContinuation = nil }
+    self.workingDirectory = workingDirectory
+    if profile == nil { providerContinuation = nil }
   }
 
   private func restorePendingBroadcasts(_ events: [AgentBroadcastEvent]) {
@@ -653,8 +716,17 @@ public final class AgentSession {
     return result
   }
 
-  private func rejectionTurn(_ issue: RuntimeIssue) -> AgentTurn {
-    let observation = (try? harness.selfState(agent)) ?? "unavailable"
+  private func observation(render: Bool) -> String {
+    if render { return (try? harness.selfState(agent)) ?? "unavailable" }
+    // Even when nobody consumes a textual observation, a live room still
+    // gets its usual preparation. The group writer checks the ledger before
+    // committing. Individual financial actions always run their own checks.
+    try? harness.prepareObservation(agent)
+    return ""
+  }
+
+  private func rejectionTurn(_ issue: RuntimeIssue, observe: Bool = true) -> AgentTurn {
+    let observation = observation(render: observe)
     return AgentTurn(
       events: [
         .result(
@@ -886,7 +958,7 @@ public final class ActionInterpreter {
   }
 }
 
-private struct ObjectInvocation {
+struct ObjectInvocation {
   let function: String
   let arguments: [String]
 

@@ -1,10 +1,12 @@
 # mikrokhoros CLI reference
 
-> Generated from the exhaustive command catalog by `scripts/generate-cli-reference.sh`. Do not edit command entries by hand.
+> Generated from the canonical command catalog by `scripts/generate-cli-reference.sh`. Do not edit command entries by hand.
 
 ```text
 Show command help.
-mikrokhoros — persistent multi-agent world runtime
+mikrokhoros
+Build a world and watch AI agents live in it.
+Follow a resident on the map or play their next turn in the terminal.
 Usage:
 khoros [--config <file>] [--world <world-selector>]
 [--output <auto|human|yaml|json>] [--color <auto|always|never>] <command>
@@ -12,10 +14,12 @@ khoros [global-options] console
 Command groups:
 help [<topic>]... [--all]
 Show command help.
+version
+Show the mikrokhoros version and storage schemas.
 web [--port <port>] [--available-port]
 Start mikrokhoros Web.
 init
-Create the complete default-khoros product setup without prompts.
+Set up a starter world, one agent and an Inventory of reusable objects.
 status
 Show selected product status.
 doctor
@@ -34,10 +38,12 @@ config reset [<key>]
 Reset one key or all configuration.
 config validate
 Validate configuration.
+data reset [--delete-data] [--confirm-delete-data]
+Delete all mikrokhoros data and continue with an empty first-run state.
 adapters
 List available AI adapters.
 agent create <name> [--max-actions <max-actions>]
-Create a user-owned agent identity.
+Create an agent. Use agent add to place it in a world.
 agent list
 List user-owned agents.
 agent show <agent-id>
@@ -45,51 +51,25 @@ Show one agent.
 agent configure <agent-id> --max-actions <max-actions>
 Configure one agent.
 agent add <agent-id> [--at <at>] [--auto-adapt]
-Add an agent to the selected world.
+Place an existing agent at a starting position in the selected world.
 agent remove <agent-id>
 Remove an agent from the selected world.
-agent profile set <agent-id> --adapter <adapter> --model <model> [--name <name>] [--endpoint <endpoint>] [--credential-env <credential-env>] [--temperature <temperature>] [--max-output-tokens <max-output-tokens>] [--reasoning <reasoning>]
+agent profile set <agent-id> --adapter <adapter> [--model <model>] [--name <name>] [--working-directory <working-directory>] [--endpoint <endpoint>] [--credential-env <credential-env>] [--temperature <temperature>] [--max-output-tokens <max-output-tokens>] [--reasoning <reasoning>] [--service-tier <service-tier>]
 Attach or replace an AI profile.
 agent profile clear <agent-id>
 Detach an AI profile.
 agent retry <agent-id>
 Retry an unread agent notification.
-shell <agent-id> [--action <action>]...
+shell <agent-id> [--action <action>]... [--batch-size <batch-size>] [--expect-operations <expect-operations>]
 Drive one agent through its in-world action shell.
-library fetch <https-url> [--title <title>]
-Fetch an HTTPS document into the world library.
-library list
-List library documents.
-inventory install <path-or-url>
-Install an object package.
-inventory package available
-List first-party object packages available to install.
-inventory package list
-List packages.
-inventory package show <package-id> [--version <version>]
-Show one package.
-inventory package remove <package-id> [--version <version>] [--yes]
-Remove a package from the visible catalog.
-inventory create <package-id> [--version <version>] [--name <name>]
-Create an Inventory object.
-inventory folder create <path>
-Create one Inventory folder.
-inventory folder list [<folder>] [--recursive]
-List an Inventory folder.
-inventory folder show <folder>
-Show one Inventory folder.
-inventory folder rename <folder> <name>
-Rename one Inventory folder.
-inventory folder move <folder> --to <to>
-Move an Inventory folder subtree.
-inventory folder delete <folder> [--yes]
-Delete one empty Inventory folder.
-inventory move <inventory-id> --folder <folder>
-Move an Inventory source into a folder.
-inventory fork <inventory-id> [--name <name>] [--folder <folder>]
-Fork an Inventory source for the selected world.
-inventory list [--package <package>] [--folder <folder>] [--recursive] [--all]
-List Inventory objects.
+inventory install <source>
+Add an object source to Inventory.
+inventory move <inventory-id> --to <to> [--confirm-first] [--confirm-second]
+Move an Inventory object between General and a World.
+inventory duplicate <inventory-id> [--name <name>]
+Duplicate a General object for the selected world.
+inventory list [--all]
+List object sources in General and World scopes.
 inventory show <inventory-id>
 Show an Inventory object.
 inventory interface <inventory-id>
@@ -116,13 +96,13 @@ inventory view list <inventory-id>
 List human management views.
 inventory view show <inventory-id> <view> [--object <object>]
 Show a human management view.
-inventory deploy <inventory-id> [--to <to>] [--at <at>] [--auto-adapt]
-Deploy a concrete object copy.
+inventory deploy <inventory-id> [--at <at>] [--to <to>] [--auto-adapt]
+Place a copy of an Inventory object in the selected world.
 inventory copies list <inventory-id> [--deployment <deployment>] [--listened]
 List concrete descendants.
 inventory copies show <world-object-id>
 Show one concrete world object.
-inventory copies delete <inventory-id> [--object <object>]... [--deployment <deployment>]... [--all] [--recursive] [--dry-run] [--yes]
+inventory copies delete <inventory-id> [--object <object>]... [--deployment <deployment>]... [--all] [--recursive] [--dry-run] [--yes] [--confirm-first] [--confirm-second]
 Delete selected concrete copies.
 inventory listen enable <world-object-id>
 Enable a human object listener.
@@ -130,30 +110,18 @@ inventory listen disable <world-object-id>
 Disable a human object listener.
 inventory listen list [--inventory <inventory>]
 List active human listeners.
-inventory reports list [--inventory <inventory>] [--object <object>] [--type <type>] [--limit <limit>]
-List stored object reports.
-inventory reports show <report-id>
-Show one object report.
-inventory reports follow [--inventory <inventory>] [--object <object>] [--type <type>] [--limit <limit>]
-Follow new object reports.
-inventory restock create <inventory-id> --merchant <merchant> --price <price> [--at <at>] [--auto-adapt]
-Create an Inventory-backed restock rule.
-inventory restock list [--inventory <inventory>] [--merchant <merchant>]
-List restock rules.
-inventory restock show <rule-id>
-Show one restock rule.
-inventory restock set <rule-id> [--price <price>] [--enabled <enabled>]
-Update a restock rule.
-inventory restock run <rule-id> [--count <count>]
-Run a restock rule manually.
-inventory restock delete <rule-id> [--yes]
-Delete a restock rule.
+world notifications list [--inventory <inventory>] [--object <object>] [--type <type>] [--limit <limit>]
+List human notifications in the selected world.
+world notifications show <notification-id>
+Show one human notification.
+world notifications follow [--inventory <inventory>] [--object <object>] [--type <type>] [--limit <limit>]
+Follow new human notifications.
 world list [--all]
 List worlds in this mikrokhoros application.
 world use <world>
-Select the current world.
+Switch to a saved world by name or ID.
 world create [--name <name>] [--template <template>] [--yes]
-Create an independent bare or templated world.
+Create and select a world. Start empty or choose a template.
 world rename <world> <name>
 Rename one world without changing its identity.
 world delete <world> [--yes]
@@ -162,6 +130,8 @@ world template list
 List built-in world templates.
 world template show <template-id>
 Show one built-in world template.
+world template create <template-id> --name <name> [--summary <summary>] [--yes]
+Create an immutable template from the selected World.
 world template status [<template-id>]
 Show exact template component health in the selected world.
 world template apply <template-id> [--auto-adapt] [--dry-run] [--yes]
@@ -172,7 +142,7 @@ world inspect [<agent-or-object-id>]
 Inspect complete human-only world state.
 world export
 Export the world journal.
-world object list [--container <container>] [--type <type>] [--package <package>] [--inventory <inventory>] [--deployment <deployment>]
+world object list [--container <container>] [--type <type>] [--inventory <inventory>] [--deployment <deployment>]
 List exact concrete objects in the selected world.
 world object show <world-object-id>
 Show one exact world object.
@@ -184,7 +154,7 @@ world object action run <world-object-id> <action> [--input <input>]...
 Run a human action on one exact world object.
 world object view list <world-object-id>
 List views for one exact world object.
-world object view show <world-object-id> <view>
+world object view show <world-object-id> <view> [--input <input>]...
 Show a view for one exact world object.
 world object move <world-object-id> --to <to> [--at <at>] [--auto-adapt]
 Move one ordinary concrete world object.

@@ -373,4 +373,276 @@ final class ObjectSDKTests: XCTestCase {
     }
     XCTAssertEqual(tool.durability, 100)
   }
+
+  func testHumanFieldContractUsesExplicitControlsAndRepeatedValues() throws {
+    let longText = try ManagementField(
+      id: "profile_name",
+      label: "provider endpoint",
+      kind: .text,
+      control: .longText,
+      defaultValue: .string("existing text")
+    )
+    let endpoint = try ManagementField(
+      id: "provider_endpoint",
+      label: "maximum actions per response",
+      kind: .url,
+      control: .shortText
+    )
+    let suggestions = try ManagementField(
+      id: "agent",
+      label: "agent",
+      kind: .text,
+      control: .autocomplete,
+      optionSource: .dynamic,
+      completion: try ManagementCompletion(minimumCharacters: 2, maximumSuggestions: 8)
+    )
+    let tags = try ManagementField(
+      id: "tags",
+      label: "Tags",
+      kind: .text,
+      control: .list,
+      valueShape: .repeated
+    )
+
+    // Presentation follows the declared control, even when labels resemble a
+    // different type. This is the regression guard for both CLI and Web.
+    XCTAssertEqual(longText.control, .longText)
+    XCTAssertEqual(endpoint.control, .shortText)
+    XCTAssertEqual(suggestions.control, .autocomplete)
+    XCTAssertEqual(tags.control, .list)
+    XCTAssertEqual(tags.valueShape, .repeated)
+    XCTAssertNoThrow(
+      try validatedManagementValue(
+        .array([.string("one"), .string("two")]),
+        for: tags
+      ))
+
+    let decoded = try JSONDecoder().decode(
+      ManagementField.self,
+      from: JSONEncoder().encode(tags)
+    )
+    XCTAssertEqual(decoded, tags)
+  }
+
+  func testDynamicNavigationAndObjectSelectorFieldsDecodeValidateAndRoundTrip() throws {
+    let cases: [(ManagementFieldControl, String, String)] = [
+      (.navigation, "navigation", "destination"),
+      (.objectSelector, "object_selector", "object"),
+    ]
+
+    for (control, encodedControl, id) in cases {
+      let field = try ManagementField(
+        id: id,
+        label: id,
+        kind: .text,
+        control: control,
+        optionSource: .dynamic
+      )
+
+      XCTAssertEqual(field.control, control)
+      XCTAssertEqual(field.optionSource, .dynamic)
+      XCTAssertNoThrow(try validatedManagementValue(.string("selected"), for: field))
+
+      let encoded = try JSONEncoder().encode(field)
+      let decoded = try JSONDecoder().decode(ManagementField.self, from: encoded)
+      XCTAssertEqual(decoded, field)
+
+      let explicitlyDecoded = try JSONDecoder().decode(
+        ManagementField.self,
+        from: Data(
+          """
+          {
+            "id":"\(id)",
+            "label":"\(id)",
+            "kind":"text",
+            "control":"\(encodedControl)",
+            "option_source":"dynamic"
+          }
+          """.utf8
+        )
+      )
+      XCTAssertEqual(explicitlyDecoded, field)
+    }
+  }
+
+  func testDynamicOptionSourceRejectsInvalidControlCombinations() throws {
+    for control in [
+      ManagementFieldControl.shortText,
+      .longText,
+      .integer,
+      .decimal,
+      .toggle,
+      .list,
+      .secret,
+    ] {
+      XCTAssertThrowsError(
+        try ManagementField(
+          id: "dynamic_value",
+          label: "Dynamic value",
+          kind: .text,
+          control: control,
+          optionSource: .dynamic
+        )
+      )
+    }
+
+    XCTAssertThrowsError(
+      try ManagementField(
+        id: "navigation",
+        label: "Navigation",
+        kind: .text,
+        control: .navigation,
+        optionSource: .dynamic,
+        completion: try ManagementCompletion()
+      )
+    )
+    XCTAssertThrowsError(
+      try ManagementField(
+        id: "object",
+        label: "Object",
+        kind: .text,
+        control: .objectSelector,
+        choices: ["not-a-dynamic-option"],
+        optionSource: .dynamic
+      )
+    )
+  }
+
+  func testResolvedManagementFieldKeepsCurrentAndRedactsSecrets() throws {
+    let number = try ManagementField(
+      id: "maximum_actions",
+      label: "maximum actions per response",
+      kind: .integer,
+      defaultValue: .number(4)
+    )
+    let saved = number.resolved(storedValue: .number(8))
+    XCTAssertEqual(saved.defaultValue, .number(4))
+    XCTAssertEqual(saved.currentValue, .number(8))
+    XCTAssertEqual(saved.effectiveValue, .number(8))
+    XCTAssertEqual(saved.source, .stored)
+    XCTAssertTrue(saved.canKeepCurrent)
+    XCTAssertEqual(saved.currentExposure, .value)
+
+    let inherited = number.resolved(inheritedValue: .number(12))
+    XCTAssertNil(inherited.currentValue)
+    XCTAssertEqual(inherited.effectiveValue, .number(12))
+    XCTAssertEqual(inherited.source, .inheritedFromGeneral)
+    XCTAssertFalse(inherited.canKeepCurrent)
+
+    let secret = try ManagementField(id: "credential", label: "credential", kind: .secret)
+    let resolvedSecret = secret.resolved(storedValue: .string("do-not-expose"))
+    XCTAssertNil(resolvedSecret.currentValue)
+    XCTAssertNil(resolvedSecret.effectiveValue)
+    XCTAssertEqual(resolvedSecret.currentExposure, .redacted)
+    XCTAssertEqual(resolvedSecret.effectiveExposure, .redacted)
+    XCTAssertEqual(resolvedSecret.source, .redacted)
+    XCTAssertTrue(resolvedSecret.canKeepCurrent)
+  }
+
+  func testGenericHumanHostListsGeneralAndForksInstallsIntoWorld() throws {
+    let source = try GeneralObjectReference(
+      id: "example.source",
+      displayName: "Source object",
+      type: "source.object"
+    )
+    let installed = try ObjectForkAndInstallResult(
+      generalObjectID: source.id,
+      forkedObjectID: "example.fork",
+      installedObjectID: "example.world-instance",
+      worldID: "world-a"
+    )
+    let host = ObjectHumanHostService(
+      listGeneralObjects: { [source] },
+      forkAndInstall: { _ in installed }
+    )
+
+    XCTAssertEqual(try host.listGeneralObjects(), [source])
+    let result = try host.forkAndInstall(generalObjectID: source.id, intoWorldID: "world-a")
+    XCTAssertEqual(result, installed)
+    XCTAssertTrue(result.didFork)
+    XCTAssertTrue(result.didInstall)
+  }
+
+  func testGenericHumanHostConformsToTypedUsingProviderBoundary() throws {
+    let host = ObjectHumanHostService(
+      listGeneralObjects: { [] },
+      forkAndInstall: { request in
+        try ObjectForkAndInstallResult(
+          generalObjectID: request.generalObjectID,
+          forkedObjectID: "example.fork",
+          installedObjectID: "example.instance",
+          worldID: request.worldID
+        )
+      },
+      performUsingAction: { request in
+        .object(["action": .string(request.actionID)])
+      },
+      renderUsingView: { request in
+        .object(["view": .string(request.viewID)])
+      },
+      resolveManagementOptions: { request in
+        [try ObjectManagementOption(value: request.query)]
+      }
+    )
+    let provider: any ObjectHumanUsingProvider = host
+    let action = try ObjectHumanUsingActionRequest(
+      worldID: "world-a",
+      objectID: "object-a",
+      actionID: "send"
+    )
+    let view = try ObjectHumanUsingViewRequest(
+      worldID: "world-a",
+      objectID: "object-a",
+      viewID: "conversation"
+    )
+    let options = try ObjectManagementOptionRequest(
+      worldID: "world-a",
+      objectID: "object-a",
+      actionID: "send",
+      fieldID: "contact",
+      query: "Sol"
+    )
+
+    XCTAssertEqual(
+      try provider.performUsingAction(action),
+      .object(["action": .string("send")])
+    )
+    XCTAssertEqual(
+      try provider.renderUsingView(view),
+      .object(["view": .string("conversation")])
+    )
+    XCTAssertEqual(try provider.resolveManagementOptions(options).map(\.value), ["Sol"])
+  }
+
+  func testNotificationIsCanonicalWhileLegacyReportDecodes() throws {
+    let action = try DeclarativeAction(kind: .notification, key: "status")
+    let encodedAction =
+      try JSONSerialization.jsonObject(
+        with: JSONEncoder().encode(action)
+      ) as? [String: Any]
+    XCTAssertEqual(encodedAction?["kind"] as? String, "notification")
+
+    let legacyAction = try JSONDecoder().decode(
+      DeclarativeAction.self,
+      from: Data(#"{"kind":"report","key":"status"}"#.utf8)
+    )
+    XCTAssertEqual(legacyAction.kind, .report)
+    XCTAssertTrue(legacyAction.kind.isNotification)
+
+    let definition = try ObjectNotificationDefinition(type: "status")
+    let interface = try ObjectManagementInterface(notifications: [definition])
+    let interfaceJSON =
+      try JSONSerialization.jsonObject(
+        with: JSONEncoder().encode(interface)
+      ) as? [String: Any]
+    XCTAssertNotNil(interfaceJSON?["notifications"])
+    XCTAssertNil(interfaceJSON?["reports"])
+
+    let legacyInterface = try JSONDecoder().decode(
+      ObjectManagementInterface.self,
+      from: Data(#"{"fields":[],"actions":[],"views":[],"reports":[{"type":"status"}]}"#.utf8)
+    )
+    XCTAssertEqual(legacyInterface.notifications, [definition])
+    XCTAssertEqual(legacyInterface.reports, [definition])
+  }
 }

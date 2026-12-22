@@ -16,6 +16,7 @@
 """Exercise the installed console through a real POSIX pseudoterminal."""
 
 import fcntl
+import json
 import os
 import pathlib
 import pty
@@ -93,6 +94,71 @@ def validated_build_directory() -> pathlib.Path:
     if not os.access(resolved, os.X_OK):
         raise ValueError("khoros binary is not executable")
     return build_directory
+
+
+def verify_committed_shell_turns(build_directory: pathlib.Path) -> None:
+    """Crash only our disposable child after its second acknowledgement."""
+    with tempfile.TemporaryDirectory(prefix="mikrokhoros-shell-turns-") as home:
+        root = pathlib.Path(home)
+        environment = {
+            "MIKROKHOROS_HOME": home,
+            "TERM": "xterm-256color",
+            "NO_COLOR": "1",
+            "PATH": os.defpath,
+        }
+
+        def run(*arguments: str) -> bytes:
+            result = subprocess.run(
+                ["./khoros", *arguments],
+                cwd=build_directory,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=True,
+                timeout=15,
+                env=environment,
+            )
+            return result.stdout
+
+        run("init")
+        (world,) = (path for path in (root / "worlds").glob("*.json") if path.name != "index.json")
+        before = len(json.loads(world.read_bytes())["operations"])
+        master, slave = pty.openpty()
+        output = bytearray()
+        try:
+            with subprocess.Popen(
+                ["./khoros", "shell", "agent"],
+                cwd=build_directory,
+                stdin=slave,
+                stdout=slave,
+                stderr=slave,
+                env=environment,
+                close_fds=True,
+            ) as shell:
+                try:
+                    read_until(master, output, b"mikrokhoros agent shell", 10)
+                    if (root / "command.lock").exists():
+                        raise RuntimeError("idle shell still holds the product lock")
+                    run("inventory", "list")
+                    for count, action in enumerate((b"move east", b"move north"), start=1):
+                        start = len(output)
+                        os.write(master, action + b"\r")
+                        read_until_after(master, output, b"moved to", start, 10)
+                        committed = world.read_bytes()
+                        if len(json.loads(committed)["operations"]) != before + count:
+                            raise RuntimeError("shell acknowledged an uncommitted action")
+                        if (root / "command.lock").exists():
+                            raise RuntimeError("acknowledged turn still holds the product lock")
+                finally:
+                    if shell.poll() is None:
+                        shell.kill()
+                    shell.wait(timeout=5)
+        finally:
+            os.close(master)
+            os.close(slave)
+        run("inventory", "list")
+        if world.read_bytes() != committed or b"status: ok" not in run("doctor"):
+            raise RuntimeError("recovery changed a successful turn or left unhealthy state")
 
 
 def main() -> int:
@@ -241,10 +307,14 @@ def main() -> int:
                 )
             tab_completion_start = len(output)
             os.write(master, b"\t")
+            # The palette renders the human-facing alias ("ask me first"),
+            # while accepting a completion places its canonical CLI value in
+            # the editing buffer.  The initial frame above verifies the
+            # alias; this frame verifies the value that will be submitted.
             read_until_after(
                 master,
                 output,
-                b"3/3 confirmation behavior [optional] \xe2\x80\xba ask me first",
+                b"3/3 confirmation behavior [optional] \xe2\x80\xba false",
                 tab_completion_start,
                 5,
             )
@@ -282,6 +352,8 @@ def main() -> int:
             os.close(master)
             os.close(slave)
 
+    verify_committed_shell_turns(build_directory)
+    print("Agent shell released the lock and retained two acknowledged turns after interruption")
     print("Terminal PTY smoke test passed (120x30)")
     return 0
 

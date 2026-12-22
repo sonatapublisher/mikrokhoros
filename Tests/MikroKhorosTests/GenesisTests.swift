@@ -47,8 +47,8 @@ final class GenesisTests: XCTestCase {
     let fixture = try defaultKhorosFixture()
     defer { try? FileManager.default.removeItem(at: fixture.root) }
     let harness = fixture.runtime.harness
-    let agent = try harness.createAgent(name: "agent")
-    _ = try harness.addAgent(agent)
+    let agent = try fixture.runtime.createAgent(name: "agent")
+    _ = try fixture.runtime.addAgent(agent)
 
     let landmarks = Dictionary(
       uniqueKeysWithValues: harness.world.container!.items.map { ($0.coordinate, $0.object) }
@@ -331,17 +331,27 @@ final class GenesisTests: XCTestCase {
     let directory = try harness.objects.first {
       $0.typeName == "warehouse-directory.object"
     }.unwrap()
-    let apple = try AppleObject(name: "shared apple", durability: 3)
-    try harness.place(apple, at: .origin, in: try warehouse.container.unwrap())
-    let agent = try harness.createAgent(name: "agent")
-    _ = try harness.addAgent(agent)
+    _ = try fixture.inventory.ensureBuiltInSources()
+    let paperSource = try XCTUnwrap(
+      fixture.inventory.generalObjects().first {
+        $0.packageID == FirstPartyPackageID.paper
+      }
+    )
+    let deployment = try fixture.runtime.deployInventoryObject(
+      paperSource.id,
+      to: warehouse.hash,
+      at: .origin
+    )
+    let paper = try XCTUnwrap(harness.findObject(deployment.snapshot.objectID))
+    let agent = try fixture.runtime.createAgent(name: "agent")
+    _ = try fixture.runtime.addAgent(agent)
     try harness.stowHeldObject(for: agent)
     agent.space = try warehouse.container.unwrap()
     agent.coordinate = try directory.coordinate.unwrap()
 
     let inventory = try harness.invokeAccessible(for: agent, function: "list", arguments: [])
-    XCTAssertTrue(inventory.contains(apple.hash))
-    XCTAssertTrue(inventory.contains("shared apple"))
+    XCTAssertTrue(inventory.contains(paper.hash))
+    XCTAssertTrue(inventory.contains(paper.name))
     XCTAssertTrue(inventory.contains("(0,0)"))
   }
 

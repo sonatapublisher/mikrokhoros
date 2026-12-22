@@ -30,6 +30,12 @@ public struct ProductLayout: Equatable, Sendable {
   public let packagesDirectoryURL: URL
   public let credentialsDirectoryURL: URL
   public let treasuryURL: URL
+  /// User-authored template definitions live in the product root alongside
+  /// the other durable catalogs.  This is deliberately not the old
+  /// `~/.mikrokhoros/templates.json` default from the standalone template
+  /// module: a host may operate on an explicitly selected product root and
+  /// must never silently read another product's templates.
+  public let templateStoreURL: URL
 
   public init(canonicalRoot: URL) {
     self.init(canonicalRoot: canonicalRoot, configurationURL: nil)
@@ -54,6 +60,7 @@ public struct ProductLayout: Equatable, Sendable {
     packagesDirectoryURL = root.appendingPathComponent("packages", isDirectory: true)
     credentialsDirectoryURL = root.appendingPathComponent("credentials", isDirectory: true)
     treasuryURL = root.appendingPathComponent("treasury-authority.json", isDirectory: false)
+    templateStoreURL = root.appendingPathComponent("templates.json", isDirectory: false)
   }
 
   public init(canonicalRoot: URL, configURL: URL?) {
@@ -74,6 +81,9 @@ public struct ProductLayout: Equatable, Sendable {
   public var credentials: URL { credentialsDirectoryURL }
   public var treasury: URL { treasuryURL }
   public var treasuryAuthorityURL: URL { treasuryURL }
+  public var templates: URL { templateStoreURL }
+  public var templateStore: URL { templateStoreURL }
+  public var templatesURL: URL { templateStoreURL }
   public var worldsURL: URL { worldsDirectoryURL }
   public var agentsURL: URL { agentURL }
   public var packagesURL: URL { packagesDirectoryURL }

@@ -5,12 +5,12 @@ type: software
 authors:
   - name: mikrokhoros contributors
 license: Apache-2.0
-abstract: An open source AI agent harness for persistent, object-first worlds.
+abstract: Choose who lives in your world, place tools on the map and stock the market. Watch from above, follow one AI agent or play their next turn yourself.
 repository-code: https://github.com/sonatapublisher/mikrokhoros
 url: https://github.com/sonatapublisher/mikrokhoros
 keywords:
   - AI agents
-  - agent harness
+  - agent-based simulation
   - multi-agent systems
   - Swift
   - object capabilities

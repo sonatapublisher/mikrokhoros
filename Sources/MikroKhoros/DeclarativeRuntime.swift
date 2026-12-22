@@ -245,16 +245,16 @@ public final class DeclarativeObject: MikroObject {
       }
       privateState[action.key!] = .bool(!current)
       return JSONValue.bool(!current).description
-    case .report:
+    case .notification, .report:
       let body = action.value?.description ?? arguments.first ?? ""
-      try context.harness.emitHumanReport(
+      try context.emitHumanNotification(
         from: self,
         type: action.key!,
         title: name,
         body: body,
         payload: action.value ?? .null
       )
-      return "report emitted"
+      return "notification emitted"
     }
   }
 

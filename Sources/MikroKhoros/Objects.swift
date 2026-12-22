@@ -44,6 +44,7 @@ public final class ScratchpadObject: MikroObject {
     name: String = "scratchpad",
     text: String = "",
     origin: ObjectOrigin = .genesis,
+    lineage: ObjectLineage? = nil,
     hash: String? = nil
   ) throws {
     guard text.count <= Self.maximumCharacters else {
@@ -55,6 +56,7 @@ public final class ScratchpadObject: MikroObject {
       name: name,
       summary: "Private persistent text for the carrying agent.",
       origin: origin,
+      lineage: lineage,
       hash: hash
     )
     try registerFunction(name: "read", summary: "Read the complete note.") {
@@ -275,6 +277,7 @@ public final class CalculatorObject: MikroObject {
   public init(
     name: String = "calculator",
     origin: ObjectOrigin = .genesis,
+    lineage: ObjectLineage? = nil,
     hash: String? = nil
   ) throws {
     try super.init(
@@ -282,6 +285,7 @@ public final class CalculatorObject: MikroObject {
       name: name,
       summary: "A small arithmetic calculator with no code execution.",
       origin: origin,
+      lineage: lineage,
       hash: hash
     )
     try registerFunction(
@@ -310,6 +314,8 @@ public final class EyeObject: MikroObject {
   public init(
     name: String = "Eye",
     durability: Int? = nil,
+    origin: ObjectOrigin = .genesis,
+    lineage: ObjectLineage? = nil,
     hash: String? = nil
   ) throws {
     try super.init(
@@ -318,7 +324,8 @@ public final class EyeObject: MikroObject {
       summary: "A handheld object for seeing the nearby 5-by-5 world.",
       publicData: ["view_width": .number(5), "view_height": .number(5)],
       durability: durability,
-      origin: .genesis,
+      origin: origin,
+      lineage: lineage,
       hash: hash
     )
     try registerFunction(
@@ -393,13 +400,62 @@ public struct MessengerMessage: Codable, Equatable, Sendable {
   public var preview: String { String(body.prefix(255)) }
 }
 
+public enum MessengerContactKind: String, Codable, CaseIterable, Sendable {
+  case agent
+  case object
+}
+
+/// The exact world identity a persistent Messenger thread addresses.
+///
+/// Contacts deliberately do not use display names or structural paths as
+/// identity. Agents and objects occupy separate namespaces and both may move
+/// or be renamed while the conversation remains attached to the same exact
+/// recipient.
+public struct MessengerContact: Codable, Equatable, Hashable, Sendable {
+  public let kind: MessengerContactKind
+  public let id: String
+
+  public init(kind: MessengerContactKind, id: String) {
+    self.kind = kind
+    self.id = id
+  }
+
+  public static func agent(_ id: String) -> MessengerContact {
+    MessengerContact(kind: .agent, id: id)
+  }
+
+  public static func object(_ id: String) -> MessengerContact {
+    MessengerContact(kind: .object, id: id)
+  }
+
+  public var selectionValue: String { "\(kind.rawValue):\(id)" }
+
+  public static func parse(selectionValue: String) throws -> MessengerContact {
+    let parts = selectionValue.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+    guard parts.count == 2, let kind = MessengerContactKind(rawValue: String(parts[0])),
+      !parts[1].isEmpty
+    else {
+      throw MikroKhorosError.runtime(
+        "object.human_using_contact_invalid",
+        "the selected Messenger contact is invalid"
+      )
+    }
+    return MessengerContact(kind: kind, id: String(parts[1]))
+  }
+}
+
 public struct MessengerThread: Codable, Equatable, Sendable {
   public let id: String
   public var title: String
+  /// Nil is accepted only for persisted compatibility channels created before
+  /// exact contact identity was recorded. New human conversations always set
+  /// an exact Agent or Object contact.
+  public var contact: MessengerContact?
 
-  public init(id: String, title: String) {
+  public init(id: String, title: String, contact: MessengerContact? = nil) {
     self.id = id
     self.title = title
+    self.contact = contact
   }
 }
 
@@ -448,13 +504,14 @@ public final class MessengerObject: MikroObject, BroadcastSource {
 
   public init(
     name: String = "messager",
-    threads: [MessengerThread] = [MessengerThread(id: "#1", title: "Messages")],
+    threads: [MessengerThread] = [],
     messages: [MessengerMessage] = [],
     readReceipts: [MessengerReadReceipt] = [],
     origin: ObjectOrigin = .genesis,
+    lineage: ObjectLineage? = nil,
     hash: String? = nil
   ) throws {
-    self.threads = threads.isEmpty ? [MessengerThread(id: "#1", title: "Messages")] : threads
+    self.threads = threads
     self.messages = messages
     self.readReceipts = readReceipts
     try super.init(
@@ -463,6 +520,7 @@ public final class MessengerObject: MikroObject, BroadcastSource {
       summary: "A persistent messenger application with threads and read receipts.",
       publicData: ["broadcastable": .bool(true), "preview_limit": .number(255)],
       origin: origin,
+      lineage: lineage,
       hash: hash
     )
     try registerFunction(name: "threads", summary: "List persistent chat threads.") {
@@ -485,7 +543,10 @@ public final class MessengerObject: MikroObject, BroadcastSource {
     ) { context, arguments in
       try expect(arguments, minimum: 1)
       let object = context.object as! MessengerObject
-      let thread = try object.createThread(title: arguments[0])
+      let thread = try object.createThread(
+        title: arguments[0],
+        contact: .agent(context.agent.hash)
+      )
       return "created thread \(thread.id)"
     }
     try registerFunction(
@@ -531,28 +592,65 @@ public final class MessengerObject: MikroObject, BroadcastSource {
   }
 
   @discardableResult
-  public func createThread(title: String) throws -> MessengerThread {
+  public func createThread(
+    title: String,
+    contact: MessengerContact
+  ) throws -> MessengerThread {
     guard !title.isEmpty, title.count <= 255, !title.contains(where: { $0.isNewline }) else {
       throw MikroKhorosError.function("thread title must be one line of at most 255 characters")
     }
     let next = (threads.compactMap { Int($0.id.dropFirst()) }.max() ?? 0) + 1
-    let thread = MessengerThread(id: "#\(next)", title: title)
+    let thread = MessengerThread(id: "#\(next)", title: title, contact: contact)
     threads.append(thread)
     return thread
   }
 
   @discardableResult
-  func ensureThread(id: String, title: String) throws -> MessengerThread {
-    if let existing = threads.first(where: { $0.id == id }) { return existing }
+  func ensureThread(
+    id: String,
+    title: String,
+    contact: MessengerContact? = nil
+  ) throws -> MessengerThread {
+    if let index = threads.firstIndex(where: { $0.id == id }) {
+      if let contact {
+        if let existingContact = threads[index].contact, existingContact != contact {
+          throw MikroKhorosError.persistence(
+            "messenger thread contact conflicts with its persisted identity"
+          )
+        }
+        threads[index].contact = contact
+      }
+      return threads[index]
+    }
     guard !id.isEmpty, id.count <= 64, !id.contains(where: { $0.isNewline }),
       !title.isEmpty, title.count <= 255, !title.contains(where: { $0.isNewline })
     else {
       throw MikroKhorosError.function(
         "thread identity and title must be bounded single-line values")
     }
-    let thread = MessengerThread(id: id, title: title)
+    let thread = MessengerThread(id: id, title: title, contact: contact)
     threads.append(thread)
     return thread
+  }
+
+  public func threads(for contact: MessengerContact) -> [MessengerThread] {
+    threads.filter { $0.contact == contact && $0.id != "#athena" }
+  }
+
+  /// Records an already-authorized message exactly as supplied by the World
+  /// event layer. This is used for human-to-object transcripts, where no Agent
+  /// cognition or destination Messenger is fabricated.
+  @discardableResult
+  func recordPersisted(_ message: MessengerMessage) throws -> MessengerMessage {
+    try validateMessage(body: message.body, sender: message.sender, threadID: message.threadID)
+    if let existing = messages.first(where: { $0.id == message.id }) {
+      guard existing == message else {
+        throw MikroKhorosError.persistence("message identity has conflicting replay content")
+      }
+      return existing
+    }
+    messages.append(message)
+    return message
   }
 
   @discardableResult
@@ -565,7 +663,7 @@ public final class MessengerObject: MikroObject, BroadcastSource {
     priority: BroadcastPriority? = nil,
     timestamp: Date = Date()
   ) throws -> MessengerMessage {
-    try validateMessage(body: body, sender: sender, threadID: threadID)
+    try Self.validateEnvelope(body: body, sender: sender)
     let message = MessengerMessage(
       id: id,
       threadID: threadID,
@@ -580,7 +678,24 @@ public final class MessengerObject: MikroObject, BroadcastSource {
       guard existing == message else {
         throw MikroKhorosError.persistence("message identity has conflicting replay content")
       }
+      if !threads.contains(where: { $0.id == threadID }) {
+        _ = try ensureThread(
+          id: threadID,
+          title: threadID == "#1" ? "Messages" : "Conversation with \(sender)"
+        )
+      }
       return existing
+    }
+    if !threads.contains(where: { $0.id == threadID }) {
+      // A Messenger begins with no synthetic conversation. The first real
+      // inbound message is the durable evidence that creates its compatibility
+      // thread. Agent-to-agent and human Using paths pre-create contact-scoped
+      // threads, so this fallback remains unscoped rather than trusting an
+      // arbitrary sender identity supplied to the low-level receive API.
+      _ = try ensureThread(
+        id: threadID,
+        title: threadID == "#1" ? "Messages" : "Conversation with \(sender)"
+      )
     }
     messages.append(message)
     return message
@@ -780,6 +895,8 @@ public final class WalletObject: MikroObject, BroadcastSource {
 
   public init(
     name: String = "wallet",
+    origin: ObjectOrigin = .genesis,
+    lineage: ObjectLineage? = nil,
     hash: String? = nil
   ) throws {
     try super.init(
@@ -787,7 +904,8 @@ public final class WalletObject: MikroObject, BroadcastSource {
       name: name,
       summary: "A native signed credit account bound to one agent backpack.",
       publicData: ["currency": .string("credit")],
-      origin: .genesis,
+      origin: origin,
+      lineage: lineage,
       hash: hash,
       allowReservedNativeType: true
     )
@@ -1258,16 +1376,24 @@ public final class MerchantObject: MikroObject {
       try expect(arguments, minimum: 0)
       let merchant = context.object as! MerchantObject
       guard !merchant.prices.isEmpty else { return "catalog: []" }
+      let shop = context.harness.findObject(merchant.shopHash)
       var lines = ["catalog:"]
       for hash in merchant.prices.keys.sorted() {
         guard let item = context.harness.findObject(hash) else { continue }
         let state: String
-        if item.lockInfo?.mode == .denyAll, item.lockInfo?.owner == merchant.hash {
+        if let shop,
+          Self.isSaleableItem(item, in: shop, merchantID: merchant.hash)
+        {
           state = "available"
-        } else if item.lockInfo?.mode == .allowOnly {
+        } else if let shop,
+          Self.isReservedItem(item, in: shop, merchantID: merchant.hash)
+        {
           state = "reserved"
         } else {
-          state = "sold"
+          // Keep a price entry visible for diagnostics, but never present an
+          // object outside this exact shop (or with an unrelated lock) as
+          // purchasable.  Purchase uses the same predicates below.
+          state = "unavailable"
         }
         lines.append("  - id: \(PromptSafety.yamlScalar(hash, limit: 128))")
         lines.append("    name: \(PromptSafety.yamlScalar(item.name, limit: 128))")
@@ -1291,6 +1417,80 @@ public final class MerchantObject: MikroObject {
         payerWalletID: arguments[1]
       )
     }
+  }
+
+  /// The exact system lock used for concrete stock that is still saleable.
+  /// Keeping this construction in one place prevents a weaker lock check from
+  /// accidentally exposing a moved or foreign object through a catalogue.
+  public static func shopInventoryLock(for merchantID: String) -> ObjectLock {
+    ObjectLock(
+      authority: .system,
+      owner: merchantID,
+      reason: "shop_inventory"
+    )
+  }
+
+  /// The exact claim shape written after a buyer reserves an item.  The agent
+  /// id is optional for projections, but when supplied it must be one of the
+  /// signed allow-list entries.
+  public static func purchasedClaimLock(
+    for merchantID: String,
+    agentID: String
+  ) -> ObjectLock {
+    ObjectLock(
+      mode: .allowOnly,
+      authority: .system,
+      owner: merchantID,
+      reason: "purchased_claim",
+      allowedAgentIDs: [agentID],
+      clearsOnPickup: true
+    )
+  }
+
+  public static func isShopInventoryLock(
+    _ lock: ObjectLock?,
+    merchantID: String
+  ) -> Bool {
+    lock == shopInventoryLock(for: merchantID)
+  }
+
+  public static func isPurchasedClaim(
+    _ lock: ObjectLock?,
+    merchantID: String,
+    agentID: String? = nil
+  ) -> Bool {
+    guard let lock,
+      lock.mode == .allowOnly,
+      lock.authority == .system,
+      lock.owner == merchantID,
+      lock.reason == "purchased_claim",
+      lock.clearsOnPickup,
+      !lock.allowedAgentIDs.isEmpty
+    else { return false }
+    return agentID.map { lock.allowedAgentIDs.contains($0) } ?? true
+  }
+
+  /// A stock item is saleable only while it is a direct member of this
+  /// Merchant's shop and carries the exact system inventory lock.
+  public static func isSaleableItem(
+    _ item: MikroObject,
+    in shop: MikroObject,
+    merchantID: String
+  ) -> Bool {
+    item.parentSpace === shop.container
+      && isShopInventoryLock(item.lockInfo, merchantID: merchantID)
+  }
+
+  /// A reserved item remains in the shop until pickup.  It is not saleable,
+  /// but the human/agent projections may safely identify it as reserved only
+  /// when its claim is owned by this Merchant and clears on pickup.
+  public static func isReservedItem(
+    _ item: MikroObject,
+    in shop: MikroObject,
+    merchantID: String
+  ) -> Bool {
+    item.parentSpace === shop.container
+      && isPurchasedClaim(item.lockInfo, merchantID: merchantID)
   }
 
   static func creditAmount(for price: Decimal) throws -> CreditAmount {
@@ -1376,28 +1576,52 @@ public func createBackpack(
   scratchpadHash: String? = nil,
   messengerHash: String? = nil,
   calculatorHash: String? = nil,
-  walletHash: String? = nil
+  walletHash: String? = nil,
+  origin: ObjectOrigin = .genesis,
+  backpackLineage: ObjectLineage? = nil,
+  scratchpadLineage: ObjectLineage? = nil,
+  messengerLineage: ObjectLineage? = nil,
+  calculatorLineage: ObjectLineage? = nil,
+  walletLineage: ObjectLineage? = nil
 ) throws -> MikroObject {
   let backpack = try MikroObject(
     typeName: "backpack.object",
     name: "backpack",
     summary: "An attached infinite container carried by one agent.",
-    origin: .genesis,
+    origin: origin,
+    lineage: backpackLineage,
     hash: hash
   )
   try backpack.addContainerCapability()
   // Origin stays empty so an agent can enter and store its selected held object.
   try backpack.container!.place(
-    try ScratchpadObject(hash: scratchpadHash), at: Coordinate(x: 1, y: 0)
+    try ScratchpadObject(
+      origin: origin,
+      lineage: scratchpadLineage,
+      hash: scratchpadHash
+    ), at: Coordinate(x: 1, y: 0)
   )
   try backpack.container!.place(
-    try MessengerObject(hash: messengerHash), at: Coordinate(x: 2, y: 0)
+    try MessengerObject(
+      name: origin == .package ? "messenger" : "messager",
+      origin: origin,
+      lineage: messengerLineage,
+      hash: messengerHash
+    ), at: Coordinate(x: 2, y: 0)
   )
   try backpack.container!.place(
-    try CalculatorObject(hash: calculatorHash), at: Coordinate(x: 3, y: 0)
+    try CalculatorObject(
+      origin: origin,
+      lineage: calculatorLineage,
+      hash: calculatorHash
+    ), at: Coordinate(x: 3, y: 0)
   )
   try backpack.container!.place(
-    try WalletObject(hash: walletHash), at: Coordinate(x: 4, y: 0)
+    try WalletObject(
+      origin: origin,
+      lineage: walletLineage,
+      hash: walletHash
+    ), at: Coordinate(x: 4, y: 0)
   )
   return backpack
 }
@@ -1431,7 +1655,7 @@ public func createShop(
   try merchant.lock(authority: .system, owner: merchant.hash, reason: "merchant_anchor")
   try shop.container!.place(merchant, at: .origin)
   for (index, entry) in inventory.enumerated() {
-    try entry.object.lock(authority: .system, owner: merchant.hash, reason: "shop_inventory")
+    try entry.object.lock(MerchantObject.shopInventoryLock(for: merchant.hash))
     try shop.container!.place(entry.object, at: Coordinate(x: index + 1, y: 0))
   }
   return (shop, merchant)

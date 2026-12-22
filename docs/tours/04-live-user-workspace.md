@@ -1,6 +1,6 @@
 # Tour 4: expose a live host folder
 
-This tour binds one selected folder to a world-specific Inventory fork, deploys it as
+This tour binds one selected folder to a world-specific Inventory duplicate, deploys it as
 a live container graph, and edits a projected text file with an ordinary pencil.
 Agents see the mount alias and relative paths; the absolute host path remains in the
 human management surface.
@@ -25,11 +25,10 @@ Set-Content (Join-Path $env:TOUR_FOLDER "welcome.txt") "Hello from the host."
 
 Use only this disposable folder for the writable tour mount.
 
-## 2. Create a world-bound source
+## 2. Create a world-bound object source
 
 ```bash
-khoros inventory install builtin:user-workspace
-khoros --world default-khoros inventory fork 'User Workspace' \
+khoros --world default-khoros inventory duplicate 'User Workspace' \
   --name 'Tour Workspace'
 khoros inventory action run 'Tour Workspace' mount-add \
   --input name=tour-files \
@@ -58,18 +57,23 @@ anchored to their resource binding.
 
 ## 4. Enter the projection and edit the file
 
+Continue from Tour 3, where the Pencil was left at `(6,4)` and the agent
+has returned to `(0,0)` holding its Eye. Agent equipment follows the agent lifecycle.
+There is no `inventory deploy ... --to agent` operation. Put the Pencil into the
+agent's primary holding, then walk to the mounted file:
+
 ```bash
 khoros shell agent \
   --action 'drop west' \
-  --action 'move east 8' \
-  --action 'container in' \
-  --action 'container in' \
-  --action 'move east 10'
-khoros inventory deploy Pencil --to agent
-khoros shell agent \
-  --action 'backpack open' \
+  --action 'move east 6' \
+  --action 'move south 4' \
   --action pickup \
-  --action 'backpack close' \
+  --action 'move east 2' \
+  --action 'move north 4' \
+  --action 'container in' \
+  --action 'container in'
+khoros shell agent \
+  --action 'move east 10' \
   --action 'move west 9' \
   --action 'object (append (-1) (0) ("Written from the world.\\n"))'
 ```
@@ -101,6 +105,7 @@ Restarting or inspecting mikrokhoros does not repeat the host-file write. The
 world journal retains a bounded external-effect receipt while live content is
 reconciled on the next relevant interaction.
 
-Continue by reading the [Object SDK guide](../object-sdk.md), browsing
-`khoros inventory package available`, or starting `khoros` to explore the adaptive
-human console.
+Continue by reading the [Object SDK guide](../object-sdk.md), or start `khoros` to
+explore the adaptive human console. The implementation artifact remains an internal
+runtime detail; the human surfaces continue to use object sources, Config, and World
+Using.

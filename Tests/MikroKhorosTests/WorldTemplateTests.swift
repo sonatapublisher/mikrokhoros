@@ -19,6 +19,99 @@ import XCTest
 @testable import MikroKhorosCLIKit
 
 final class WorldTemplateTests: XCTestCase {
+  func testDefaultKhorosCatalogPinsCurrentDefinitionAndTrustedLegacyMigration() throws {
+    let catalog = WorldTemplateCatalog.installedCLI()
+    let current = try catalog.resolve("default-khoros")
+    let legacy = WorldTemplateDefinition.defaultKhorosV1
+
+    XCTAssertEqual(current.version, "1.1.0")
+    XCTAssertEqual(
+      current.components.first(where: { $0.key == DefaultKhorosComponent.marketplace.rawValue })?
+        .packageVersion,
+      "1.1.0"
+    )
+    XCTAssertEqual(legacy.version, "1.0.0")
+    // This is the content hash persisted by the released 1.0 default-khoros
+    // template.  Keeping it explicit prevents a future compatibility entry
+    // from silently accepting an arbitrary same-version definition.
+    XCTAssertEqual(
+      legacy.contentHash,
+      "49b2abe3c8bd7337cfcd3c4593495a3c8115a87cab3122b227db9984e3b87adc"
+    )
+
+    let resolved = try catalog.resolvePersisted(
+      templateID: legacy.id,
+      version: legacy.version,
+      contentHash: legacy.contentHash
+    )
+    XCTAssertEqual(resolved, legacy)
+    let migration = try XCTUnwrap(catalog.migration(from: legacy, to: current))
+    XCTAssertEqual(migration.strategy, .canonicalManagementOverlay)
+    XCTAssertEqual(migration.fromVersion, "1.0.0")
+    XCTAssertEqual(migration.toVersion, "1.1.0")
+    XCTAssertEqual(
+      migration.trustedPackageContentHashes[FirstPartyPackageID.marketplace],
+      "7a0109fc0c7a207c113f0edc13693b16fd08f617e55791602c2472d5ef14c8d5"
+    )
+    XCTAssertTrue(
+      migration.matches(
+        templateID: "default-khoros",
+        version: "1.0.0",
+        contentHash: legacy.contentHash
+      )
+    )
+    XCTAssertThrowsError(
+      try catalog.resolvePersisted(
+        templateID: "default-khoros",
+        version: "1.0.0",
+        contentHash: String(repeating: "0", count: 64)
+      )
+    )
+  }
+
+  func testLegacyApplicationPreflightCarriesUpgradeWithoutChangingItsLineagePlan() throws {
+    let fixture = try makeFixture()
+    defer { try? FileManager.default.removeItem(at: fixture.root) }
+    for name in ["athena", "objective-board", "library", "warehouse"] {
+      _ = try fixture.inventory.install(data: FirstPartyPackageCatalog.data(named: name))
+    }
+    let legacyEncoder = JSONEncoder()
+    legacyEncoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+    _ = try fixture.inventory.install(
+      data: legacyEncoder.encode(FirstPartyPackageCatalog.legacyMarketplaceV1Manifest())
+    )
+    let legacy = WorldTemplateDefinition.defaultKhorosV1
+    var legacyDocument = fixture.runtime.document
+    legacyDocument.templateApplications = [
+      WorldTemplateApplicationRecord(
+        id: "legacy-default-khoros-application",
+        templateID: legacy.id,
+        templateVersion: legacy.version,
+        templateContentHash: legacy.contentHash,
+        appliedAt: Date(timeIntervalSince1970: 1),
+        deployments: []
+      )
+    ]
+    let legacyRuntime = try testWorldRuntime(
+      document: legacyDocument,
+      inventory: fixture.inventory
+    )
+
+    let plan = try WorldTemplateService().preflight(
+      templateID: legacy.id,
+      inventory: fixture.inventory,
+      runtime: legacyRuntime
+    )
+    let migration = try XCTUnwrap(plan.migration)
+    XCTAssertEqual(plan.definition, legacy)
+    XCTAssertEqual(plan.applicationID, "legacy-default-khoros-application")
+    XCTAssertEqual(migration.toDefinition, WorldTemplateDefinition.defaultKhoros)
+    XCTAssertTrue(plan.confirmationRequired)
+    // Existing roots would be matched using the persisted 1.0 definition; the
+    // plan must not reinterpret them as unrelated 1.1 facilities.
+    XCTAssertTrue(plan.components.allSatisfy { $0.existingObjectID == nil })
+  }
+
   func testDefaultCatalogAppliesFiveCanonicalIndependentFacilitiesIdempotently() throws {
     let fixture = try makeFixture()
     defer { try? FileManager.default.removeItem(at: fixture.root) }
@@ -56,11 +149,38 @@ final class WorldTemplateTests: XCTestCase {
       XCTAssertEqual(object.origin, .package)
       XCTAssertEqual(object.lockInfo?.reason, "template_anchor")
       XCTAssertEqual(object.lineage?.worldTemplate?.componentKey, component.componentKey)
+      let componentDefinition = try XCTUnwrap(
+        definition.components.first(where: { $0.key == component.componentKey })
+      )
+      let rootLineage = try XCTUnwrap(object.lineage)
+      var childNodeKeys = Set<String>()
       for childID in component.ownedObjectIDs {
         let child = try XCTUnwrap(fixture.runtime.harness.findObject(childID))
         XCTAssertNotNil(child.lockInfo)
-        XCTAssertEqual(child.lineage, object.lineage)
+        let childLineage = try XCTUnwrap(child.lineage)
+        childNodeKeys.insert(childLineage.definitionNodeKey)
+        XCTAssertTrue(componentDefinition.ownedObjectKeys.contains(childLineage.definitionNodeKey))
+        XCTAssertNotEqual(childLineage.definitionNodeKey, "root")
+        XCTAssertEqual(
+          childLineage,
+          ObjectLineage(
+            packageID: rootLineage.packageID,
+            packageVersion: rootLineage.packageVersion,
+            packageHash: rootLineage.packageHash,
+            inventoryObjectID: rootLineage.inventoryObjectID,
+            inventoryRevision: rootLineage.inventoryRevision,
+            deploymentID: rootLineage.deploymentID,
+            restockRuleID: rootLineage.restockRuleID,
+            worldTemplate: rootLineage.worldTemplate,
+            definitionID: rootLineage.definitionID,
+            definitionNodeKey: childLineage.definitionNodeKey,
+            materializationOperationID: rootLineage.materializationOperationID,
+            materializationReason: rootLineage.materializationReason,
+            provisioning: rootLineage.provisioning
+          )
+        )
       }
+      XCTAssertEqual(childNodeKeys, Set(componentDefinition.ownedObjectKeys))
     }
 
     let stableDocument = fixture.runtime.document
@@ -83,12 +203,22 @@ final class WorldTemplateTests: XCTestCase {
   func testTemplateConflictFailsOrAdaptsWithoutMovingOccupant() throws {
     let fixture = try makeFixture()
     defer { try? FileManager.default.removeItem(at: fixture.root) }
-    let occupant = try AppleObject(name: "occupant")
-    try fixture.runtime.harness.place(
-      occupant,
-      at: DefaultKhorosLayout.library,
-      in: fixture.runtime.harness.world.container
+    let pencilSource = try XCTUnwrap(
+      fixture.inventory.install(data: FirstPartyPackageCatalog.data(named: "pencil"))
+        .inventoryObject
     )
+    _ = try fixture.inventory.grant(
+      id: pencilSource.id,
+      capabilities: pencilSource.requestedCapabilities
+    )
+    let occupantDeployment = try fixture.runtime.deployInventoryObject(
+      pencilSource.id,
+      at: DefaultKhorosLayout.library
+    )
+    let occupant = try XCTUnwrap(
+      fixture.runtime.harness.findObject(occupantDeployment.snapshot.objectID)
+    )
+    XCTAssertEqual(occupant.coordinate, DefaultKhorosLayout.library)
     let service = WorldTemplateService()
     let blocked = try service.preflight(
       templateID: "default-khoros",
@@ -158,7 +288,7 @@ final class WorldTemplateTests: XCTestCase {
     XCTAssertEqual(
       try fixture.inventory.templateSource(
         templateID: "default-khoros",
-        templateVersion: "1.0.0",
+        templateVersion: WorldTemplateDefinition.defaultKhoros.version,
         componentKey: DefaultKhorosComponent.athena.rawValue
       )?.id,
       athena.inventoryObjectID
@@ -186,7 +316,7 @@ final class WorldTemplateTests: XCTestCase {
     let replacement = try XCTUnwrap(
       fixture.inventory.templateSource(
         templateID: "default-khoros",
-        templateVersion: "1.0.0",
+        templateVersion: WorldTemplateDefinition.defaultKhoros.version,
         componentKey: DefaultKhorosComponent.athena.rawValue
       )
     )
@@ -378,7 +508,11 @@ final class WorldTemplateTests: XCTestCase {
     XCTAssertEqual(rejected, 1)
     XCTAssertEqual(io.readCount, 0)
     XCTAssertFalse(FileManager.default.fileExists(atPath: WorldCatalogStore.defaultURL.path))
-    XCTAssertFalse(FileManager.default.fileExists(atPath: InventoryStore.defaultURL.path))
+    // Runtime startup bootstraps the canonical General source catalog before
+    // dispatching a command.  A rejected template approval must not create a
+    // World, but it must still leave the reusable built-in Inventory sources
+    // available for the next command.
+    XCTAssertTrue(FileManager.default.fileExists(atPath: InventoryStore.defaultURL.path))
 
     let approved = await CommandExecutor.execute(
       arguments: [
@@ -434,7 +568,10 @@ final class WorldTemplateTests: XCTestCase {
     XCTAssertEqual(exitCode, 1)
     XCTAssertEqual(try Data(contentsOf: worldURL), before)
     XCTAssertFalse(FileManager.default.fileExists(atPath: ConfigurationStore.defaultURL.path))
-    XCTAssertFalse(FileManager.default.fileExists(atPath: InventoryStore.defaultURL.path))
+    // Bootstrap runs before init's placement preflight, so the failed init
+    // preserves the canonical General catalog while rolling back the World,
+    // agent, and configuration mutations owned by init itself.
+    XCTAssertTrue(FileManager.default.fileExists(atPath: InventoryStore.defaultURL.path))
     XCTAssertFalse(FileManager.default.fileExists(atPath: AgentStore.defaultURL.path))
   }
 
@@ -447,6 +584,7 @@ final class WorldTemplateTests: XCTestCase {
       "mikrokhoros-world-template-tests-\(UUID().uuidString)",
       isDirectory: true
     )
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     let inventory = try InventoryStore(
       url: root.appendingPathComponent("inventory.json"),
       packageDirectory: root.appendingPathComponent("packages", isDirectory: true),

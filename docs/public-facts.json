@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "sourceRevision": "9e30b9312f1ca7ab1063a31d25d2c1c9990ec342",
-  "sourceTree": "1cb9b840d295c90116deaeef9941faabd1e5a263",
+  "sourceRevision": "a509d970f755e01b9cab8df765de00cf200ddfca",
+  "sourceTree": "178b9acf334b04edbe57a1246bbb07e2da6e79bd",
   "sourceRevisionPolicy": "This immutable revision is the exact launch-source commit represented by this fact sheet.",
   "claimAuthority": {
     "canonical": "docs/public-facts.json",
@@ -29,9 +29,9 @@
     "name": "mikrokhoros",
     "slug": "mikrokhoros",
     "executable": "khoros",
-    "category": "AI agent harness",
-    "primaryStatement": "An open source AI agent harness for object-first worlds.",
-    "description": "Open source AI agent harness for object-first worlds. Every persistent world capability an agent can invoke is an exact concrete object with declared functions, identity, state, location, authority, and history; the runtime enforces locality, possession, permissions, bounded actions, and replayable trajectories.",
+    "category": "AI agent simulation lab",
+    "primaryStatement": "Build a world and watch AI agents live in it.",
+    "description": "Choose who lives in your world, place tools on the map and stock the market. Watch from above, follow one AI agent or play their next turn yourself.",
     "openSource": true,
     "license": "Apache-2.0",
     "lifecycle": "pre-release",
@@ -69,7 +69,7 @@
     "license": "https://www.apache.org/licenses/LICENSE-2.0"
   },
   "assetReview": {
-    "baselineRevision": "4c993ecb86c73b18512e94fb0787ae36660bbe87",
+    "baselineRevision": "a95d15c0aeae6ca3ad99e88b3f5495fdbc449aad",
     "geometryUnchanged": true,
     "colorsUnchanged": true
   },
@@ -105,6 +105,14 @@
       "height": 853,
       "role": "design reference",
       "provenance": "tracked repository asset; reviewed without geometry or color changes"
+    },
+    {
+      "path": "assets/mikrokhoros-lab.png",
+      "sha256": "744aafa1a0e10aec4e45318328d974916db50bc0087e71ae24cbb6919caa90ea",
+      "width": 2560,
+      "height": 1600,
+      "role": "beta World view",
+      "provenance": "local browser capture from a fresh default world with one unprofiled agent"
     }
   ],
   "allowedCTAs": [

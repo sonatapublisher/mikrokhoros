@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import importlib.util
 import copy
+import hashlib
 import html
 import json
 import os
@@ -45,14 +46,106 @@ TERMINAL_SPEC.loader.exec_module(TERMINAL)
 
 
 class PublicSurfaceTests(unittest.TestCase):
+    def test_world_description_stays_in_sync_with_the_beta(self) -> None:
+        facts = CHECK.load_facts()
+        product = facts["product"]
+        CHECK.validate_claim_consistency(facts)
+        original = CHECK.read_text
+        for path, key, label in (
+            ("README.md", "primaryStatement", "world-building pitch"),
+            ("README.md", "description", "canonical description"),
+            ("CITATION.cff", "description", "citation description"),
+            ("marketing/product-hunt/README.md", "primaryStatement", "gallery pitch"),
+        ):
+            with self.subTest(path=path, key=key):
+                def changed(name: str) -> str:
+                    text = original(name)
+                    return text.replace(product[key], "Obsolete copy.") if name == path else text
+
+                with mock.patch.object(CHECK, "read_text", side_effect=changed):
+                    with self.assertRaisesRegex(CHECK.PublicSurfaceError, label):
+                        CHECK.validate_claim_consistency(facts)
+
+    def test_agora_gallery_matches_the_reviewed_files(self) -> None:
+        folder = ROOT / "marketing/product-hunt"
+        manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual((manifest["width"], manifest["height"]), (1270, 760))
+        items = manifest["items"]
+        names = ["01-a-world.png", "02-overview.png", "03-conditions.gif",
+                 "04-residents.png", "05-your-turn.png", "06-follow.png"]
+        self.assertEqual([item["name"] for item in items], names)
+        self.assertEqual(items[2]["still"]["name"], "03-conditions.png")
+        page = (folder / "index.html").read_text(encoding="utf-8")
+        self.assertIn("prefers-reduced-motion: reduce", page)
+        self.assertEqual([page.index("media/" + name) for name in names],
+                         sorted(page.index("media/" + name) for name in names))
+        for item in items:
+            self.assertTrue(item["alt"].strip())
+            self.assertIn('alt="' + html.escape(item["alt"]) + '"', page)
+        for item in [*items, items[2]["still"]]:
+            path = folder / "media" / item["name"]
+            data = path.read_bytes()
+            self.assertIn("media/" + item["name"], page)
+            self.assertEqual(hashlib.sha256(data).hexdigest(), item["sha256"])
+            if path.suffix == ".gif":
+                self.assertEqual(data[:6], b"GIF89a")
+                size = tuple(int.from_bytes(data[i:i + 2], "little") for i in (6, 8))
+            else:
+                size = CHECK.png_dimensions(path)
+            self.assertEqual(size, (1270, 760))
+
     def test_unicode_normalization_is_applied_before_policy_checks(self) -> None:
         compatibility = "ＭｉｋｒｏＫｈｏｒｏｓ"
         self.assertEqual(CHECK.normalized(compatibility), PRODUCT_TOKEN)
         self.assertIsNotNone(CHECK.PRODUCT_CASE.search(CHECK.normalized(compatibility)))
 
     def test_technical_module_paths_are_not_public_brand_claims(self) -> None:
-        text = "Keep Sources/" + PRODUCT_TOKEN + "CLIKit as the technical Swift target."
-        self.assertIsNone(CHECK.PRODUCT_CASE.search(CHECK.public_text_for_case_check(text)))
+        suffixes = (
+            "Application",
+            "Artifacts",
+            "CLIKit",
+            "Domain",
+            "Inventory",
+            "ObjectSDK",
+            "Persistence",
+            "Presentation",
+            "Services",
+            "Templates",
+            "Tests",
+            "Web",
+            "World",
+        )
+        for suffix in suffixes:
+            with self.subTest(suffix=suffix):
+                path = (
+                    "Keep Sources/"
+                    + PRODUCT_TOKEN
+                    + suffix
+                    + "/Thing.swift as the technical Swift target."
+                )
+                self.assertIsNone(
+                    CHECK.PRODUCT_CASE.search(CHECK.public_text_for_case_check(path))
+                )
+                identifier = "The Swift target is " + PRODUCT_TOKEN + suffix + "."
+                self.assertIsNone(
+                    CHECK.PRODUCT_CASE.search(CHECK.public_text_for_case_check(identifier))
+                )
+
+        ordinary_prose = "The product name remains " + PRODUCT_TOKEN + "."
+        self.assertIsNotNone(
+            CHECK.PRODUCT_CASE.search(CHECK.public_text_for_case_check(ordinary_prose))
+        )
+        technical_comment = "legacy " + PRODUCT_TOKEN + " document types"
+        self.assertIsNone(
+            CHECK.PRODUCT_CASE.search(
+                CHECK.public_text_for_case_check(
+                    technical_comment, "Sources/MikroKhorosPersistence/SchemaMigration.swift"
+                )
+            )
+        )
+        self.assertIsNotNone(
+            CHECK.PRODUCT_CASE.search(CHECK.public_text_for_case_check(technical_comment))
+        )
 
     def test_forbidden_categories_have_deterministic_patterns(self) -> None:
         samples = {
@@ -70,6 +163,23 @@ class PublicSurfaceTests(unittest.TestCase):
             patterns = dict(CHECK.FORBIDDEN_PATTERNS)
             self.assertIsNotNone(patterns[category].search(sample), category)
         self.assertIsNone(dict(CHECK.FORBIDDEN_PATTERNS)["draft"].search("Open a pull request"))
+
+    def test_ai_protocol_masks_are_exactly_path_scoped(self) -> None:
+        technical = 'OpenAI role: "system" tool_call'
+        provider = dict(CHECK.FORBIDDEN_PATTERNS)["provider"]
+        role = dict(CHECK.FORBIDDEN_PATTERNS)["role"]
+        tool_schema = dict(CHECK.FORBIDDEN_PATTERNS)["tool-schema"]
+        for path in CHECK.TECHNICAL_AI_IMPLEMENTATION_FILES:
+            masked = CHECK.forbidden_scan_text(path, technical)
+            self.assertIsNotNone(masked)
+            self.assertIsNone(provider.search(masked))
+            self.assertIsNone(role.search(masked))
+            self.assertIsNone(tool_schema.search(masked))
+
+        ordinary = CHECK.forbidden_scan_text("README.md", technical)
+        self.assertIsNotNone(provider.search(ordinary))
+        self.assertIsNotNone(role.search(ordinary))
+        self.assertIsNotNone(tool_schema.search(ordinary))
 
     def test_bounded_decoding_catches_encoded_instruction_markers(self) -> None:
         samples = (
@@ -394,7 +504,13 @@ class PublicSurfaceTests(unittest.TestCase):
         CHECK.validate_facts(facts)
         CHECK.validate_assets(facts)
         self.assertEqual(CHECK.validate_url_claims(facts), [])
-        self.assertEqual(len(facts["approvedAssets"]), 4)
+        self.assertEqual(len(facts["approvedAssets"]), 5)
+        self.assertEqual(facts["approvedAssets"][-1]["path"], "assets/mikrokhoros-lab.png")
+        for asset in facts["approvedAssets"][:4]:
+            reviewed = CHECK.git_bytes(
+                "show", f"4c993ecb86c73b18512e94fb0787ae36660bbe87:{asset['path']}"
+            )
+            self.assertEqual(reviewed, (ROOT / asset["path"]).read_bytes())
         self.assertEqual(facts["canonical"]["productURL"], "https://mikrokhoros.org/")
         self.assertEqual([cta["label"] for cta in facts["allowedCTAs"]], [
             "View source",

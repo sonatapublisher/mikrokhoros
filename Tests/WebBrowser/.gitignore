@@ -1,0 +1,3 @@
+# Local Playwright installation and test artifacts are never source files.
+node_modules/
+output/

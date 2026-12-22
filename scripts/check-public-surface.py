@@ -48,14 +48,11 @@ RESOURCE_INVENTORY_PATH = "docs/shipped-resource-inventory.json"
 PRODUCT_ROOT = "Mikro" + "Khoros"
 
 DESCRIPTION = (
-    "Open source AI agent harness for object-first worlds. Every persistent world "
-    "capability an agent can invoke is an exact concrete object with declared "
-    "functions, identity, state, location, authority, and history; the runtime "
-    "enforces locality, possession, permissions, bounded actions, and replayable "
-    "trajectories."
+    "Choose who lives in your world, place tools on the map and stock the market. "
+    "Watch from above, follow one AI agent or play their next turn yourself."
 )
-CATEGORY = "AI agent harness"
-PRIMARY_STATEMENT = "An open source AI agent harness for object-first worlds."
+CATEGORY = "AI agent simulation lab"
+PRIMARY_STATEMENT = "Build a world and watch AI agents live in it."
 REPOSITORY_URL = "https://github.com/sonatapublisher/mikrokhoros"
 HOMEPAGE_URL = "https://mikrokhoros.org/"
 LICENSE_URL = "https://www.apache.org/licenses/LICENSE-2.0"
@@ -118,12 +115,47 @@ APPROVED_CODEOWNER_LINES = (
 
 # These are exact technical exemptions, not a general case-insensitive brand
 # allowance. Module/target identifiers can be title case; public prose cannot.
+# These are SwiftPM target/module names, not human-facing product names. Keep
+# the allowlist explicit so adding a new technical target does not turn the
+# product-case check into a general case-insensitive brand exemption.
+TECHNICAL_MODULE_SUFFIXES = (
+    "Application",
+    "Artifacts",
+    "CLIKit",
+    "Domain",
+    "Inventory",
+    "ObjectSDK",
+    "Persistence",
+    "Presentation",
+    "Services",
+    "Templates",
+    "Tests",
+    "Web",
+    "World",
+)
+_TECHNICAL_MODULE_SUFFIX_PATTERN = "(?:" + "|".join(TECHNICAL_MODULE_SUFFIXES) + ")?"
 TECHNICAL_PATH = re.compile(
-    r"(?:Sources|Tests|scripts)/" + PRODUCT_ROOT + r"(?:CLIKit|Services|Web|Tests)?(?=/|\\|\s|`|\b)"
+    r"(?:Sources|Tests|scripts)/"
+    + PRODUCT_ROOT
+    + _TECHNICAL_MODULE_SUFFIX_PATTERN
+    + r"(?=/|\\|\s|`|\b)"
 )
 STORAGE_PATH = re.compile(re.escape(PRODUCT_ROOT) + r"\\bin")
 TECHNICAL_IDENTIFIER = re.compile(
-    r"\b" + PRODUCT_ROOT + r"(?:CLIKit|Services|Web|Tests|Error|Paths|PathContext|WebHost)\b"
+    r"(?:\b"
+    + PRODUCT_ROOT
+    + r"(?:"
+    + "|".join(TECHNICAL_MODULE_SUFFIXES)
+    + r"|Error|Paths|PathContext|WebHost)\b|\b"
+    + PRODUCT_ROOT
+    + r"\.[A-Za-z_][A-Za-z0-9_]*\b)"
+)
+# The compatibility facade is also referred to in a narrowly technical source
+# comment ("legacy MikroKhoros document types"). Keep that phrase scoped to
+# implementation sources; a title-cased product name in public prose must
+# still be rejected by PRODUCT_CASE.
+TECHNICAL_LEGACY_FACADE_REFERENCE = re.compile(
+    r"\b" + PRODUCT_ROOT + r"(?=\s+document\s+types\b)"
 )
 IMPORT_LINE = re.compile(
     r"(?m)^(\s*(?:@testable\s+)?import\s+)" + PRODUCT_ROOT + r"\b"
@@ -141,6 +173,10 @@ TECHNICAL_PROVIDER = re.compile(
 TECHNICAL_ROLE = re.compile(
     r"(?i)(?:\brole\s*:\s*\"(?:system|assistant|user|developer)\"|"
     r"[\"']role[\"']\s*[:=]\s*[\"'](?:system|assistant|user|developer)[\"'])"
+)
+TECHNICAL_TOOL_SCHEMA = re.compile(
+    r"(?i)(?:\bmcp__[A-Za-z0-9_-]+\b|\bexec_command\b|\btool_call\b|"
+    r"\bfunction_call\b|[\"']tools?[\"']\s*:\s*\[)"
 )
 TECHNICAL_LOOPBACK_URL = re.compile(
     r"(?i)https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::(?:[0-9]+|\\\\?\([^)]*\\\\?\)))?(?:[/#?][^\s\"']*)?"
@@ -163,6 +199,17 @@ TEST_SECRET_OBJECT = re.compile(r'(?is)["\']secret["\']\s*:\s*["\'][^"\'\r\n]*["
 TEST_ESCAPED_SECRET_STRING = re.compile(
     r'(?is)"(?:\\\\.|[^"\\\\])*\bsecret\b(?:\\\\.|[^"\\\\])*"'
 )
+
+# These exact implementation files necessarily name provider adapters, wire
+# roles, or provider tool-event keys.  They are runtime protocol code, not
+# shipped prose.  Keep the exemption path-scoped so the same literals remain
+# forbidden everywhere else in the repository.
+TECHNICAL_AI_IMPLEMENTATION_FILES = {
+    "Sources/MikroKhoros/AI.swift",
+    "Sources/MikroKhoros/LocalCLIAdapters.swift",
+    "Sources/MikroKhoros/LocalCLIProviderEngine.swift",
+    "Sources/MikroKhoros/ProviderProtocols.swift",
+}
 
 # Sensitive-content patterns intentionally match values and protocol markers,
 # not ordinary public security guidance such as the words "credential" or
@@ -398,6 +445,14 @@ def expected_assets() -> list[dict[str, Any]]:
             "role": "design reference",
             "provenance": "tracked repository asset; reviewed without geometry or color changes",
         },
+        {
+            "path": "assets/mikrokhoros-lab.png",
+            "sha256": "744aafa1a0e10aec4e45318328d974916db50bc0087e71ae24cbb6919caa90ea",
+            "width": 2560,
+            "height": 1600,
+            "role": "beta World view",
+            "provenance": "local browser capture from a fresh default world with one unprofiled agent",
+        },
     ]
 
 
@@ -471,7 +526,7 @@ def expected_facts_shape() -> dict[str, Any]:
             "license": LICENSE_URL,
         },
         "assetReview": {
-            "baselineRevision": "4c993ecb86c73b18512e94fb0787ae36660bbe87",
+            "baselineRevision": "a95d15c0aeae6ca3ad99e88b3f5495fdbc449aad",
             "geometryUnchanged": True,
             "colorsUnchanged": True,
         },
@@ -781,6 +836,13 @@ def public_text_for_case_check(text: str, relative_path: str = "") -> str:
     text = STORAGE_PATH.sub("technical-storage-path", text)
     text = TECHNICAL_IDENTIFIER.sub("technical-identifier", text)
     text = IMPORT_LINE.sub(r"\1technical-import", text)
+    if relative_path.startswith("Sources/") or relative_path.startswith("Tests/"):
+        text = TECHNICAL_LEGACY_FACADE_REFERENCE.sub(
+            "technical-facade-reference", text
+        )
+    if relative_path == "docs/module-dependencies.json":
+        # Only an exact JSON module identifier is case-sensitive.
+        text = text.replace(f'"{PRODUCT_ROOT}"', '"technical-package-name"')
     if relative_path == "Package.swift":
         # Package target/product names are case-sensitive SwiftPM identifiers.
         text = text.replace(PRODUCT_ROOT, "technical-package-name")
@@ -846,9 +908,10 @@ def forbidden_scan_text(relative_path: str, text: str) -> str | None:
             for line in text.splitlines()
         )
 
-    if relative_path == "Sources/MikroKhoros/AI.swift":
+    if relative_path in TECHNICAL_AI_IMPLEMENTATION_FILES:
         text = TECHNICAL_PROVIDER.sub("technical-provider", text)
         text = TECHNICAL_ROLE.sub("technical-role", text)
+        text = TECHNICAL_TOOL_SCHEMA.sub("technical-tool-schema", text)
         text = TECHNICAL_LOOPBACK_URL.sub("technical-loopback-url", text)
     elif relative_path in {
         "Sources/MikroKhorosWeb/WebServer.swift",
@@ -1017,6 +1080,8 @@ def validate_resource_inventory() -> None:
 
 
 def resource_kind(relative_path: str) -> str | None:
+    if relative_path == "Sources/MikroKhorosWeb/Resources/brand.svg":
+        return "brand"
     suffix = Path(relative_path).suffix.lower()
     if "/fonts/" in relative_path and suffix in {".woff", ".woff2", ".ttf", ".otf"}:
         return "font"
@@ -1115,7 +1180,12 @@ def validate_claim_consistency(facts: dict[str, Any]) -> None:
     canonical = facts["canonical"]
     runtime = facts["runtime"]
     urls = facts["urls"]
+    require_text("README.md", product["primaryStatement"], "world-building pitch")
     require_text("README.md", product["description"], "description")
+    require_text("CITATION.cff", "abstract: " + product["description"], "citation description")
+    require_text(
+        "marketing/product-hunt/README.md", product["primaryStatement"], "gallery pitch"
+    )
     require_text("README.md", canonical["publicName"], "public name")
     require_text("README.md", canonical["repositorySlug"], "repository slug")
     require_text("README.md", product["executable"], "executable")

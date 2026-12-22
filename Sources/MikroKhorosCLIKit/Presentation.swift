@@ -63,6 +63,14 @@ public enum CommandResultStream: Sendable {
 }
 
 final class CapturingCommandIO: CommandIO, @unchecked Sendable {
+  private var stagedExport: WorldDocument?
+
+  func stageExport(_ document: WorldDocument) {
+    lock.withPresentationLock { stagedExport = document }
+  }
+
+  var worldExport: WorldDocument? { lock.withPresentationLock { stagedExport } }
+
   private let base: any CommandIO
   private let maximumBytes: Int?
   private let lock = NSLock()
@@ -277,7 +285,21 @@ enum CommandPresentation {
     let url =
       globals.configurationPath.map(URL.init(fileURLWithPath:))
       ?? ConfigurationStore.defaultURL
-    return (try? ConfigurationStore.load(from: url)) ?? .defaults
+    // Presentation is reached before the command runner opens its other
+    // stores. Recover the durable reset/transaction state first so a pending
+    // transaction cannot be hidden by a configuration read (or later moved
+    // into reset staging). Errors remain best-effort here because this method
+    // is intentionally non-throwing; the command runner repeats the same
+    // recovery under its lock and surfaces the authoritative error.
+    do {
+      return try ProductDataResetService.withRecoveredPendingReset(
+        root: MikroKhorosPaths.root
+      ) { _ in
+        try ConfigurationStore.load(from: url)
+      }
+    } catch {
+      return .defaults
+    }
   }
 
   static func result(
@@ -349,7 +371,7 @@ enum CommandPresentation {
         CommandHint(command: "khoros world show", summary: "inspect the world"),
         CommandHint(command: "khoros shell agent", summary: "drive the default agent"),
         CommandHint(
-          command: "khoros inventory package available", summary: "browse built-in objects"),
+          command: "khoros inventory list", summary: "inspect available object sources"),
       ]
     case .inventoryInstall:
       return [
@@ -464,12 +486,32 @@ enum YAMLValueRenderer {
     {
       return value
     }
-    let data = try? JSONEncoder().encode(value)
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.withoutEscapingSlashes]
+    let data = try? encoder.encode(value)
     return data.map { String(decoding: $0, as: UTF8.self) } ?? "\"\""
   }
 }
 
 enum HumanResultRenderer {
+  static func exportField(
+    key: String, value: JSONValue, environment: PresentationEnvironment, showTitle: Bool,
+    showKey: Bool
+  ) -> String {
+    let style = HumanStyle(color: environment.colorEnabled)
+    var lines: [String] = []
+    if showTitle {
+      lines.append(style.heading(CommandCatalog.definition(for: .worldExport).summary))
+    }
+    if showKey {
+      lines += render(
+        .object([key: value]), indentation: 0, style: style, unicode: environment.unicodeEnabled)
+    } else {
+      lines += render(value, indentation: 2, style: style, unicode: environment.unicodeEnabled)
+    }
+    return lines.joined(separator: "\n") + "\n"
+  }
+
   static func render(
     _ result: CommandResult,
     color: Bool,
@@ -560,7 +602,10 @@ enum HumanResultRenderer {
       if case .object(let object) = value { return object }
       return nil
     }
-    let preferred = ["name", "id", "object_id", "type", "status", "state", "location"]
+    let preferred = [
+      "name", "id", "timestamp", "source", "world_id", "object_id", "type", "status",
+      "state", "location",
+    ]
     var keys: [String] = []
     for key in preferred where objects.contains(where: { $0[key] != nil }) { keys.append(key) }
     for key in objects.flatMap({ $0.keys }).sorted() where !keys.contains(key) && keys.count < 5 {

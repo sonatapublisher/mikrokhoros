@@ -1,7 +1,7 @@
 # mikrokhoros hands-on tours
 
 These tours drive the installed `khoros` executable as a human user. They build on
-one isolated product home while covering a first world, an Object SDK package,
+one isolated product home while covering a first world, an Object SDK object source,
 composable tools, and a selected live host folder.
 
 Tours are reproducible exercises rather than the complete operating manual. Read
@@ -39,14 +39,15 @@ $env:MIKROKHOROS_HOME
 ```
 
 Keep the same environment value for all four tours. It isolates configuration,
-agents, Inventory, packages, credentials, console history, and managed worlds
+agents, Inventory, retained implementation artifacts, credentials, console history,
+and managed worlds
 from ordinary `~/.mikrokhoros` data. Removing this temporary directory later removes
 only the tour state.
 
 ## Tour order
 
 1. [Your first world](01-first-world.md), approximately 10 minutes.
-2. [Install and deploy an object package](02-object-package.md), approximately 15 minutes.
+2. [Install and use an object source](02-object-package.md), approximately 15 minutes.
 3. [Compose printer, paper, and pencil](03-composable-tools.md), approximately 15 minutes.
 4. [Expose a live host folder](04-live-user-workspace.md), approximately 20 minutes.
 

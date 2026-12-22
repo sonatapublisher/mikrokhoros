@@ -14,14 +14,17 @@
 
 import Foundation
 import MikroKhoros
+import MikroKhorosServices
 
 enum InteractiveAgentShell {
   static func run(
-    agent: Agent,
-    runtime: WorldRuntime,
-    worldURL: URL,
+    agent initialAgent: Agent,
+    runtime initialRuntime: WorldRuntime,
+    actions: PersistentWorldActions,
     color: Bool
   ) throws {
+    var agent = initialAgent
+    var runtime = initialRuntime
     let terminal = SystemTerminalBackend()
     terminal.setEscapeTimeout(milliseconds: runtime.configuration.console.escapeTimeoutMilliseconds)
     try terminal.begin()
@@ -64,13 +67,10 @@ enum InteractiveAgentShell {
         }
         history.removeAll(where: { $0 == action })
         history.insert(action, at: 0)
-        let turn = try runtime.run(action, for: agent)
-        try WorldStore.save(
-          runtime.document,
-          to: worldURL,
-          maximumBytes: runtime.configuration.runtime.maximumWorldBytes
-        )
-        terminal.writeScrollback(render(turn: turn, color: color))
+        let result = try actions.submit(action, agentID: agent.hash)
+        agent = result.agent
+        runtime = result.runtime
+        terminal.writeScrollback(render(turn: result.turn, color: color))
         terminal.writeScrollback(
           stateHeader(agent: agent, runtime: runtime, color: color, unicode: unicode))
       }

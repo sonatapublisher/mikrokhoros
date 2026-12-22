@@ -1498,7 +1498,7 @@ public struct CreditRecordChain {
 }
 
 extension Digest {
-  fileprivate var hexString: String {
+  var hexString: String {
     reduce(into: "") { result, byte in
       result.append(String(format: "%02x", byte))
     }

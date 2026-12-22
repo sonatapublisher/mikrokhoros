@@ -113,3 +113,28 @@ are published, semantic versioning will govern releases.
 
 By contributing, you agree that your contribution is licensed under the repository's
 [Apache License 2.0](LICENSE).
+
+## Beta compatibility checks
+
+CI tests and builds the CLI with Swift 6.1 on macOS 15, Ubuntu 24.04 and
+Windows Server 2022. SwiftPM runs Windows tests in separate processes.
+Ubuntu also runs the browser tests. The other two jobs check the source
+and scan the full Git history for secrets.
+
+Before a release, choose **Actions → CI → Run workflow** on the release
+revision. This adds the publication check, POSIX installer and Web process
+tests, the introductory tours and an upgrade from the published alpha.
+
+To repeat the upgrade test locally, use the published alpha source and a
+fresh build of this checkout. Both scripts create temporary product roots.
+
+```bash
+make release
+candidate="$(swift build -c release --show-bin-path)/khoros"
+python3 scripts/test-tours.py "$candidate"
+alpha="$(mktemp -d)"
+git archive v0.1.0-alpha.2 | tar -x -C "$alpha"
+swift build --package-path "$alpha" --product khoros
+python3 scripts/test-alpha-upgrade.py \
+  "$(swift build --package-path "$alpha" --show-bin-path)/khoros" "$candidate"
+```

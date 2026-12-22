@@ -39,9 +39,18 @@ extension WorldRuntime {
   internal func runNativeManagementAction(
     _ actionID: String,
     inputs: [String],
-    on object: MikroObject
+    on object: MikroObject,
+    mutationAuthorization: WorldManagementMutationAuthorization? = .issue()
   ) throws -> JSONValue? {
     guard nativeManagedObject(for: object) != nil else { return nil }
+    if let mutationAuthorization {
+      return try runAuthorizedNativeManagementAction(
+        actionID,
+        inputs: inputs,
+        on: object,
+        mutationAuthorization: mutationAuthorization
+      )
+    }
     return try runManagementAction(actionID, inputs: inputs, on: object)
   }
 

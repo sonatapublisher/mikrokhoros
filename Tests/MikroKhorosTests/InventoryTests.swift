@@ -132,6 +132,64 @@ final class InventoryTests: XCTestCase {
     return try fixture.inventory.grant(id: object.id, capabilities: [.network])
   }
 
+  /// Build the old auto-restock shape with explicit compatibility evidence.
+  /// The test exercises the persistent-world rejection of the legacy
+  /// fresh-copy path; it must not bypass the runtime's source/lineage
+  /// registration guard merely because it is a legacy fixture.
+  private func legacyAutoRestockShop() throws -> (
+    shop: MikroObject,
+    merchant: MerchantObject,
+    item: MikroObject
+  ) {
+    let packageHash = String(repeating: "a", count: 64)
+    let sourceID = InventoryIdentity.make()
+    func lineage() -> ObjectLineage {
+      let operationID = InventoryIdentity.make()
+      return ObjectLineage(
+        packageID: "legacy.shop.fixture",
+        packageVersion: "1.0.0",
+        packageHash: packageHash,
+        inventoryObjectID: sourceID,
+        inventoryRevision: 1,
+        deploymentID: operationID,
+        materializationOperationID: operationID,
+        materializationReason: .legacyMigration
+      )
+    }
+
+    let shop = try MikroObject(
+      typeName: "shop.object",
+      name: "Transient Shop",
+      summary: "A legacy compatibility shop.",
+      origin: .package,
+      lineage: lineage(),
+      hash: InventoryIdentity.make()
+    )
+    try shop.addContainerCapability()
+    let item = try MikroObject(
+      typeName: "apple.object",
+      name: "apple",
+      summary: "A legacy compatibility item.",
+      durability: 3,
+      origin: .package,
+      lineage: lineage(),
+      hash: InventoryIdentity.make()
+    )
+    let merchant = try MerchantObject(
+      shopHash: shop.hash,
+      prices: [item.hash: Decimal(string: "2.00")!],
+      autoRestock: true,
+      origin: .package,
+      lineage: lineage(),
+      hash: InventoryIdentity.make()
+    )
+    try merchant.lock(authority: .system, owner: merchant.hash, reason: "merchant_anchor")
+    try shop.container!.place(merchant, at: .origin)
+    try item.lock(MerchantObject.shopInventoryLock(for: merchant.hash))
+    try shop.container!.place(item, at: Coordinate(x: 1, y: 0))
+    return (shop: shop, merchant: merchant, item: item)
+  }
+
   func testPackageSelectedInstallationBehaviorAndUserLevelRegistry() throws {
     let fixture = try fixture()
     defer { try? FileManager.default.removeItem(at: fixture.root) }
@@ -168,7 +226,7 @@ final class InventoryTests: XCTestCase {
     XCTAssertEqual(objectA.configuration["label"], .string("revision-a"))
     XCTAssertEqual(objectA.lineage?.inventoryRevision, sourceA.revision)
 
-    let sourceB = try fixture.inventory.configure(
+    _ = try fixture.inventory.configure(
       id: sourceA.id,
       setting: ["label": .string("revision-b")]
     )
@@ -176,12 +234,23 @@ final class InventoryTests: XCTestCase {
     XCTAssertEqual(objectA.configuration["label"], .string("revision-a"))
     XCTAssertEqual(objectA.capturedCapabilities, [.network])
     _ = try fixture.inventory.grant(id: sourceA.id, capabilities: [.network])
-    let deployedB = try runtime.deployInventoryObject(sourceA.id, at: Coordinate(x: 6, y: 5))
+    let sourceVariant = try fixture.inventory.fork(
+      id: sourceA.id,
+      worldID: runtime.harness.world.hash,
+      name: "Revision sensor"
+    )
+    let deployedB = try runtime.deployInventoryObject(
+      sourceVariant.id,
+      at: Coordinate(x: 6, y: 5)
+    )
     let objectB = try XCTUnwrap(
       runtime.harness.findObject(deployedB.snapshot.objectID) as? DeclarativeObject
     )
     XCTAssertEqual(objectB.configuration["label"], .string("revision-b"))
-    XCTAssertGreaterThan(objectB.lineage!.inventoryRevision, sourceB.revision)
+    XCTAssertEqual(
+      objectB.lineage?.inventoryRevision,
+      try fixture.inventory.effectiveRevision(of: sourceVariant.id)
+    )
     XCTAssertNotEqual(objectA.hash, objectB.hash)
     XCTAssertNotEqual(objectA.lineage?.deploymentID, objectB.lineage?.deploymentID)
   }
@@ -246,8 +315,13 @@ final class InventoryTests: XCTestCase {
     let occupied = Coordinate(x: 9, y: 9)
     _ = try runtime.deployInventoryObject(source.id, at: occupied)
     XCTAssertThrowsError(try runtime.deployInventoryObject(source.id, at: occupied))
+    let adaptedSource = try fixture.inventory.fork(
+      id: source.id,
+      worldID: runtime.harness.world.hash,
+      name: "Adapted sensor"
+    )
     let adapted = try runtime.deployInventoryObject(
-      source.id,
+      adaptedSource.id,
       at: occupied,
       autoAdapt: true
     )
@@ -255,8 +329,13 @@ final class InventoryTests: XCTestCase {
     XCTAssertTrue(adapted.adapted)
 
     let marketplaceID = try runtime.defaultKhorosFacility(.marketplace).hash
+    let nestedSource = try fixture.inventory.fork(
+      id: source.id,
+      worldID: runtime.harness.world.hash,
+      name: "Nested sensor"
+    )
     let nested = try runtime.deployInventoryObject(
-      source.id,
+      nestedSource.id,
       to: marketplaceID,
       at: Coordinate(x: 10, y: 10)
     )
@@ -268,7 +347,12 @@ final class InventoryTests: XCTestCase {
     let agent = try runtime.createAgent(name: "carrier")
     _ = try runtime.addAgent(agent, at: Coordinate(x: 20, y: 20))
     let eye = agent.primaryHeldObject
-    let carried = try runtime.deployInventoryObject(source.id, to: agent.hash)
+    let carriedSource = try fixture.inventory.fork(
+      id: source.id,
+      worldID: runtime.harness.world.hash,
+      name: "Carried sensor"
+    )
+    let carried = try runtime.deployInventoryObject(carriedSource.id, to: agent.hash)
     XCTAssertTrue(
       runtime.harness.findObject(carried.snapshot.objectID)?.parentSpace?.owner === agent.backpack
     )
@@ -282,7 +366,15 @@ final class InventoryTests: XCTestCase {
     let source = try installedReadyObject(fixture)
     let runtime = try testWorldRuntime(inventory: fixture.inventory)
     let first = try runtime.deployInventoryObject(source.id, at: Coordinate(x: 5, y: 5))
-    let second = try runtime.deployInventoryObject(source.id, at: Coordinate(x: 6, y: 5))
+    let secondSource = try fixture.inventory.fork(
+      id: source.id,
+      worldID: runtime.harness.world.hash,
+      name: "Second sensor"
+    )
+    let second = try runtime.deployInventoryObject(
+      secondSource.id,
+      at: Coordinate(x: 6, y: 5)
+    )
     let firstObject = try XCTUnwrap(runtime.harness.findObject(first.snapshot.objectID))
     let secondObject = try XCTUnwrap(runtime.harness.findObject(second.snapshot.objectID))
     let agent = try runtime.createAgent(name: "agent")
@@ -308,7 +400,10 @@ final class InventoryTests: XCTestCase {
     _ = try secondObject.invoke("emit", arguments: [], harness: runtime.harness, agent: agent)
     XCTAssertEqual(runtime.reports.count, 2)
     XCTAssertEqual(runtime.reports[0].objectID, firstObject.hash)
-    XCTAssertEqual(runtime.reports[0].inventoryObjectID, source.id)
+    XCTAssertEqual(
+      runtime.reports[0].inventoryObjectID,
+      first.snapshot.lineage.inventoryObjectID
+    )
     XCTAssertEqual(runtime.reports[1].title, "SDK report")
     try runtime.setListener(false, objectQuery: firstObject.hash)
     _ = try firstObject.invoke("emit", arguments: [], harness: runtime.harness, agent: agent)
@@ -321,11 +416,19 @@ final class InventoryTests: XCTestCase {
     let source = try installedReadyObject(fixture)
     let runtime = try testWorldRuntime(inventory: fixture.inventory)
     let first = try runtime.deployInventoryObject(source.id, at: Coordinate(x: 5, y: 5))
-    let second = try runtime.deployInventoryObject(source.id, at: Coordinate(x: 6, y: 5))
+    let secondSource = try fixture.inventory.fork(
+      id: source.id,
+      worldID: runtime.harness.world.hash,
+      name: "Second sensor"
+    )
+    let second = try runtime.deployInventoryObject(
+      secondSource.id,
+      at: Coordinate(x: 6, y: 5)
+    )
     try runtime.setListener(true, objectQuery: second.snapshot.objectID)
     _ = try fixture.inventory.delete(id: source.id)
     let preview = try runtime.deleteCopies(
-      inventoryID: source.id,
+      inventoryID: first.snapshot.lineage.inventoryObjectID,
       scope: .objects([first.snapshot.objectID])
     )
     XCTAssertEqual(preview.affectedObjectIDs, [first.snapshot.objectID])
@@ -354,9 +457,12 @@ final class InventoryTests: XCTestCase {
       inventoryID: source.id,
       merchantQuery: merchant.hash,
       price: 2,
-      autoAdapt: true
+      autoAdapt: true,
+      targetStock: 2,
+      totalCap: 4
     )
-    let initialID = try XCTUnwrap(rule.createdObjectIDs.first)
+    let removedID = try XCTUnwrap(rule.createdObjectIDs.first)
+    let initialID = try XCTUnwrap(rule.createdObjectIDs.dropFirst().first)
     let initial = try XCTUnwrap(runtime.harness.findObject(initialID))
     let initialRevision = try XCTUnwrap(initial.lineage?.inventoryRevision)
     _ = try fixture.inventory.configure(
@@ -364,6 +470,10 @@ final class InventoryTests: XCTestCase {
       setting: ["label": .string("latest")]
     )
 
+    _ = try runtime.deleteCopies(
+      inventoryID: rule.inventoryObjectID,
+      scope: .objects([removedID])
+    )
     let manual = try runtime.runRestockRule(rule.id)
     let manualID = manual.createdObjectIDs.last!
     XCTAssertGreaterThan(
@@ -460,19 +570,38 @@ final class InventoryTests: XCTestCase {
     let root = try XCTUnwrap(runtime.harness.findObject(deployment.snapshot.objectID))
     let drawer = try XCTUnwrap(root.container?.object(at: Coordinate(x: 1, y: 0)))
     let note = try XCTUnwrap(drawer.container?.object(at: Coordinate(x: -2, y: 3)))
-    XCTAssertEqual(note.lineage, deployment.snapshot.lineage)
+    // Owned nodes are concrete objects in their own right.  They share the
+    // materialization/source evidence with the root, but their stable
+    // definition node is intentionally distinct ("note" here).
+    XCTAssertEqual(note.lineage?.definitionID, deployment.snapshot.lineage.definitionID)
+    XCTAssertEqual(note.lineage?.definitionNodeKey, "note")
+    XCTAssertEqual(note.lineage?.inventoryObjectID, deployment.snapshot.lineage.inventoryObjectID)
+    XCTAssertEqual(note.lineage?.inventoryRevision, deployment.snapshot.lineage.inventoryRevision)
+    XCTAssertEqual(note.lineage?.deploymentID, deployment.snapshot.lineage.deploymentID)
+    XCTAssertEqual(
+      note.lineage?.materializationOperationID,
+      deployment.snapshot.lineage.materializationOperationID
+    )
+    XCTAssertEqual(
+      note.lineage?.materializationReason,
+      deployment.snapshot.lineage.materializationReason
+    )
+    XCTAssertNotEqual(
+      note.lineage?.definitionNodeKey,
+      deployment.snapshot.lineage.definitionNodeKey
+    )
 
     let restored = try testWorldRuntime(document: runtime.document, inventory: fixture.inventory)
     XCTAssertEqual(restored.harness.findObject(note.hash)?.hash, note.hash)
     XCTAssertEqual(restored.harness.findObject(note.hash)?.lineage, note.lineage)
     XCTAssertThrowsError(
       try restored.previewCopyDeletion(
-        inventoryID: source.id,
+        inventoryID: deployment.snapshot.lineage.inventoryObjectID,
         scope: .objects([root.hash])
       )
     )
     let preview = try restored.previewCopyDeletion(
-      inventoryID: source.id,
+      inventoryID: deployment.snapshot.lineage.inventoryObjectID,
       scope: .objects([root.hash]),
       recursive: true
     )
@@ -500,7 +629,7 @@ final class InventoryTests: XCTestCase {
     XCTAssertTrue(fixture.inventory.credentialStore.contains(handle: originalHandle))
 
     _ = try runtime.deleteCopies(
-      inventoryID: source.id,
+      inventoryID: deployment.snapshot.lineage.inventoryObjectID,
       scope: .objects([deployment.snapshot.objectID])
     )
     references = runtime.activeInventoryArtifactReferences
@@ -555,8 +684,16 @@ final class InventoryTests: XCTestCase {
     )
     let firstID = try XCTUnwrap(rule.createdObjectIDs.first)
     _ = try runtime.updateRestockRule(rule.id, price: 7)
-    let updated = try runtime.runRestockRule(rule.id)
-    let secondID = try XCTUnwrap(updated.createdObjectIDs.last)
+    let buyer = try runtime.createAgent(name: "price-buyer")
+    _ = try runtime.addAgent(buyer, at: DefaultKhorosLayout.marketplace)
+    try runtime.deposit(try CreditAmount.parse("10"), to: buyer.wallet)
+    let purchase = try runtime.harness.purchase(
+      itemSelector: firstID,
+      walletID: buyer.wallet.hash,
+      from: merchant,
+      for: buyer
+    )
+    let secondID = try XCTUnwrap(purchase.restocked?.hash)
     XCTAssertEqual(merchant.prices[firstID], 2)
     XCTAssertEqual(merchant.prices[secondID], 7)
 
@@ -840,12 +977,8 @@ final class InventoryTests: XCTestCase {
     _ = try runtime.addAgent(buyer)
     try runtime.deposit(try CreditAmount.parse("5"), to: buyer.wallet)
     try runtime.harness.stowHeldObject(for: buyer)
-    let item = try AppleObject(durability: 3)
-    let shop = try createShop(
-      name: "Transient Shop",
-      inventory: [PricedObject(item, price: 2)],
-      autoRestock: true
-    )
+    let shop = try legacyAutoRestockShop()
+    let item = shop.item
     try runtime.harness.place(shop.shop)
     _ = try runtime.harness.enterContainer(for: buyer)
     let balanceBefore = try runtime.creditService.balance(for: buyer.wallet.hash)
@@ -1152,6 +1285,95 @@ final class InventoryTests: XCTestCase {
     }
   }
 
+  func testSchemaFourInventoryMigratesLosslesslyAndCommitsExplicitly() throws {
+    let fixture = try fixture()
+    defer { try? FileManager.default.removeItem(at: fixture.root) }
+
+    let general = try installedReadyObject(fixture)
+    _ = try fixture.inventory.configure(
+      id: general.id,
+      setting: ["label": .string("migrated-general")]
+    )
+    let fork = try fixture.inventory.fork(
+      id: general.id,
+      worldID: String(repeating: "a", count: 32),
+      name: "Migrated fork"
+    )
+    _ = try fixture.inventory.setSecret(
+      id: fork.id,
+      fieldID: "api_key",
+      value: Data("fork-secret".utf8)
+    )
+    let deleted = try fixture.inventory.fork(
+      id: general.id,
+      worldID: String(repeating: "b", count: 32),
+      name: "Deleted fork"
+    )
+    _ = try fixture.inventory.delete(id: deleted.id)
+
+    // Establish the canonical current-schema round-trip first.  The legacy
+    // encoder predates fractional-second date preservation, so comparing to
+    // the in-memory document directly would make this test report timestamp
+    // formatting noise instead of migration state loss.
+    let canonical = try InventoryStore(
+      url: fixture.inventory.url,
+      packageDirectory: fixture.inventory.packageDirectory,
+      credentialStore: fixture.inventory.credentialStore,
+      runtimeRegistry: .installedCLI()
+    )
+    let expected = canonical.document
+    var legacy =
+      try JSONSerialization.jsonObject(
+        with: Data(contentsOf: fixture.inventory.url)
+      ) as! [String: Any]
+    legacy["schemaVersion"] = InventoryDocument.lastLegacySchemaVersion
+    try JSONSerialization.data(withJSONObject: legacy, options: [.sortedKeys]).write(
+      to: fixture.inventory.url,
+      options: [.atomic]
+    )
+
+    let migrated = try InventoryStore(
+      url: fixture.inventory.url,
+      packageDirectory: fixture.inventory.packageDirectory,
+      credentialStore: fixture.inventory.credentialStore,
+      runtimeRegistry: .installedCLI()
+    )
+    XCTAssertEqual(migrated.document.schemaVersion, InventoryDocument.currentSchemaVersion)
+    XCTAssertTrue(migrated.needsPersistenceMigration)
+    XCTAssertEqual(migrated.document.packages, expected.packages)
+    XCTAssertEqual(migrated.document.folders, expected.folders)
+    XCTAssertEqual(migrated.document.objects, expected.objects)
+    XCTAssertEqual(migrated.document.worldReferences, expected.worldReferences)
+    let expectedFork = try XCTUnwrap(expected.objects.first { $0.id == fork.id })
+    XCTAssertEqual(
+      try migrated.resolve(fork.id).credentialInheritance,
+      expectedFork.credentialInheritance
+    )
+    XCTAssertEqual(try migrated.resolve(fork.id).forkProvenance, expectedFork.forkProvenance)
+    XCTAssertEqual(try migrated.resolve(fork.id).worldBinding, expectedFork.worldBinding)
+    XCTAssertTrue(try migrated.resolve(deleted.id, includeDeleted: true).deleted)
+
+    do {
+      let lock = try ProductStateLock(root: fixture.root)
+      XCTAssertTrue(try migrated.persistPendingSchemaMigration(whileHolding: lock))
+    }
+    XCTAssertFalse(migrated.needsPersistenceMigration)
+    let persisted =
+      try JSONSerialization.jsonObject(
+        with: Data(contentsOf: fixture.inventory.url)
+      ) as! [String: Any]
+    XCTAssertEqual(persisted["schemaVersion"] as? Int, InventoryDocument.currentSchemaVersion)
+
+    let reopened = try InventoryStore(
+      url: fixture.inventory.url,
+      packageDirectory: fixture.inventory.packageDirectory,
+      credentialStore: fixture.inventory.credentialStore,
+      runtimeRegistry: .installedCLI()
+    )
+    XCTAssertFalse(reopened.needsPersistenceMigration)
+    XCTAssertEqual(reopened.document, expected)
+  }
+
   func testSchemaOneInventoryMigratesObjectsIntoPermanentRootFolder() throws {
     let fixture = try fixture()
     defer { try? FileManager.default.removeItem(at: fixture.root) }
@@ -1189,4 +1411,53 @@ private func applyDefaultKhoros(
     runtime: runtime
   )
   _ = try service.apply(plan, inventory: inventory, runtime: runtime)
+}
+
+extension InventoryTests {
+  func testReportRetentionResealsOldPagesAndPreservesTurnOrder() throws {
+    let fixture = try fixture()
+    defer { try? FileManager.default.removeItem(at: fixture.root) }
+    let source = try installedReadyObject(fixture)
+    let config = try RuntimeConfiguration(
+      runtime: RuntimeLimits.defaults.setting(.maximumRetainedReports, to: 1))
+    let world = try testWorldRuntime(configuration: config, inventory: fixture.inventory)
+    let deployment = try world.deployInventoryObject(source.id, at: Coordinate(x: 5, y: 5))
+    let object = try XCTUnwrap(world.harness.findObject(deployment.snapshot.objectID))
+    let agent = try world.createAgent(name: "agent")
+    _ = try world.addAgent(agent, at: Coordinate(x: 20, y: 20))
+    try world.setListener(true, objectQuery: object.hash)
+    let lock = try ProductStateLock(root: fixture.root)
+    defer { withExtendedLifetime(lock) {} }
+    let file = fixture.root.appendingPathComponent("worlds").appendingPathComponent(
+      "\(world.document.worldID).json")
+    for _ in 0..<13 { _ = try world.run("move north", for: agent) }
+    _ = try object.invoke("emit", arguments: [], harness: world.harness, agent: agent)
+    let prior = try XCTUnwrap(world.reports.first)
+    for _ in 0..<621 { _ = try world.run("move east", for: agent) }
+    try world.persistForTransaction(to: file)
+    let pages = try XCTUnwrap(world.document.journal?.pages)
+    _ = try object.invoke("emit", arguments: [], harness: world.harness, agent: agent)
+    XCTAssertEqual(world.reports.count, 1)
+    XCTAssertNotEqual(world.reports.first?.id, prior.id)
+    for _ in 0..<168 { _ = try world.run("move south", for: agent) }
+    let expected = world.document.events
+    let directory = try WorldJournalFiles.directory(for: file, create: false)
+    let first = try XCTUnwrap(pages.first)
+    let original = directory.appendingPathComponent("\(first).json")
+    let transaction = try ProductStateTransaction.begin(
+      targets: [file], affectedWorldIDs: [world.document.worldID], root: fixture.root)
+    try world.persistForTransaction(to: file)
+    XCTAssertNotEqual(world.document.journal?.pages.first, pages.first)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: original.path))
+    try transaction.commit()
+    XCTAssertFalse(FileManager.default.fileExists(atPath: original.path))
+    XCTAssertEqual(world.document.events, expected)
+    _ = try world.run("move east", for: agent)
+    try world.persistForTransaction(to: file)
+    let restored = try testWorldRuntime(
+      document: WorldStore.load(from: file), configuration: config, inventory: fixture.inventory)
+    XCTAssertEqual(restored.reports.map(\.id), world.reports.map(\.id))
+    XCTAssertEqual(restored.activity.map(\.id), world.activity.map(\.id))
+    XCTAssertEqual(try restored.harness.resolveAgent(agent.hash).coordinate, agent.coordinate)
+  }
 }

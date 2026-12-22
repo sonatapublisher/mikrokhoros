@@ -37,9 +37,11 @@ public struct CommandExecutionTranscript: Equatable, Sendable {
 
 public enum CommandExecutionRoute: Equatable, Sendable {
   case help
+  case version
   case web
   case adapters
   case configuration
+  case dataReset
   case runtime
 }
 
@@ -47,8 +49,10 @@ public enum CommandExecutor {
   public static func route(for kind: CommandKind) -> CommandExecutionRoute {
     switch kind {
     case .help: .help
+    case .version: .version
     case .web: .web
     case .adapters: .adapters
+    case .dataReset: .dataReset
     case .configShow, .configPath, .configKeys, .configGet, .configSet, .configReset,
       .configValidate:
       .configuration
@@ -69,7 +73,7 @@ public enum CommandExecutor {
       .inventoryReportsFollow, .inventoryRestockCreate, .inventoryRestockList,
       .inventoryRestockShow, .inventoryRestockSet, .inventoryRestockRun,
       .inventoryRestockDelete, .worldList, .worldUse, .worldCreate, .worldRename,
-      .worldDelete, .worldTemplateList, .worldTemplateShow,
+      .worldDelete, .worldTemplateList, .worldTemplateShow, .worldTemplateCreate,
       .worldTemplateStatus, .worldTemplateApply, .worldShow, .worldInspect, .worldExport,
       .worldObjectList, .worldObjectShow, .worldObjectInterface,
       .worldObjectActionList, .worldObjectActionRun, .worldObjectViewList,
@@ -165,7 +169,52 @@ public enum CommandExecutor {
         status: await executeResolved(arguments: arguments, io: io, webHost: webHost)
       )
     }
-    let configuration = CommandPresentation.configuration(for: globals)
+    // Data reset must be routed before the presentation layer resolves a
+    // configuration file.  The reset service owns the product lock and the
+    // recoverable deletion boundary; opening even a read-only configuration
+    // store first could leave an in-memory handle pointing at data that the
+    // command is about to remove.
+    if (try? CommandParser.parse(arguments).kind) == .dataReset {
+      // Keep the interactive preview and confirmation prompts live.  The
+      // normal presentation capture intentionally replaces an error with its
+      // structured error payload, which would hide the preview when the user
+      // cancels at the first confirmation.
+      if io.isInteractive {
+        return CommandExecutionOutcome(
+          status: await executeResolved(arguments: arguments, io: io, webHost: webHost)
+        )
+      }
+      let capture = CapturingCommandIO(base: io, maximumBytes: maximumCaptureBytes)
+      let status = await executeResolved(arguments: arguments, io: capture, webHost: webHost)
+      let captured = capture.captured()
+      let kind = try? CommandParser.parse(arguments).kind
+      let result = CommandPresentation.result(
+        rawOutput: captured.output,
+        rawError: captured.error,
+        status: status,
+        kind: kind
+      )
+      let presentation = PresentationEnvironment.resolve(
+        globals: globals,
+        configuration: .defaults,
+        isInteractive: io.isInteractive
+      )
+      CommandPresentation.emit(
+        result: result,
+        rawOutput: captured.output,
+        rawError: captured.error,
+        environment: presentation,
+        to: io
+      )
+      return CommandExecutionOutcome(
+        status: status,
+        outputTruncated: captured.outputTruncated || captured.errorTruncated
+      )
+    }
+    // Version probes must not open product data or trigger reset recovery.
+    let configuration: RuntimeConfiguration =
+      (try? CommandParser.parse(arguments).kind) == .version
+      ? .defaults : CommandPresentation.configuration(for: globals)
     let presentation = PresentationEnvironment.resolve(
       globals: globals,
       configuration: configuration,
@@ -184,6 +233,16 @@ public enum CommandExecutor {
     let capture = CapturingCommandIO(base: io, maximumBytes: maximumCaptureBytes)
     let status = await executeResolved(arguments: arguments, io: capture, webHost: webHost)
     let captured = capture.captured()
+    if status == 0, let document = capture.worldExport {
+      do {
+        let truncated = try WorldExportStream.write(
+          document, to: io, environment: presentation, maximumBytes: maximumCaptureBytes)
+        return CommandExecutionOutcome(status: status, outputTruncated: truncated)
+      } catch {
+        io.writeStandardError("could not finish writing the world export\n")
+        return CommandExecutionOutcome(status: 1)
+      }
+    }
     let kind = try? CommandParser.parse(arguments).kind
     let result = CommandPresentation.result(
       rawOutput: captured.output,

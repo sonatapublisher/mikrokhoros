@@ -50,8 +50,36 @@ public enum WebPortListenerHint: String, Equatable, Sendable {
 public enum WebServingError: Error, Equatable, Sendable {
   case alreadyRunning
   case invalidPort
+  /// The local host could not find the static files needed to open the Web UI.
+  case missingWebResources
   case portUnavailable(port: Int, listener: WebPortListenerHint)
+  /// The requested exact port had no reachable listener but remained in a
+  /// transient operating-system teardown state through the bounded retry.
+  case portReleasing(port: Int)
   case bindFailed
+}
+
+/// Path-free static-file availability exposed to `khoros doctor` by the
+/// concrete Web host. This reports whether the ordinary localhost server can
+/// read its shell files; it deliberately does not version or hash-couple those
+/// files to the API binary.
+public enum WebResourceAvailability: String, Equatable, Sendable {
+  case available
+  case unavailable
+}
+
+public struct WebResourceDiagnostic: Equatable, Sendable {
+  public let availability: WebResourceAvailability
+
+  public init(availability: WebResourceAvailability) {
+    self.availability = availability
+  }
+
+  public static let unavailable = WebResourceDiagnostic(availability: .unavailable)
+}
+
+public protocol WebResourceDiagnosing: Sendable {
+  func webResourceDiagnostic() -> WebResourceDiagnostic
 }
 
 /// Inputs for the foreground local World host.

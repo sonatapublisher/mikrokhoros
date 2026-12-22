@@ -25,7 +25,7 @@ import XCTest
 
 final class WebBackendTests: XCTestCase {
   func testProductLayoutUsesExplicitRootAndKeepsConfigSeparate() throws {
-    let root = URL(fileURLWithPath: "/tmp/mikrokhoros-web-layout", isDirectory: true)
+    let root = isolatedWebRoot("layout")
     let layout = ProductLayout(canonicalRoot: root)
     XCTAssertEqual(layout.canonicalRoot.path, root.standardizedFileURL.path)
     XCTAssertEqual(layout.configurationURL.path, root.appendingPathComponent("config.json").path)
@@ -135,12 +135,10 @@ final class WebBackendTests: XCTestCase {
     }
   }
 
-  func testRouterRequiresExactHostOriginAndSingleUseSession() throws {
-    let root = URL(fileURLWithPath: "/tmp/mikrokhoros-web-router", isDirectory: true)
-    let sessions = WebSessionStore()
+  func testRouterRequiresExactHostOriginAndServesDirectAPIWithoutCredential() throws {
+    let root = isolatedWebRoot("router")
     let router = KhorosWebRouter(
-      projection: WorldProjectionService(layout: ProductLayout(canonicalRoot: root)),
-      sessions: sessions
+      projection: WorldProjectionService(layout: ProductLayout(canonicalRoot: root))
     )
     router.setEndpoint(port: 43127)
 
@@ -180,32 +178,7 @@ final class WebBackendTests: XCTestCase {
       XCTAssertEqual(response.body, Data(#"{"error":"request_rejected"}"#.utf8), label)
     }
 
-    let token = sessions.installBootstrapToken()
-    let body = try JSONSerialization.data(withJSONObject: ["token": token])
-
-    let duplicateTokenBodies = [
-      Data("{\"token\":\"\(token)\",\"token\":\"\(token)\"}".utf8),
-      Data("{\"token\":\"\(token)\",\"to\\u006ben\":\"\(token)\"}".utf8),
-    ]
-    for duplicateBody in duplicateTokenBodies {
-      let rejected = router.route(
-        KhorosWebRequest(
-          method: "POST",
-          uri: "/api/v1/session",
-          headers: [
-            "host": ["127.0.0.1:43127"],
-            "origin": ["http://127.0.0.1:43127"],
-            "content-type": ["application/json"],
-          ],
-          body: duplicateBody
-        )
-      )
-      XCTAssertEqual(rejected.statusCode, 401)
-      XCTAssertEqual(rejected.body, Data(#"{"error":"request_rejected"}"#.utf8))
-      XCTAssertNil(rejected.body.range(of: Data(token.utf8)))
-    }
-
-    let session = router.route(
+    let unsupportedRoute = router.route(
       KhorosWebRequest(
         method: "POST",
         uri: "/api/v1/session",
@@ -214,69 +187,22 @@ final class WebBackendTests: XCTestCase {
           "origin": ["http://127.0.0.1:43127"],
           "content-type": ["application/json"],
         ],
-        body: body
+        body: Data(#"{"token":"ignored"}"#.utf8)
       )
     )
-    XCTAssertEqual(session.statusCode, 200)
-    let cookie = try XCTUnwrap(session.headers["set-cookie"])
-    XCTAssertTrue(cookie.hasPrefix("khoros_session_43127="))
-    let cookieValue = try XCTUnwrap(
-      cookie.split(separator: ";", maxSplits: 1).first?
-        .split(separator: "=", maxSplits: 1).last
-    )
-    XCTAssertEqual(cookieValue.count, 64)
+    XCTAssertEqual(unsupportedRoute.statusCode, 404)
+    XCTAssertEqual(unsupportedRoute.body, Data(#"{"error":"request_rejected"}"#.utf8))
+    XCTAssertNil(unsupportedRoute.headers["set-cookie"])
 
-    let reused = router.route(
-      KhorosWebRequest(
-        method: "POST",
-        uri: "/api/v1/session",
-        headers: [
-          "host": ["127.0.0.1:43127"],
-          "origin": ["http://127.0.0.1:43127"],
-          "content-type": ["application/json"],
-        ],
-        body: body
-      )
-    )
-    XCTAssertEqual(reused.statusCode, 401)
-
-    let unauthenticated = router.route(
+    let directAPI = router.route(
       KhorosWebRequest(
         method: "GET",
         uri: "/api/v1/world",
         headers: ["host": ["127.0.0.1:43127"]]
       )
     )
-    XCTAssertEqual(unauthenticated.statusCode, 401)
-
-    let withUnrelatedCookies = router.route(
-      KhorosWebRequest(
-        method: "GET",
-        uri: "/api/v1/world",
-        headers: [
-          "host": ["127.0.0.1:43127"],
-          "cookie": [
-            "before=one; \(sessionCookieHeader(port: 43127, value: String(cookieValue))); after=two"
-          ],
-        ]
-      )
-    )
-    XCTAssertNotEqual(withUnrelatedCookies.statusCode, 401)
-
-    let duplicateSessionCookie = router.route(
-      KhorosWebRequest(
-        method: "GET",
-        uri: "/api/v1/world",
-        headers: [
-          "host": ["127.0.0.1:43127"],
-          "cookie": [
-            "\(sessionCookieHeader(port: 43127, value: String(cookieValue))); "
-              + sessionCookieHeader(port: 43127, value: String(cookieValue))
-          ],
-        ]
-      )
-    )
-    XCTAssertEqual(duplicateSessionCookie.statusCode, 401)
+    XCTAssertEqual(directAPI.statusCode, 200)
+    XCTAssertNil(directAPI.headers["set-cookie"])
 
     let wrongOrigin = router.route(
       KhorosWebRequest(
@@ -285,34 +211,177 @@ final class WebBackendTests: XCTestCase {
         headers: [
           "host": ["127.0.0.1:43127"],
           "origin": ["http://127.0.0.1:43128"],
-          "cookie": [sessionCookieHeader(port: 43127, value: String(cookieValue))],
         ]
       )
     )
     XCTAssertEqual(wrongOrigin.statusCode, 400)
+    XCTAssertEqual(wrongOrigin.body, Data(#"{"error":"request_rejected"}"#.utf8))
+
+    let wrongHost = router.route(
+      KhorosWebRequest(
+        method: "GET",
+        uri: "/api/v1/world",
+        headers: [
+          "host": ["localhost:43127"],
+          "origin": ["http://127.0.0.1:43127"],
+        ]
+      )
+    )
+    XCTAssertEqual(wrongHost.statusCode, 400)
+    XCTAssertEqual(wrongHost.body, Data(#"{"error":"request_rejected"}"#.utf8))
   }
 
-  func testSessionCookiesAreIsolatedAcrossConcurrentLoopbackPorts() throws {
-    let firstRoot = temporaryProductRoot("cookie-port-first")
-    let secondRoot = temporaryProductRoot("cookie-port-second")
+  func testSessionEndpointIsUnsupportedAndNeverSetsCookie() throws {
+    let root = temporaryProductRoot("unsupported-session-route")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let port = 43_129
+    let fixture = try directFixture(root: root, port: port)
+    let request = KhorosWebRequest(
+      method: "POST",
+      uri: "/api/v1/session",
+      headers: [
+        "host": ["127.0.0.1:\(port)"],
+        "origin": ["http://127.0.0.1:\(port)"],
+        "content-type": ["application/json"],
+      ],
+      body: Data(#"{"token":"ignored"}"#.utf8)
+    )
+
+    let response = fixture.router.route(request)
+    XCTAssertEqual(response.statusCode, 404)
+    XCTAssertEqual(response.body, Data(#"{"error":"request_rejected"}"#.utf8))
+    XCTAssertNil(response.headers["set-cookie"])
+
+    let direct = fixture.router.route(
+      KhorosWebRequest(
+        method: "GET",
+        uri: "/api/v1/world",
+        headers: ["host": ["127.0.0.1:\(port)"]]
+      )
+    )
+    XCTAssertEqual(direct.statusCode, 200)
+  }
+
+  func testDirectAPIRoutesNeverSetCookies() throws {
+    let root = temporaryProductRoot("direct-api")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let port = 43_130
+    let fixture = try directFixture(root: root, port: port)
+    for path in [
+      "/api/v1/agents", "/api/v1/inventory", "/api/v1/templates",
+      "/api/v1/settings", "/api/v1/world",
+    ] {
+      let response = fixture.router.route(
+        KhorosWebRequest(
+          method: "GET",
+          uri: path,
+          headers: ["host": ["127.0.0.1:\(port)"]]
+        )
+      )
+      XCTAssertEqual(response.statusCode, 200, path)
+      XCTAssertNil(response.headers["set-cookie"], path)
+    }
+    let packageResponse = fixture.router.route(
+      KhorosWebRequest(
+        method: "GET",
+        uri: "/api/v1/packages",
+        headers: ["host": ["127.0.0.1:\(port)"]]
+      )
+    )
+    XCTAssertEqual(packageResponse.statusCode, 404)
+    XCTAssertNil(packageResponse.headers["set-cookie"])
+  }
+
+  func testDirectOperationalFailureHasStableRequestEnvelope() throws {
+    let root = temporaryProductRoot("request-error")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let port = 43_130
+    let fixture = try directFixture(root: root, port: port)
+    let response = fixture.router.route(
+      KhorosWebRequest(
+        method: "GET",
+        uri: "/api/v1/web/capabilities",
+        headers: ["host": ["127.0.0.1:\(port)"]]
+      )
+    )
+
+    XCTAssertEqual(response.statusCode, 503)
+    let requestID = try XCTUnwrap(response.headers["x-mikrokhoros-request-id"])
+    XCTAssertEqual(requestID.count, 24)
+    XCTAssertTrue(requestID.allSatisfy(\.isHexDigit))
+    let json = try XCTUnwrap(
+      JSONSerialization.jsonObject(with: response.body) as? [String: String]
+    )
+    XCTAssertEqual(json["error"], "capability_unavailable")
+    XCTAssertEqual(json["request_id"], requestID)
+  }
+
+  func testDirectProjectionLockTimeoutUsesProductBusyEnvelope() throws {
+    let root = temporaryProductRoot("request-busy")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let port = 43_131
+    let fixture = try directFixture(root: root, port: port)
+    let retainedLock = try ProductStateLock(root: root)
+    defer { withExtendedLifetime(retainedLock) {} }
+
+    let response = fixture.router.route(
+      KhorosWebRequest(
+        method: "GET",
+        uri: "/api/v1/agents",
+        headers: ["host": ["127.0.0.1:\(port)"]]
+      )
+    )
+
+    XCTAssertEqual(response.statusCode, 503)
+    let requestID = try XCTUnwrap(response.headers["x-mikrokhoros-request-id"])
+    let json = try XCTUnwrap(
+      JSONSerialization.jsonObject(with: response.body) as? [String: String]
+    )
+    XCTAssertEqual(json["error"], "product_busy")
+    XCTAssertEqual(json["request_id"], requestID)
+  }
+
+  func testDirectSettingsLockTimeoutUsesProductBusyEnvelope() throws {
+    let root = temporaryProductRoot("settings-request-busy")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let port = 43_132
+    let fixture = try directFixture(root: root, port: port)
+    let retainedLock = try ProductStateLock(root: root)
+    defer { withExtendedLifetime(retainedLock) {} }
+
+    let response = fixture.router.route(
+      KhorosWebRequest(
+        method: "GET",
+        uri: "/api/v1/settings",
+        headers: ["host": ["127.0.0.1:\(port)"]]
+      )
+    )
+
+    XCTAssertEqual(response.statusCode, 503)
+    let requestID = try XCTUnwrap(response.headers["x-mikrokhoros-request-id"])
+    let json = try XCTUnwrap(
+      JSONSerialization.jsonObject(with: response.body) as? [String: String]
+    )
+    XCTAssertEqual(json["error"], "product_busy")
+    XCTAssertEqual(json["request_id"], requestID)
+  }
+
+  func testDirectAPIAuthorityRemainsExactAcrossLoopbackPorts() throws {
+    let firstRoot = temporaryProductRoot("authority-port-first")
+    let secondRoot = temporaryProductRoot("authority-port-second")
     defer {
       try? FileManager.default.removeItem(at: firstRoot)
       try? FileManager.default.removeItem(at: secondRoot)
     }
     let firstPort = 43141
     let secondPort = 43142
-    let first = try authenticatedFixture(root: firstRoot, port: firstPort)
-    let second = try authenticatedFixture(root: secondRoot, port: secondPort)
-    let combined = [
-      sessionCookieHeader(port: firstPort, value: first.cookie),
-      sessionCookieHeader(port: secondPort, value: second.cookie),
-    ].joined(separator: "; ")
-
+    let first = try directFixture(root: firstRoot, port: firstPort)
+    let second = try directFixture(root: secondRoot, port: secondPort)
     let firstResponse = first.router.route(
       KhorosWebRequest(
         method: "GET",
         uri: "/api/v1/world",
-        headers: ["host": ["127.0.0.1:\(firstPort)"], "cookie": [combined]]
+        headers: ["host": ["127.0.0.1:\(firstPort)"]]
       )
     )
     XCTAssertEqual(firstResponse.statusCode, 200)
@@ -321,61 +390,44 @@ final class WebBackendTests: XCTestCase {
       KhorosWebRequest(
         method: "GET",
         uri: "/api/v1/world",
-        headers: ["host": ["127.0.0.1:\(secondPort)"], "cookie": [combined]]
+        headers: ["host": ["127.0.0.1:\(secondPort)"]]
       )
     )
     XCTAssertEqual(secondResponse.statusCode, 200)
 
-    let wrongPortOnly = first.router.route(
+    let wrongPort = first.router.route(
       KhorosWebRequest(
         method: "GET",
         uri: "/api/v1/world",
-        headers: [
-          "host": ["127.0.0.1:\(firstPort)"],
-          "cookie": [sessionCookieHeader(port: secondPort, value: second.cookie)],
-        ]
+        headers: ["host": ["127.0.0.1:\(secondPort)"]]
       )
     )
-    XCTAssertEqual(wrongPortOnly.statusCode, 401)
+    XCTAssertEqual(wrongPort.statusCode, 400)
+    XCTAssertEqual(wrongPort.body, Data(#"{"error":"request_rejected"}"#.utf8))
 
-    let legacyFixedName = first.router.route(
+    let wrongOrigin = first.router.route(
       KhorosWebRequest(
         method: "GET",
         uri: "/api/v1/world",
         headers: [
           "host": ["127.0.0.1:\(firstPort)"],
-          "cookie": ["khoros_session=\(first.cookie)"],
+          "origin": ["http://127.0.0.1:\(secondPort)"],
         ]
       )
     )
-    XCTAssertEqual(legacyFixedName.statusCode, 401)
-
-    let duplicateExpected = first.router.route(
-      KhorosWebRequest(
-        method: "GET",
-        uri: "/api/v1/world",
-        headers: [
-          "host": ["127.0.0.1:\(firstPort)"],
-          "cookie": [
-            "\(sessionCookieHeader(port: firstPort, value: first.cookie)); "
-              + sessionCookieHeader(port: firstPort, value: first.cookie)
-          ],
-        ]
-      )
-    )
-    XCTAssertEqual(duplicateExpected.statusCode, 401)
+    XCTAssertEqual(wrongOrigin.statusCode, 400)
+    XCTAssertEqual(wrongOrigin.body, Data(#"{"error":"request_rejected"}"#.utf8))
   }
 
-  func testAuthenticatedWorldCreationReturnsExactIdentityAndLoadsProjection() throws {
+  func testDirectWorldCreationReturnsExactIdentityAndLoadsProjection() throws {
     let root = temporaryProductRoot("world-create")
     defer { try? FileManager.default.removeItem(at: root) }
     let port = 43131
-    let fixture = try authenticatedFixture(root: root, port: port)
+    let fixture = try directFixture(root: root, port: port)
     let name = "Browser-created world"
     let response = fixture.router.route(
       worldCreationRequest(
         port: port,
-        cookie: fixture.cookie,
         body: Data(#"{"name":"Browser-created world"}"#.utf8)
       )
     )
@@ -413,10 +465,7 @@ final class WebBackendTests: XCTestCase {
       KhorosWebRequest(
         method: "GET",
         uri: "/api/v1/world?world=\(id)",
-        headers: [
-          "host": ["127.0.0.1:\(port)"],
-          "cookie": [sessionCookieHeader(port: port, value: fixture.cookie)],
-        ]
+        headers: ["host": ["127.0.0.1:\(port)"]]
       )
     )
     XCTAssertEqual(projectionResponse.statusCode, 200)
@@ -430,10 +479,10 @@ final class WebBackendTests: XCTestCase {
     let root = temporaryProductRoot("world-create-rejections")
     defer { try? FileManager.default.removeItem(at: root) }
     let port = 43132
-    let fixture = try authenticatedFixture(root: root, port: port)
+    let fixture = try directFixture(root: root, port: port)
     let validBody = Data(#"{"name":"Baseline world"}"#.utf8)
     let baseline = fixture.router.route(
-      worldCreationRequest(port: port, cookie: fixture.cookie, body: validBody)
+      worldCreationRequest(port: port, body: validBody)
     )
     XCTAssertEqual(baseline.statusCode, 201)
     let before = try fileSnapshot(at: root)
@@ -441,7 +490,6 @@ final class WebBackendTests: XCTestCase {
     let baseHeaders = [
       "host": ["127.0.0.1:\(port)"],
       "origin": ["http://127.0.0.1:\(port)"],
-      "cookie": [sessionCookieHeader(port: port, value: fixture.cookie)],
       "content-type": ["application/json"],
     ]
     func validRequest(
@@ -462,27 +510,6 @@ final class WebBackendTests: XCTestCase {
     headers = baseHeaders
     headers["origin"] = ["http://127.0.0.1:\(port)", "http://127.0.0.1:\(port)"]
     cases.append(("duplicate origin", validRequest(headers: headers), 400))
-
-    headers = baseHeaders
-    headers.removeValue(forKey: "cookie")
-    cases.append(("missing session", validRequest(headers: headers), 401))
-    headers = baseHeaders
-    headers["cookie"] = [
-      "\(sessionCookieHeader(port: port, value: fixture.cookie)); "
-        + sessionCookieHeader(port: port, value: fixture.cookie)
-    ]
-    cases.append(("duplicate session", validRequest(headers: headers), 401))
-    headers = baseHeaders
-    headers["cookie"] = [
-      sessionCookieHeader(port: port, value: fixture.cookie),
-      sessionCookieHeader(port: port, value: fixture.cookie),
-    ]
-    cases.append(("duplicate session header", validRequest(headers: headers), 401))
-    headers = baseHeaders
-    headers["cookie"] = [
-      sessionCookieHeader(port: port, value: String(repeating: "0", count: 64))
-    ]
-    cases.append(("wrong session", validRequest(headers: headers), 401))
 
     cases.append(("query", validRequest(uri: "/api/v1/worlds?unexpected=1"), 400))
 
@@ -536,19 +563,19 @@ final class WebBackendTests: XCTestCase {
 
     cases.append(
       (
-        "authenticated GET",
+        "direct GET",
         KhorosWebRequest(method: "GET", uri: "/api/v1/worlds", headers: baseHeaders),
         405
       ))
     cases.append(
       (
-        "authenticated HEAD",
+        "direct HEAD",
         KhorosWebRequest(method: "HEAD", uri: "/api/v1/worlds", headers: baseHeaders),
         405
       ))
     cases.append(
       (
-        "authenticated other method",
+        "direct other method",
         KhorosWebRequest(method: "PUT", uri: "/api/v1/worlds", headers: baseHeaders),
         405
       ))
@@ -571,11 +598,10 @@ final class WebBackendTests: XCTestCase {
     let root = temporaryProductRoot("world-agent-presence")
     defer { try? FileManager.default.removeItem(at: root) }
     let port = 43134
-    let fixture = try authenticatedFixture(root: root, port: port)
+    let fixture = try directFixture(root: root, port: port)
     let worldResponse = fixture.router.route(
       worldCreationRequest(
         port: port,
-        cookie: fixture.cookie,
         body: Data(#"{"name":"Agent world"}"#.utf8)
       )
     )
@@ -595,7 +621,7 @@ final class WebBackendTests: XCTestCase {
     try agents.save()
 
     let options = fixture.router.route(
-      worldAgentOptionsRequest(port: port, cookie: fixture.cookie, worldID: worldID)
+      worldAgentOptionsRequest(port: port, worldID: worldID)
     )
     XCTAssertEqual(options.statusCode, 200)
     XCTAssertEqual(options.headers["content-type"], "application/json")
@@ -613,7 +639,6 @@ final class WebBackendTests: XCTestCase {
     let addResponse = fixture.router.route(
       worldAgentAdditionRequest(
         port: port,
-        cookie: fixture.cookie,
         worldID: worldID,
         agentID: candidate.id,
         x: 4,
@@ -646,7 +671,6 @@ final class WebBackendTests: XCTestCase {
     let oneKiBResponse = fixture.router.route(
       worldAgentAdditionRequest(
         port: port,
-        cookie: fixture.cookie,
         worldID: worldID,
         agentID: paddedCandidate.id,
         body: padded
@@ -666,11 +690,10 @@ final class WebBackendTests: XCTestCase {
     let root = temporaryProductRoot("web-projections")
     defer { try? FileManager.default.removeItem(at: root) }
     let port = 43172
-    let fixture = try authenticatedFixture(root: root, port: port)
+    let fixture = try directFixture(root: root, port: port)
     let createdResponse = fixture.router.route(
       worldCreationRequest(
         port: port,
-        cookie: fixture.cookie,
         body: Data(#"{"name":"Projection world"}"#.utf8)
       )
     )
@@ -704,7 +727,6 @@ final class WebBackendTests: XCTestCase {
     let addedResponse = fixture.router.route(
       worldAgentAdditionRequest(
         port: port,
-        cookie: fixture.cookie,
         worldID: worldID,
         agentID: source.id,
         x: 2,
@@ -719,7 +741,11 @@ final class WebBackendTests: XCTestCase {
       limits: configuration.runtime,
       runtimeRegistry: .installedCLI()
     )
-    _ = try inventory.install(data: FirstPartyPackageCatalog.data(named: "printer"))
+    XCTAssertTrue(
+      inventory.allInventoryObjects().contains {
+        $0.packageID == FirstPartyPackageID.printer
+      }
+    )
     let customInstall = try inventory.install(
       data: JSONEncoder().encode(try nativeManagementProjectionFixtureManifest())
     )
@@ -728,12 +754,12 @@ final class WebBackendTests: XCTestCase {
       id: customSource.id,
       setting: ["endpoint": .string("https://PROJECTION_CONFIGURED_VALUE.invalid")]
     )
+    let grantedSource = try inventory.grant(id: configuredSource.id, capabilities: [.network])
     let forkedSource = try inventory.fork(
       id: configuredSource.id,
       worldID: worldID,
       name: "Projection fork"
     )
-    _ = try inventory.grant(id: configuredSource.id, capabilities: [.network])
 
     let messageRuntime = try WorldRuntime(
       document: try WorldStore.load(
@@ -769,7 +795,6 @@ final class WebBackendTests: XCTestCase {
           headers: [
             "host": ["127.0.0.1:\(port)"],
             "origin": ["http://127.0.0.1:\(port)"],
-            "cookie": [self.sessionCookieHeader(port: port, value: fixture.cookie)],
           ]
         )
       )
@@ -782,7 +807,6 @@ final class WebBackendTests: XCTestCase {
           headers: [
             "host": ["127.0.0.1:\(port)"],
             "origin": ["http://127.0.0.1:\(port)"],
-            "cookie": [self.sessionCookieHeader(port: port, value: fixture.cookie)],
           ]
         )
       )
@@ -810,13 +834,31 @@ final class WebBackendTests: XCTestCase {
       Set(presence.lifecycle.map(\.role)),
       ["backpack", "wallet", "eye", "scratchpad", "messenger", "calculator"]
     )
+    XCTAssertNil(agent.profileValues)
+    let listJSON = String(decoding: agentResponse.body, as: UTF8.self)
+    for field in [
+      "profileValues", "private-projection-model", "profiles.example.invalid",
+      "PROJECTION_PRIVATE_CREDENTIAL",
+    ] {
+      XCTAssertFalse(listJSON.contains(field))
+    }
+    let profileResponse = endpoint("/api/v1/agents?profile=\(source.id)")
+    XCTAssertEqual(profileResponse.statusCode, 200)
+    let editor = try projectionDecoder.decode(
+      NativeAgentProfileEditor.self, from: profileResponse.body)
+    XCTAssertEqual(editor.agentID, source.id)
+    XCTAssertEqual(editor.profileValues?["model"], "private-projection-model")
+    XCTAssertEqual(editor.profileValues?["endpoint"], "https://profiles.example.invalid/v1")
+    XCTAssertNil(editor.profileValues?["credential-env"])
     XCTAssertFalse(
-      String(decoding: agentResponse.body, as: UTF8.self).contains("private-projection-model"))
-    XCTAssertFalse(
-      String(decoding: agentResponse.body, as: UTF8.self).contains("profiles.example.invalid"))
-    XCTAssertFalse(
-      String(decoding: agentResponse.body, as: UTF8.self).contains("PROJECTION_PRIVATE_CREDENTIAL")
-    )
+      String(decoding: profileResponse.body, as: UTF8.self).contains(
+        "PROJECTION_PRIVATE_CREDENTIAL"))
+    XCTAssertEqual(endpoint("/api/v1/agents?profile=short").statusCode, 400)
+    XCTAssertEqual(endpoint("/api/v1/agents?profile=\(source.id)&offset=0").statusCode, 400)
+    XCTAssertEqual(
+      endpoint("/api/v1/agents?profile=\(source.id)&profile=\(source.id)").statusCode, 400)
+    XCTAssertEqual(
+      endpoint("/api/v1/agents?profile=" + String(repeating: "0", count: 32)).statusCode, 404)
     XCTAssertFalse(
       String(decoding: agentResponse.body, as: UTF8.self).contains(
         "PROJECTION_PRIVATE_NOTIFICATION_BODY"
@@ -855,6 +897,7 @@ final class WebBackendTests: XCTestCase {
     )
     XCTAssertEqual(backpackPage.state, .available)
     XCTAssertEqual(backpackPage.object?.id, backpackID)
+    XCTAssertEqual(backpackPage.object?.name, "Backpack")
     XCTAssertNil(backpackPage.object?.coordinate)
     XCTAssertEqual(backpackPage.object?.canMove, false)
     XCTAssertEqual(backpackPage.object?.path, "agent:\(source.id):attachment:backpack")
@@ -874,6 +917,7 @@ final class WebBackendTests: XCTestCase {
     )
     XCTAssertEqual(walletPage.state, .available)
     XCTAssertEqual(walletPage.object?.id, walletID)
+    XCTAssertEqual(walletPage.object?.name, "Wallet")
     XCTAssertEqual(walletPage.object?.coordinate, WorldCoordinateSnapshot(x: 4, y: 0))
     let walletPath = try XCTUnwrap(walletPage.object?.path)
     XCTAssertEqual(
@@ -881,6 +925,59 @@ final class WebBackendTests: XCTestCase {
       "agent:\(source.id):attachment:backpack/4,0#\(backpackID)"
     )
     XCTAssertNotNil(walletPage.interface)
+
+    let messengerID = try XCTUnwrap(
+      presence.lifecycle.first(where: { $0.role == "messenger" })?.id
+    )
+    let messengerResponse = endpoint(
+      "/api/v1/object?world=\(worldID)&object=\(messengerID)"
+    )
+    XCTAssertEqual(messengerResponse.statusCode, 200)
+    let messengerPage = try projectionDecoder.decode(
+      WorldObjectPageSnapshot.self,
+      from: messengerResponse.body
+    )
+    XCTAssertEqual(messengerPage.object?.name, "Messenger")
+    XCTAssertEqual(messengerPage.object?.type, "messager.object")
+    XCTAssertNotNil(messengerPage.interface)
+
+    // The World aggregate exposes one bounded exact-object index in addition
+    // to selected-cell occupancy and World Using roots. Held objects, the
+    // fixed Backpack attachment, and nested equipment all remain addressable
+    // by their exact IDs without pretending that Inventory contains one row
+    // per concrete instance.
+    let worldResponse = endpoint("/api/v1/world?world=\(worldID)")
+    XCTAssertEqual(worldResponse.statusCode, 200)
+    let worldPage = try projectionDecoder.decode(
+      WorldPageSnapshot.self,
+      from: worldResponse.body
+    )
+    XCTAssertEqual(
+      worldPage.concreteObjectCount,
+      messageRuntime.harness.objects.count - 1
+    )
+    let exactObjectIDs = Set(worldPage.objectIndex.map(\.id))
+    XCTAssertTrue(exactObjectIDs.contains(heldID))
+    XCTAssertTrue(exactObjectIDs.contains(backpackID))
+    XCTAssertTrue(exactObjectIDs.contains(walletID))
+    XCTAssertTrue(exactObjectIDs.contains(deployedManagementObjectID))
+    let indexedBackpack = try XCTUnwrap(
+      worldPage.objectIndex.first(where: { $0.id == backpackID })
+    )
+    XCTAssertFalse(indexedBackpack.canMove)
+    XCTAssertTrue(indexedBackpack.fixedAttachment)
+    XCTAssertEqual(indexedBackpack.attachmentRole, "backpack")
+    XCTAssertFalse(indexedBackpack.canDrop)
+    XCTAssertFalse(indexedBackpack.canDelete)
+    XCTAssertTrue(indexedBackpack.pinEligible)
+    XCTAssertEqual(indexedBackpack.locationKind, "attachment")
+    let deployedIndexEntry = try XCTUnwrap(
+      worldPage.objectIndex.first(where: { $0.id == deployedManagementObjectID })
+    )
+    XCTAssertEqual(deployedIndexEntry.sourceID, forkedSource.id)
+    XCTAssertEqual(deployedIndexEntry.definitionID, configuredSource.packageID)
+    XCTAssertEqual(deployedIndexEntry.definitionNodeKey, "root")
+    XCTAssertFalse(try XCTUnwrap(deployedIndexEntry.materializationOperationID).isEmpty)
 
     let heldJSON = String(decoding: heldResponse.body, as: UTF8.self)
     let backpackJSON = String(decoding: backpackResponse.body, as: UTF8.self)
@@ -895,6 +992,13 @@ final class WebBackendTests: XCTestCase {
       XCTAssertFalse(heldJSON.contains(privateValue))
       XCTAssertFalse(backpackJSON.contains(privateValue))
       XCTAssertFalse(walletJSON.contains(privateValue))
+    }
+    let messengerJSON = String(decoding: messengerResponse.body, as: UTF8.self)
+    for humanObjectJSON in [heldJSON, backpackJSON, walletJSON, messengerJSON] {
+      XCTAssertFalse(humanObjectJSON.contains("\"package_id\""))
+      XCTAssertFalse(humanObjectJSON.contains("\"package_version\""))
+      XCTAssertTrue(humanObjectJSON.contains("\"definition_id\""))
+      XCTAssertTrue(humanObjectJSON.contains("\"inventory_object_id\""))
     }
 
     // A world copy with a deliberately rich declared interface is projected
@@ -921,23 +1025,21 @@ final class WebBackendTests: XCTestCase {
     )
     let managedInterface = try XCTUnwrap(managedTop["interface"] as? [String: Any])
     let management = try XCTUnwrap(managedInterface["object"] as? [String: Any])
-    let managedFields = try XCTUnwrap(management["fields"] as? [[String: Any]])
-    let workspace = try XCTUnwrap(
-      managedFields.first(where: { $0["id"] as? String == "workspace" }))
-    XCTAssertNil(workspace["defaultValue"])
+    // World objects expose the Human Using surface only. Inventory Config
+    // fields stay on the source and must not leak into this world contract.
+    XCTAssertNil(management["fields"])
     let managedAction = try XCTUnwrap(
       (management["actions"] as? [[String: Any]])?.first
     )
     XCTAssertNil(managedAction["action"])
     XCTAssertEqual((managedAction["inputChoices"] as? [String: [String]])?["mode"]?.count, 64)
-    XCTAssertEqual((workspace["choices"] as? [String])?.count, 0)
-    let mode = try XCTUnwrap(managedFields.first(where: { $0["id"] as? String == "mode" }))
-    XCTAssertEqual((mode["choices"] as? [String])?.count, 64)
-    let managedReports = try XCTUnwrap(management["reports"] as? [[String: Any]])
-    let managedReport = try XCTUnwrap(managedReports.first)
-    XCTAssertEqual((managedReport["maximumTitleCharacters"] as? NSNumber)?.intValue, 8_192)
-    XCTAssertEqual((managedReport["maximumBodyCharacters"] as? NSNumber)?.intValue, 1_048_576)
-    XCTAssertEqual((managedReport["maximumPayloadBytes"] as? NSNumber)?.intValue, 1_048_576)
+    let managedViews = try XCTUnwrap(management["views"] as? [[String: Any]])
+    XCTAssertFalse(managedViews.isEmpty)
+    let managedNotifications = try XCTUnwrap(management["notifications"] as? [[String: Any]])
+    let managedNotification = try XCTUnwrap(managedNotifications.first)
+    XCTAssertEqual((managedNotification["maximumTitleCharacters"] as? NSNumber)?.intValue, 8_192)
+    XCTAssertEqual((managedNotification["maximumBodyCharacters"] as? NSNumber)?.intValue, 1_048_576)
+    XCTAssertEqual((managedNotification["maximumPayloadBytes"] as? NSNumber)?.intValue, 1_048_576)
     let inactiveAgent = try XCTUnwrap(agentSnapshot.agents.first(where: { $0.id == inactive.id }))
     XCTAssertNil(inactiveAgent.activePresence)
     XCTAssertEqual(inactiveAgent.notifications, .none)
@@ -948,11 +1050,10 @@ final class WebBackendTests: XCTestCase {
       NativeInventorySnapshot.self,
       from: inventoryResponse.body
     )
-    XCTAssertEqual(inventorySnapshot.counts.sources, 3)
-    let inventorySource = try XCTUnwrap(
-      inventorySnapshot.sources.first(where: { $0.packageID == FirstPartyPackageID.printer })
+    XCTAssertEqual(
+      inventorySnapshot.counts.sources,
+      FirstPartyPackageID.all.count + 2
     )
-    XCTAssertEqual(inventorySource.packageID, FirstPartyPackageID.printer)
     let typedSource = try XCTUnwrap(
       inventorySnapshot.sources.first(where: { $0.id == configuredSource.id })
     )
@@ -962,7 +1063,7 @@ final class WebBackendTests: XCTestCase {
     )
     let forkProvenance = try XCTUnwrap(forkedProjection.forkProvenance)
     XCTAssertEqual(forkProvenance.parentSourceID, configuredSource.id)
-    XCTAssertEqual(forkProvenance.parentRevision, configuredSource.revision)
+    XCTAssertEqual(forkProvenance.parentRevision, grantedSource.revision)
     XCTAssertLessThanOrEqual(
       abs(
         forkProvenance.forkedAt.timeIntervalSince1970
@@ -984,7 +1085,15 @@ final class WebBackendTests: XCTestCase {
     let privatePathField = try XCTUnwrap(
       typedSource.management.fields.first(where: { $0.id == "workspace" })
     )
-    XCTAssertNil(privatePathField.defaultValue)
+    XCTAssertEqual(privatePathField.defaultValue, .string("/private/management-workspace"))
+    XCTAssertEqual(
+      privatePathField.currentValue,
+      .string("/private/management-workspace")
+    )
+    XCTAssertEqual(
+      privatePathField.effectiveValue,
+      .string("/private/management-workspace")
+    )
     let action = try XCTUnwrap(typedSource.management.actions.first)
     XCTAssertEqual(action.id, "refresh")
     XCTAssertEqual(action.parameters, ["endpoint", "mode", "enabled", "workspace"])
@@ -998,7 +1107,7 @@ final class WebBackendTests: XCTestCase {
       ])
     XCTAssertEqual(action.inputDefaults["endpoint"], .string("https://example.invalid/run"))
     XCTAssertEqual(action.inputDefaults["enabled"], .bool(true))
-    XCTAssertNil(action.inputDefaults["workspace"])
+    XCTAssertEqual(action.inputDefaults["workspace"], .string("/private/management-workspace"))
     XCTAssertEqual(action.inputChoices["mode"]?.count, 64)
     XCTAssertTrue(action.mutating)
     XCTAssertEqual(action.requiredCapabilityIDs, [ObjectCapability.network.rawValue])
@@ -1009,41 +1118,20 @@ final class WebBackendTests: XCTestCase {
     XCTAssertEqual(view.source, "state")
     XCTAssertEqual(view.scope, "both")
     XCTAssertEqual(view.result, ["ready": "boolean"])
-    let report = try XCTUnwrap(typedSource.management.reports.first)
-    XCTAssertEqual(report.type, "run-status")
-    XCTAssertEqual(report.summary, "A bounded refresh report.")
-    XCTAssertEqual(report.maximumTitleCharacters, 8_192)
-    XCTAssertEqual(report.maximumBodyCharacters, 1_048_576)
-    XCTAssertEqual(report.maximumPayloadBytes, 1_048_576)
-    XCTAssertEqual(report.payload, ["ready": "boolean"])
+    let notification = try XCTUnwrap(typedSource.management.notifications.first)
+    XCTAssertEqual(notification.type, "run-status")
+    XCTAssertEqual(notification.summary, "A bounded refresh report.")
+    XCTAssertEqual(notification.maximumTitleCharacters, 8_192)
+    XCTAssertEqual(notification.maximumBodyCharacters, 1_048_576)
+    XCTAssertEqual(notification.maximumPayloadBytes, 1_048_576)
+    XCTAssertEqual(notification.payload, ["ready": "boolean"])
     let inventoryJSON = String(decoding: inventoryResponse.body, as: UTF8.self)
     XCTAssertFalse(inventoryJSON.contains("output_x\":0"))
     XCTAssertFalse(inventoryJSON.contains("output_y\":-1"))
-    XCTAssertFalse(inventoryJSON.contains("/private/management-workspace"))
-    XCTAssertFalse(inventoryJSON.contains("PROJECTION_CONFIGURED_VALUE"))
+    XCTAssertTrue(inventoryJSON.contains("PROJECTION_CONFIGURED_VALUE"))
 
     let packageResponse = endpoint("/api/v1/packages")
-    XCTAssertEqual(packageResponse.statusCode, 200)
-    let packageSnapshot = try projectionDecoder.decode(
-      NativePackagesSnapshot.self,
-      from: packageResponse.body
-    )
-    XCTAssertTrue(
-      packageSnapshot.packages.contains(where: { $0.id == FirstPartyPackageID.printer }))
-    XCTAssertEqual(packageSnapshot.retainedPackages.count, 2)
-    let retainedPrinter = try XCTUnwrap(
-      packageSnapshot.retainedPackages.first(where: { $0.id == FirstPartyPackageID.printer })
-    )
-    XCTAssertEqual(retainedPrinter.sourceCount, 1)
-    XCTAssertEqual(retainedPrinter.retainedSourceCount, 1)
-    let retainedManaged = try XCTUnwrap(
-      packageSnapshot.retainedPackages.first(where: { $0.id == "example.web-management" })
-    )
-    XCTAssertEqual(retainedManaged.sourceCount, 2)
-    XCTAssertEqual(retainedManaged.retainedSourceCount, 2)
-    XCTAssertEqual(retainedManaged.management.fieldCount, 4)
-    XCTAssertEqual(retainedManaged.management.actionCount, 1)
-    XCTAssertEqual(retainedManaged.management.viewCount, 1)
+    XCTAssertEqual(packageResponse.statusCode, 404)
 
     let templateResponse = endpoint("/api/v1/templates")
     XCTAssertEqual(templateResponse.statusCode, 200)
@@ -1078,25 +1166,24 @@ final class WebBackendTests: XCTestCase {
 
     XCTAssertEqual(routed("GET", "/api/v1/agents?unexpected=value").statusCode, 400)
     XCTAssertEqual(routed("POST", "/api/v1/inventory").statusCode, 405)
-    let unauthenticated = fixture.router.route(
+    let directSettings = fixture.router.route(
       KhorosWebRequest(
         method: "GET",
         uri: "/api/v1/settings",
         headers: ["host": ["127.0.0.1:\(port)"]]
       )
     )
-    XCTAssertEqual(unauthenticated.statusCode, 401)
+    XCTAssertEqual(directSettings.statusCode, 200)
   }
 
-  func testWorldAgentPresenceRoutesRejectStrictlyForInvalidInputAndAuth() throws {
+  func testWorldAgentPresenceRoutesRejectStrictlyForInvalidInputAndAuthority() throws {
     let root = temporaryProductRoot("world-agent-presence-rejections")
     defer { try? FileManager.default.removeItem(at: root) }
     let port = 43135
-    let fixture = try authenticatedFixture(root: root, port: port)
+    let fixture = try directFixture(root: root, port: port)
     let worldResponse = fixture.router.route(
       worldCreationRequest(
         port: port,
-        cookie: fixture.cookie,
         body: Data(#"{"name":"Reject world"}"#.utf8)
       )
     )
@@ -1117,7 +1204,6 @@ final class WebBackendTests: XCTestCase {
       var headers = [
         "host": ["127.0.0.1:\(port)"],
         "origin": ["http://127.0.0.1:\(port)"],
-        "cookie": [sessionCookieHeader(port: port, value: fixture.cookie)],
         "content-type": ["application/json"],
       ]
       configure(&headers)
@@ -1147,8 +1233,7 @@ final class WebBackendTests: XCTestCase {
         KhorosWebRequest(
           method: "GET", uri: "/api/v1/world-agents",
           headers: [
-            "host": ["127.0.0.1:\(port)"],
-            "cookie": [sessionCookieHeader(port: port, value: fixture.cookie)],
+            "host": ["127.0.0.1:\(port)"]
           ]),
         400
       ),
@@ -1157,14 +1242,13 @@ final class WebBackendTests: XCTestCase {
         KhorosWebRequest(
           method: "GET", uri: "/api/v1/world-agents?unexpected=1",
           headers: [
-            "host": ["127.0.0.1:\(port)"],
-            "cookie": [sessionCookieHeader(port: port, value: fixture.cookie)],
+            "host": ["127.0.0.1:\(port)"]
           ]),
         400
       ),
       (
         "GET invalid world ID",
-        worldAgentOptionsRequest(port: port, cookie: fixture.cookie, worldID: "invalid"),
+        worldAgentOptionsRequest(port: port, worldID: "invalid"),
         400
       ),
       (
@@ -1179,7 +1263,6 @@ final class WebBackendTests: XCTestCase {
         "POST duplicate content type",
         worldAgentAdditionRequest(
           port: port,
-          cookie: fixture.cookie,
           worldID: worldID,
           agentID: candidate.id,
           headers: candidateHeaders {
@@ -1192,7 +1275,6 @@ final class WebBackendTests: XCTestCase {
         "POST missing content type",
         worldAgentAdditionRequest(
           port: port,
-          cookie: fixture.cookie,
           worldID: worldID,
           agentID: candidate.id,
           headers: candidateHeaders { $0["content-type"] = [] }
@@ -1203,7 +1285,6 @@ final class WebBackendTests: XCTestCase {
         "POST duplicate agent key",
         worldAgentAdditionRequest(
           port: port,
-          cookie: fixture.cookie,
           worldID: worldID,
           agentID: candidate.id,
           body: duplicateKeyBody
@@ -1214,7 +1295,6 @@ final class WebBackendTests: XCTestCase {
         "POST escaped duplicate key",
         worldAgentAdditionRequest(
           port: port,
-          cookie: fixture.cookie,
           worldID: worldID,
           agentID: candidate.id,
           body: escapedDuplicateKeyBody
@@ -1225,7 +1305,6 @@ final class WebBackendTests: XCTestCase {
         "POST invalid world selector",
         worldAgentAdditionRequest(
           port: port,
-          cookie: fixture.cookie,
           worldID: worldID,
           agentID: "\(String(repeating: "a", count: 31))"
         ),
@@ -1235,7 +1314,6 @@ final class WebBackendTests: XCTestCase {
         "POST invalid world selector in body",
         worldAgentAdditionRequest(
           port: port,
-          cookie: fixture.cookie,
           body: invalidWorldIDBody
         ),
         400
@@ -1244,43 +1322,14 @@ final class WebBackendTests: XCTestCase {
         "POST invalid agent selector in body",
         worldAgentAdditionRequest(
           port: port,
-          cookie: fixture.cookie,
           body: invalidAgentIDBody
         ),
         400
       ),
       (
-        "POST missing auth",
-        worldAgentAdditionRequest(
-          port: port,
-          cookie: fixture.cookie,
-          worldID: worldID,
-          agentID: candidate.id,
-          headers: candidateHeaders { $0["cookie"] = [] }
-        ),
-        401
-      ),
-      (
-        "POST duplicate session",
-        worldAgentAdditionRequest(
-          port: port,
-          cookie: fixture.cookie,
-          worldID: worldID,
-          agentID: candidate.id,
-          headers: candidateHeaders {
-            $0["cookie"] = [
-              sessionCookieHeader(port: port, value: fixture.cookie),
-              sessionCookieHeader(port: port, value: fixture.cookie),
-            ]
-          }
-        ),
-        401
-      ),
-      (
         "POST request too large",
         worldAgentAdditionRequest(
           port: port,
-          cookie: fixture.cookie,
           body: Data(repeating: 0x61, count: 1_025)
         ),
         413
@@ -1350,11 +1399,10 @@ final class WebBackendTests: XCTestCase {
     defer { try? FileManager.default.removeItem(at: root) }
     let port = 43136
     let stub = StubWorldCommandConsoleService()
-    let fixture = try authenticatedFixture(root: root, port: port, commandConsole: stub)
+    let fixture = try directFixture(root: root, port: port, commandConsole: stub)
     let createResponse = fixture.router.route(
       worldCreationRequest(
         port: port,
-        cookie: fixture.cookie,
         body: Data(#"{"name":"Command world"}"#.utf8)
       )
     )
@@ -1404,7 +1452,6 @@ final class WebBackendTests: XCTestCase {
       let completionResponse = await fixture.router.routeAsync(
         worldCommandRequest(
           port: port,
-          cookie: fixture.cookie,
           body: body,
           endpoint: "completions"
         )
@@ -1413,7 +1460,7 @@ final class WebBackendTests: XCTestCase {
       XCTAssertEqual(stub.completionRequestCount, completionBefore, label)
 
       let executeResponse = await fixture.router.routeAsync(
-        worldCommandRequest(port: port, cookie: fixture.cookie, body: body, endpoint: "execute")
+        worldCommandRequest(port: port, body: body, endpoint: "execute")
       )
       XCTAssertEqual(executeResponse.statusCode, 400, label)
       XCTAssertEqual(stub.executeRequestCount, executeBefore, label)
@@ -1423,7 +1470,6 @@ final class WebBackendTests: XCTestCase {
     let oversizedResponse = await fixture.router.routeAsync(
       worldCommandRequest(
         port: port,
-        cookie: fixture.cookie,
         body: oversizedBody,
         endpoint: "execute"
       )
@@ -1433,7 +1479,6 @@ final class WebBackendTests: XCTestCase {
     let missingOrigin = await fixture.router.routeAsync(
       worldCommandRequest(
         port: port,
-        cookie: fixture.cookie,
         body: try worldCommandBody(worldID: worldID, source: "help"),
         endpoint: "completions",
         headers: ["origin": []]
@@ -1444,7 +1489,6 @@ final class WebBackendTests: XCTestCase {
     let badContentType = await fixture.router.routeAsync(
       worldCommandRequest(
         port: port,
-        cookie: fixture.cookie,
         body: try worldCommandBody(worldID: worldID, source: "help"),
         endpoint: "completions",
         headers: ["content-type": ["text/plain"]]
@@ -1455,7 +1499,6 @@ final class WebBackendTests: XCTestCase {
     let getNotAllowed = await fixture.router.routeAsync(
       worldCommandRequest(
         port: port,
-        cookie: fixture.cookie,
         body: try worldCommandBody(worldID: worldID, source: "help"),
         endpoint: "completions",
         method: "GET"
@@ -1463,23 +1506,9 @@ final class WebBackendTests: XCTestCase {
     )
     XCTAssertEqual(getNotAllowed.statusCode, 405)
 
-    let authBefore = stub.completionRequestCount
-    let missingAuth = await fixture.router.routeAsync(
-      worldCommandRequest(
-        port: port,
-        cookie: fixture.cookie,
-        body: try worldCommandBody(worldID: worldID, source: "help"),
-        endpoint: "completions",
-        headers: ["cookie": []]
-      )
-    )
-    XCTAssertEqual(missingAuth.statusCode, 401)
-    XCTAssertEqual(stub.completionRequestCount, authBefore)
-
     let whitespaceExecute = await fixture.router.routeAsync(
       worldCommandRequest(
         port: port,
-        cookie: fixture.cookie,
         body: try worldCommandBody(worldID: worldID, source: "   "),
         endpoint: "execute"
       )
@@ -1489,7 +1518,6 @@ final class WebBackendTests: XCTestCase {
     let completionResponse = await fixture.router.routeAsync(
       worldCommandRequest(
         port: port,
-        cookie: fixture.cookie,
         body: try worldCommandBody(worldID: worldID, source: ""),
         endpoint: "completions"
       )
@@ -1499,7 +1527,6 @@ final class WebBackendTests: XCTestCase {
     let executeResponse = await fixture.router.routeAsync(
       worldCommandRequest(
         port: port,
-        cookie: fixture.cookie,
         body: try worldCommandBody(worldID: worldID, source: "help"),
         endpoint: "execute"
       )
@@ -1518,11 +1545,10 @@ final class WebBackendTests: XCTestCase {
     defer { try? FileManager.default.removeItem(at: root) }
     let port = 43137
     let stub = StubWorldCommandConsoleService()
-    let fixture = try authenticatedFixture(root: root, port: port, commandConsole: stub)
+    let fixture = try directFixture(root: root, port: port, commandConsole: stub)
     let create = fixture.router.route(
       worldCreationRequest(
         port: port,
-        cookie: fixture.cookie,
         body: Data(#"{"name":"Error world"}"#.utf8)
       )
     )
@@ -1535,10 +1561,10 @@ final class WebBackendTests: XCTestCase {
     stub.setCompletionResult(.failure(WorldCommandConsoleServiceError.busy))
     stub.setExecuteResult(.failure(WorldCommandConsoleServiceError.busy))
     let busyCompletion = await fixture.router.routeAsync(
-      worldCommandRequest(port: port, cookie: fixture.cookie, body: body, endpoint: "completions")
+      worldCommandRequest(port: port, body: body, endpoint: "completions")
     )
     let busyExecute = await fixture.router.routeAsync(
-      worldCommandRequest(port: port, cookie: fixture.cookie, body: body, endpoint: "execute")
+      worldCommandRequest(port: port, body: body, endpoint: "execute")
     )
     XCTAssertEqual(busyCompletion.statusCode, 409)
     XCTAssertEqual(busyExecute.statusCode, 409)
@@ -1546,10 +1572,10 @@ final class WebBackendTests: XCTestCase {
     stub.setCompletionResult(.failure(WorldCommandConsoleServiceError.invalidContext))
     stub.setExecuteResult(.failure(WorldCommandConsoleServiceError.invalidContext))
     let invalidCompletion = await fixture.router.routeAsync(
-      worldCommandRequest(port: port, cookie: fixture.cookie, body: body, endpoint: "completions")
+      worldCommandRequest(port: port, body: body, endpoint: "completions")
     )
     let invalidExecute = await fixture.router.routeAsync(
-      worldCommandRequest(port: port, cookie: fixture.cookie, body: body, endpoint: "execute")
+      worldCommandRequest(port: port, body: body, endpoint: "execute")
     )
     XCTAssertEqual(invalidCompletion.statusCode, 400)
     XCTAssertEqual(invalidExecute.statusCode, 400)
@@ -1558,26 +1584,26 @@ final class WebBackendTests: XCTestCase {
     stub.setCompletionResult(.failure(MappingError()))
     stub.setExecuteResult(.failure(MappingError()))
     let unknownCompletion = await fixture.router.routeAsync(
-      worldCommandRequest(port: port, cookie: fixture.cookie, body: body, endpoint: "completions")
+      worldCommandRequest(port: port, body: body, endpoint: "completions")
     )
     let unknownExecute = await fixture.router.routeAsync(
-      worldCommandRequest(port: port, cookie: fixture.cookie, body: body, endpoint: "execute")
+      worldCommandRequest(port: port, body: body, endpoint: "execute")
     )
     XCTAssertEqual(unknownCompletion.statusCode, 503)
     XCTAssertEqual(unknownExecute.statusCode, 503)
 
-    let absentService = try authenticatedFixture(
+    let absentService = try directFixture(
       root: root,
       port: port + 1
     )
     let absentCompletion = await absentService.router.routeAsync(
       worldCommandRequest(
-        port: port + 1, cookie: absentService.cookie, body: body, endpoint: "completions")
+        port: port + 1, body: body, endpoint: "completions")
     )
     XCTAssertEqual(absentCompletion.statusCode, 503)
     let absent = await absentService.router.routeAsync(
       worldCommandRequest(
-        port: port + 1, cookie: absentService.cookie, body: body, endpoint: "execute")
+        port: port + 1, body: body, endpoint: "execute")
     )
     XCTAssertEqual(absent.statusCode, 503)
   }
@@ -1590,7 +1616,7 @@ final class WebBackendTests: XCTestCase {
       descriptors: [webDescriptor(id: "large-form", interaction: .form)],
       executeResult: webExecutionResult()
     )
-    let fixture = try authenticatedFixture(
+    let fixture = try directFixture(
       root: root,
       port: port,
       webCapabilities: capabilityService
@@ -1601,7 +1627,6 @@ final class WebBackendTests: XCTestCase {
     let accepted = await fixture.router.routeAsync(
       webRequest(
         port: port,
-        cookie: fixture.cookie,
         body: exactWebBudget,
         endpoint: "execute"
       )
@@ -1613,7 +1638,6 @@ final class WebBackendTests: XCTestCase {
     let overWebBudget = await fixture.router.routeAsync(
       webRequest(
         port: port,
-        cookie: fixture.cookie,
         body: Data(repeating: 0x78, count: 64 * 1_024 + 1),
         endpoint: "execute"
       )
@@ -1625,7 +1649,6 @@ final class WebBackendTests: XCTestCase {
     let overWorldCommandBudget = await fixture.router.routeAsync(
       worldCommandRequest(
         port: port,
-        cookie: fixture.cookie,
         body: Data(repeating: 0x78, count: 8 * 1_024 + 1),
         endpoint: "execute"
       )
@@ -1645,14 +1668,13 @@ final class WebBackendTests: XCTestCase {
         standardOutput: "{\"world\":\"small\"}\n"
       )
     )
-    let fixture = try authenticatedFixture(
+    let fixture = try directFixture(
       root: root,
       port: port,
       webCapabilities: capabilityService
     )
     let request = webRequest(
       port: port,
-      cookie: fixture.cookie,
       body: try webRequestBody(operationID: "world-export"),
       endpoint: "execute"
     )
@@ -1707,7 +1729,7 @@ final class WebBackendTests: XCTestCase {
   }
 
   func testWorldCommandStaticConsoleAssetsExposeAccessibilityHooks() throws {
-    let root = URL(fileURLWithPath: "/tmp/mikrokhoros-web-command-console", isDirectory: true)
+    let root = isolatedWebRoot("command-console")
     let router = KhorosWebRouter(
       projection: WorldProjectionService(layout: ProductLayout(canonicalRoot: root))
     )
@@ -1756,8 +1778,10 @@ final class WebBackendTests: XCTestCase {
       )
     )
     XCTAssertTrue(code.contains("shortcutTarget.matches(\"input, textarea, select\")"))
-    XCTAssertTrue(code.contains("state.consoleHover = state.consoleLiveCoordinate"))
-    XCTAssertTrue(code.contains("state.consoleHover?.coordinate || state.consoleLastCoordinate"))
+    XCTAssertTrue(code.contains("for (const tab of [\"agent\", \"object\"])"))
+    XCTAssertTrue(
+      code.contains("const coordinate = context.hover?.coordinate || context.lastCoordinate")
+    )
 
     let styleResponse = router.route(
       KhorosWebRequest(method: "GET", uri: "/styles.css", headers: headers)
@@ -1859,10 +1883,10 @@ final class WebBackendTests: XCTestCase {
     )
     let encoder = JSONEncoder()
     encoder.dateEncodingStrategy = .iso8601
-    let newestByteCount = try encoder.encode(WorldReportSnapshot(newest)).count
+    let newestByteCount = try encoder.encode(WorldNotificationSnapshot(newest)).count
     let budget = newestByteCount + 2
 
-    let projected = try WorldProjectionService.boundedReports(
+    let projected = try WorldProjectionService.boundedNotifications(
       [older, newest],
       limit: 32,
       maximumBytes: budget
@@ -1870,7 +1894,7 @@ final class WebBackendTests: XCTestCase {
     XCTAssertEqual(projected.map(\.id), [newest.id])
     XCTAssertLessThanOrEqual(try encoder.encode(projected).count, budget)
 
-    let rejectedOversized = try WorldProjectionService.boundedReports(
+    let rejectedOversized = try WorldProjectionService.boundedNotifications(
       [newest],
       limit: 32,
       maximumBytes: newestByteCount + 1
@@ -1926,8 +1950,8 @@ final class WebBackendTests: XCTestCase {
     )
   }
 
-  func testStaticResourcesAreUnauthenticatedAndPathQueriesAreRejected() {
-    let root = URL(fileURLWithPath: "/tmp/mikrokhoros-web-static", isDirectory: true)
+  func testStaticResourcesRequireNoCredentialAndRejectPathQueries() {
+    let root = isolatedWebRoot("static")
     let router = KhorosWebRouter(
       projection: WorldProjectionService(layout: ProductLayout(canonicalRoot: root))
     )
@@ -2184,7 +2208,7 @@ final class WebBackendTests: XCTestCase {
   }
 
   func testWorldStaticResourcesKeepCellAndControlInteractionContracts() throws {
-    let root = URL(fileURLWithPath: "/tmp/mikrokhoros-web-contract", isDirectory: true)
+    let root = isolatedWebRoot("contract")
     let router = KhorosWebRouter(
       projection: WorldProjectionService(layout: ProductLayout(canonicalRoot: root))
     )
@@ -2209,14 +2233,14 @@ final class WebBackendTests: XCTestCase {
     )
     XCTAssertEqual(
       markup.components(separatedBy: "/icons/phosphor/magnifying-glass-plus.svg").count - 1,
-      1
+      2
     )
     XCTAssertTrue(markup.contains("/icons/phosphor/arrow-elbow-down-left.svg"))
     XCTAssertFalse(markup.contains(">↵<"))
     XCTAssertTrue(markup.contains("id=\"cellQuickMenu\""))
     XCTAssertFalse(markup.contains("cellTooltip"))
     XCTAssertFalse(markup.contains("humanViewSummary"))
-    XCTAssertFalse(markup.contains("/icons/phosphor/eye.svg"))
+    XCTAssertTrue(markup.contains("/icons/phosphor/eye.svg"))
     let helpLine = try XCTUnwrap(
       markup.split(separator: "\n").first(where: { $0.contains("id=\"helpButton\"") })
     )
@@ -2241,6 +2265,8 @@ final class WebBackendTests: XCTestCase {
     )
     XCTAssertTrue(markup.contains("aria-labelledby=\"worldCreateTitle\""))
     XCTAssertTrue(markup.contains("aria-describedby=\"worldCreateDescription\""))
+    XCTAssertTrue(markup.contains("Choose a starting map."))
+    XCTAssertFalse(markup.contains("A bare, independent mikrokhoros world."))
     XCTAssertTrue(markup.contains("<label class=\"field-label\" for=\"worldNameInput\">"))
     XCTAssertTrue(markup.contains("id=\"worldNameInput\""))
     XCTAssertTrue(markup.contains("maxlength=\"128\""))
@@ -2258,6 +2284,10 @@ final class WebBackendTests: XCTestCase {
     XCTAssertFalse(submitLine.contains("glass-control"))
 
     let script = try resource("/app.js")
+    XCTAssertTrue(
+      script.contains("Start with a library, market, warehouse, objective board and Athena.")
+    )
+    XCTAssertTrue(script.contains("Start with a blank map."))
     XCTAssertFalse(script.contains("createElement(\"svg\")"))
     XCTAssertFalse(script.contains("data:image"))
     XCTAssertTrue(
@@ -2271,20 +2301,27 @@ final class WebBackendTests: XCTestCase {
     XCTAssertTrue(script.contains("\"Empty position\""))
     XCTAssertTrue(script.contains("event.key === \"Enter\" || event.key === \" \""))
     XCTAssertTrue(script.contains("function structuralPathForSnapshot"))
+    XCTAssertTrue(script.contains("function humanObjectName"))
+    XCTAssertTrue(script.contains("if (type === \"messenger.object\") return \"Messenger\";"))
+    XCTAssertTrue(script.contains("node(\"span\", \"object-index-row-title\", name)"))
     XCTAssertTrue(script.contains("snapshot?.focusedAgentID !== state.followedAgentID"))
     XCTAssertTrue(script.contains("updateStructuralPath();"))
     XCTAssertFalse(script.contains("if (state.following) recenterOnFollow();"))
-    XCTAssertTrue(
-      script.contains(
-        "const availableHeight = Math.max(0, rect.height - consoleOcclusionHeight());"
-      )
-    )
-    XCTAssertTrue(
-      script.contains("const startY = Math.ceil(state.cameraY - halfUsableRows + 0.5);")
-    )
-    XCTAssertTrue(
-      script.contains("const endY = Math.floor(state.cameraY + halfUsableRows - 0.5);")
-    )
+    XCTAssertTrue(script.contains("const availableHeight = rect.height;"))
+    XCTAssertFalse(script.contains("consoleOcclusionHeight"))
+    XCTAssertTrue(script.contains("const startY = Math.floor(state.cameraY - halfUsableRows);"))
+    XCTAssertTrue(script.contains("const endY = Math.ceil(state.cameraY + halfUsableRows);"))
+    XCTAssertTrue(script.contains("renderAxes(rect, cell, startX, endX, startY, endY)"))
+    XCTAssertTrue(script.contains("applyViewAction(button.dataset.mapAction)"))
+    XCTAssertTrue(script.contains("for (const view of PRIMARY_WEB_VIEWS)"))
+    XCTAssertTrue(markup.contains("id=\"primaryNavigation\""))
+    XCTAssertTrue(markup.contains("aria-label=\"Main views\""))
+    XCTAssertTrue(markup.contains("id=\"appViewMenu\""))
+    XCTAssertTrue(markup.contains("aria-label=\"Map controls\""))
+    XCTAssertTrue(markup.contains("aria-checked=\"true\" data-view-action=\"labels\""))
+    for action in ["zoom-out", "zoom-in", "recenter"] {
+      XCTAssertTrue(markup.contains("data-map-action=\"\(action)\""))
+    }
     XCTAssertTrue(script.contains("consumeNextEmptyCellActivation: false"))
     XCTAssertTrue(script.contains("function shouldConsumeEmptyCellDismissal"))
     XCTAssertTrue(script.contains("activeSurface?.panel === elements.cellQuickMenu"))
@@ -2308,8 +2345,10 @@ final class WebBackendTests: XCTestCase {
     XCTAssertFalse(script.contains("elements.worldTrigger.disabled = true;"))
     XCTAssertTrue(
       script.contains("const createRow = node(\"button\", \"menu-row create-world-row\")"))
-    XCTAssertTrue(script.contains("createRow.addEventListener(\"click\", openWorldCreateDialog)"))
-    XCTAssertTrue(script.contains("window.fetch(\"/api/v1/worlds\""))
+    XCTAssertTrue(
+      script.contains("createRow.addEventListener(\"click\", () => openWorldCreateDialog())")
+    )
+    XCTAssertTrue(script.contains("fetchWebMutation(\"/api/v1/worlds\""))
     XCTAssertTrue(script.contains("if (state.worldCreateInFlight) return;"))
     XCTAssertTrue(script.contains("setWorldCreateBusy(true);"))
     XCTAssertTrue(script.contains("if (response.status !== 201)"))
@@ -2334,7 +2373,7 @@ final class WebBackendTests: XCTestCase {
     XCTAssertTrue(script.contains("function compactOverflowControl"))
     XCTAssertTrue(
       script.contains(
-        "section.id === \"details\" && isExactID(exactObject?.id) && exactObject.canMove === true"
+        "section.id === \"overview\" && isExactID(exactObject?.id) && exactObject.canMove === true"
       )
     )
     XCTAssertTrue(script.contains("const placementByLocalID = new Map"))
@@ -2372,9 +2411,10 @@ final class WebBackendTests: XCTestCase {
     XCTAssertFalse(script.contains("World unavailable"))
     XCTAssertFalse(script.contains("khoros world create"))
     XCTAssertFalse(script.contains("khoros init"))
-    XCTAssertTrue(script.contains("enabled: raw.enabled !== false"))
+    XCTAssertTrue(script.contains("typeof raw.enabled !== \"boolean\""))
+    XCTAssertTrue(script.contains("enabled: raw.enabled"))
     XCTAssertTrue(script.contains("capability.id === id && capability.enabled"))
-    XCTAssertTrue(script.contains("Host filesystem paths are available only in the local CLI."))
+    XCTAssertTrue(script.contains("Host-path management is available only in the local CLI."))
     XCTAssertTrue(script.contains("function managementContractUsesHostPaths"))
     XCTAssertTrue(script.contains("function managementViewIsCLIOnly"))
     XCTAssertTrue(
@@ -2419,225 +2459,51 @@ final class WebBackendTests: XCTestCase {
     XCTAssertTrue(script.contains("switchWebView(initial.view, { historyMode: null })"))
     XCTAssertTrue(script.contains("if (isCompactSidebarViewport()) setSidebarCollapsed(true)"))
 
+    // The browser suite checks the rendered treatment, resizing and keyboard
+    // interactions. Keep these guards about the resources shipped by the host.
     let styles = try resource("/styles.css")
-    XCTAssertTrue(styles.contains("--cell-size: 48px"))
-    XCTAssertTrue(styles.contains("--workspace-column-max: 1080px"))
-    XCTAssertTrue(styles.contains("--workspace-inline-gutter: clamp(18px, 2.4vw, 36px)"))
-    XCTAssertTrue(styles.contains("--smooth-corner: superellipse(1.78)"))
-    let workspaceHeaderStyles = try XCTUnwrap(
-      cssBlocks(named: ".workspace-header", in: styles).first(where: {
-        $0.contains("var(--workspace-column-max)")
-      })
-    )
-    XCTAssertTrue(workspaceHeaderStyles.contains("var(--workspace-column-max)"))
-    XCTAssertTrue(workspaceHeaderStyles.contains("var(--workspace-inline-gutter)"))
-    XCTAssertTrue(workspaceHeaderStyles.contains("margin-inline: auto"))
-    XCTAssertTrue(workspaceHeaderStyles.contains("padding: 10px 0 8px"))
-    let workspaceScrollRegionStyles = try XCTUnwrap(
-      cssBlocks(named: ".workspace-scroll-region", in: styles).first(where: {
-        $0.contains("overflow-y: auto")
-      })
-    )
-    XCTAssertTrue(
-      workspaceScrollRegionStyles.contains(
-        "padding: 0 var(--workspace-inline-gutter) 32px"
-      )
-    )
-    let workspaceContentStyles = try XCTUnwrap(
-      cssBlocks(named: ".workspace-content", in: styles).first
-    )
-    XCTAssertTrue(workspaceContentStyles.contains("gap: 16px"))
-    XCTAssertTrue(workspaceContentStyles.contains("width: 100%"))
-    XCTAssertTrue(workspaceContentStyles.contains("max-width: var(--workspace-column-max)"))
-    XCTAssertTrue(workspaceContentStyles.contains("margin-inline: auto"))
-    let workspaceStateStyles = try XCTUnwrap(cssBlock(named: ".workspace-state", in: styles))
-    XCTAssertTrue(workspaceStateStyles.contains("width: 100%"))
-    XCTAssertTrue(workspaceStateStyles.contains("max-width: var(--workspace-column-max)"))
-    let nativeDetailSectionStyles = try XCTUnwrap(
-      cssBlock(named: ".native-detail-section", in: styles)
-    )
-    XCTAssertTrue(nativeDetailSectionStyles.contains("gap: 8px"))
-    XCTAssertTrue(nativeDetailSectionStyles.contains("padding: 0"))
-    let nativeSectionTitleStyles = try XCTUnwrap(
-      cssBlock(named: ".native-section-title", in: styles)
-    )
-    XCTAssertTrue(nativeSectionTitleStyles.contains("margin: 0"))
-    let nativeDetailCopyStyles = try XCTUnwrap(
-      cssBlock(named: ".native-detail-copy", in: styles)
-    )
-    XCTAssertTrue(nativeDetailCopyStyles.contains("margin: 0"))
-    XCTAssertTrue(styles.contains("@container web-workspace (max-width: 820px)"))
-    XCTAssertTrue(styles.contains(".app-shell[data-sidebar=\"expanded\"] .domain-sidebar"))
-    XCTAssertTrue(
-      cssBlocks(named: ".domain-sidebar", in: styles).contains(where: {
-        $0.contains("display: none")
-      })
-    )
-    XCTAssertEqual(styles.components(separatedBy: "corner-shape: round").count - 1, 3)
-    for roundedBlock in styles.components(separatedBy: "}")
-    where roundedBlock.contains("border-radius:") && !roundedBlock.contains("border-radius: 0") {
-      XCTAssertTrue(
-        roundedBlock.contains("corner-shape: var(--smooth-corner)")
-          || roundedBlock.contains("corner-shape: inherit")
-          || (roundedBlock.contains("border-radius: 50%")
-            && roundedBlock.contains("corner-shape: round")),
-        roundedBlock
-      )
+    let shell = try XCTUnwrap(cssBlock(named: ".app-shell", in: styles))
+    XCTAssertTrue(shell.contains("--sidebar-rendered-width: clamp("))
+    XCTAssertTrue(shell.contains("var(--sidebar-preferred-width)"))
+    XCTAssertTrue(shell.contains("grid-template-rows: var(--masthead) minmax(0, 1fr)"))
+    XCTAssertTrue(styles.contains(".primary-view[aria-current=\"page\"]"))
+    XCTAssertTrue(styles.contains(".compact-navigation"))
+    XCTAssertTrue(styles.contains(".sidebar-backdrop"))
+    XCTAssertTrue(styles.contains(".world-viewport:focus-visible .world-cell.is-keyboard-active"))
+    XCTAssertTrue(styles.contains(".labels-hidden .entity-label"))
+    XCTAssertTrue(styles.contains("scale(var(--world-zoom))"))
+    XCTAssertTrue(styles.contains("var(--grid-x) var(--grid-y)"))
+    XCTAssertTrue(styles.contains("@media (prefers-reduced-motion: reduce)"))
+    XCTAssertTrue(styles.contains("@media (forced-colors: active)"))
+    for selector in [".sidebar-resize-handle", ".console-resize-handle", ".world-viewport"] {
+      let block = try XCTUnwrap(cssBlock(named: selector, in: styles))
+      XCTAssertTrue(block.contains("touch-action: none"), selector)
     }
-    let glassControlStyles = try XCTUnwrap(
-      styles.components(separatedBy: ".glass-control {").dropFirst().first?
-        .components(separatedBy: "}").first
-    )
-    XCTAssertTrue(glassControlStyles.contains("height: var(--control-height)"))
-    XCTAssertTrue(glassControlStyles.contains("min-height: var(--control-height)"))
-    XCTAssertTrue(glassControlStyles.contains("line-height: 20px"))
-    XCTAssertFalse(glassControlStyles.contains("line-height: 1;"))
-    let controlLabelStyles = try XCTUnwrap(
-      styles.components(separatedBy: ".control-label {").dropFirst().first?
-        .components(separatedBy: "}").first
-    )
-    XCTAssertTrue(controlLabelStyles.contains("overflow: hidden"))
-    XCTAssertTrue(controlLabelStyles.contains("text-overflow: ellipsis"))
-    let domainSearchStyles = try XCTUnwrap(cssBlock(named: ".domain-search-wrap", in: styles))
-    XCTAssertTrue(domainSearchStyles.contains("height: var(--control-height)"))
-    XCTAssertTrue(domainSearchStyles.contains("border-radius: var(--pill-radius)"))
-    XCTAssertTrue(domainSearchStyles.contains("corner-shape: var(--smooth-corner)"))
-    let domainEntityStyles = try XCTUnwrap(cssBlock(named: ".domain-entity-row", in: styles))
-    XCTAssertTrue(domainEntityStyles.contains("border-radius: 12px"))
-    XCTAssertFalse(domainEntityStyles.contains("var(--pill-radius)"))
-    let nativeButtonStyles = try XCTUnwrap(cssBlock(named: ".native-button", in: styles))
-    XCTAssertTrue(nativeButtonStyles.contains("height: var(--control-height)"))
-    XCTAssertTrue(nativeButtonStyles.contains("min-height: var(--control-height)"))
-    XCTAssertTrue(nativeButtonStyles.contains("border-radius: var(--pill-radius)"))
-    XCTAssertTrue(nativeButtonStyles.contains("corner-shape: var(--smooth-corner)"))
-    let comboboxTriggerStyles = try XCTUnwrap(
-      cssBlock(named: ".web-combobox-trigger", in: styles)
-    )
-    XCTAssertTrue(comboboxTriggerStyles.contains("height: var(--control-height)"))
-    XCTAssertTrue(comboboxTriggerStyles.contains("min-height: var(--control-height)"))
-    XCTAssertTrue(comboboxTriggerStyles.contains("border-radius: var(--pill-radius)"))
-    XCTAssertTrue(comboboxTriggerStyles.contains("corner-shape: var(--smooth-corner)"))
-    let modalControlStyles = try XCTUnwrap(cssBlock(named: ".modal-control", in: styles))
-    XCTAssertTrue(modalControlStyles.contains("height: var(--control-height)"))
-    XCTAssertTrue(modalControlStyles.contains("border-radius: var(--pill-radius)"))
-    XCTAssertTrue(modalControlStyles.contains("corner-shape: var(--smooth-corner)"))
-    let dialogButtonStyles = try XCTUnwrap(cssBlock(named: ".dialog-button", in: styles))
-    XCTAssertTrue(dialogButtonStyles.contains("height: var(--control-height)"))
-    XCTAssertTrue(dialogButtonStyles.contains("border-radius: var(--pill-radius)"))
-    XCTAssertTrue(dialogButtonStyles.contains("corner-shape: var(--smooth-corner)"))
-    let actionButtonBlock = styles.components(
-      separatedBy: ".action-button,\n.secondary-button,\n.copy-button {"
-    )
-    .dropFirst()
-    .first?
-    .components(separatedBy: "}")
-    .first
-    let actionButtonStyles = try XCTUnwrap(actionButtonBlock)
-    XCTAssertTrue(actionButtonStyles.contains("height: var(--control-height)"))
-    XCTAssertTrue(actionButtonStyles.contains("min-height: var(--control-height)"))
-    XCTAssertTrue(actionButtonStyles.contains("border-radius: var(--pill-radius)"))
-    XCTAssertTrue(actionButtonStyles.contains("corner-shape: var(--smooth-corner)"))
-    let closeButtonStyles = try XCTUnwrap(
-      cssBlock(named: ".native-action-dialog .dialog-close", in: styles)
-    )
-    XCTAssertTrue(closeButtonStyles.contains("width: 32px"))
-    XCTAssertTrue(closeButtonStyles.contains("height: 32px"))
-    XCTAssertTrue(closeButtonStyles.contains("border-radius: var(--pill-radius)"))
-    XCTAssertTrue(closeButtonStyles.contains("corner-shape: var(--smooth-corner)"))
-    let worldDetailActionStyles = try XCTUnwrap(cssBlock(named: ".world-detail-action", in: styles))
-    XCTAssertTrue(worldDetailActionStyles.contains("height: var(--control-height)"))
-    XCTAssertTrue(worldDetailActionStyles.contains("min-height: var(--control-height)"))
-    XCTAssertTrue(worldDetailActionStyles.contains("border-radius: var(--pill-radius)"))
-    XCTAssertTrue(worldDetailActionStyles.contains("corner-shape: var(--smooth-corner)"))
-    let selectorTriggerStyles = try XCTUnwrap(
-      cssBlock(named: ".text-field.select-field", in: styles)
-    )
-    XCTAssertTrue(selectorTriggerStyles.contains("border-radius: var(--pill-radius)"))
-    XCTAssertTrue(selectorTriggerStyles.contains("corner-shape: var(--smooth-corner)"))
-    let agentFilterAnchorStyles = try XCTUnwrap(cssBlock(named: ".agent-filter-anchor", in: styles))
-    XCTAssertTrue(agentFilterAnchorStyles.contains("width: fit-content"))
-    let agentFilterMenuStyles = try XCTUnwrap(cssBlock(named: ".agent-filter-menu", in: styles))
-    XCTAssertTrue(agentFilterMenuStyles.contains("left: 0"))
-    XCTAssertTrue(agentFilterMenuStyles.contains("right: auto"))
-    XCTAssertTrue(agentFilterMenuStyles.contains("width: fit-content"))
-    XCTAssertTrue(agentFilterMenuStyles.contains("min-width: 100%"))
-    XCTAssertTrue(agentFilterMenuStyles.contains("background: rgba(255, 255, 255, 0.96)"))
-    let textOnlyMenuRowStyles = try XCTUnwrap(cssBlock(named: ".menu-row-text-only", in: styles))
-    XCTAssertTrue(textOnlyMenuRowStyles.contains("grid-template-columns: minmax(0, 1fr) auto"))
-    let menuRowStyles = try XCTUnwrap(cssBlock(named: ".menu-row", in: styles))
-    XCTAssertTrue(menuRowStyles.contains("grid-template-columns: 16px minmax(0, 1fr) auto"))
-    XCTAssertTrue(menuRowStyles.contains("border-radius: var(--row-radius)"))
-    XCTAssertFalse(menuRowStyles.contains("var(--pill-radius)"))
-    let worldCellStyles = try XCTUnwrap(cssBlock(named: ".world-cell", in: styles))
-    XCTAssertTrue(worldCellStyles.contains("border-radius: 15px"))
-    XCTAssertTrue(worldCellStyles.contains("corner-shape: var(--smooth-corner)"))
-    XCTAssertFalse(worldCellStyles.contains("var(--pill-radius)"))
-    let formOptionStyles = try XCTUnwrap(cssBlock(named: ".form-option", in: styles))
-    XCTAssertTrue(formOptionStyles.contains("height: var(--control-height)"))
-    XCTAssertTrue(formOptionStyles.contains("min-height: var(--control-height)"))
-    XCTAssertTrue(formOptionStyles.contains("border-radius: var(--pill-radius)"))
-    XCTAssertTrue(formOptionStyles.contains("corner-shape: var(--smooth-corner)"))
-    XCTAssertTrue(styles.contains("scale(var(--world-zoom, 1))"))
-    XCTAssertTrue(styles.contains(".genie-glass-wrapper.is-top-left"))
-    XCTAssertTrue(styles.contains("right: -12px"))
-    XCTAssertFalse(styles.contains("right: -36px"))
-    XCTAssertFalse(styles.contains("right: -18px"))
-    XCTAssertFalse(styles.contains("rgba(37, 34, 31, 0.2)"))
-    XCTAssertFalse(styles.contains("rgba(37, 34, 31, 0.16)"))
-    XCTAssertTrue(styles.contains("background: rgba(43, 38, 34, 0.08);"))
-    XCTAssertFalse(styles.contains(".sidebar-row::after"))
-    XCTAssertFalse(styles.contains(".inspector-nav-button::after"))
-    XCTAssertTrue(styles.contains("--control-height: 32px"))
-    XCTAssertTrue(styles.contains("height: var(--control-height);"))
-    XCTAssertTrue(styles.contains("--sidebar-min-width: 208px"))
-    XCTAssertTrue(styles.contains("--sidebar-default-width: 240px"))
-    XCTAssertTrue(styles.contains("--sidebar-max-width: 352px"))
-    XCTAssertTrue(styles.contains("--sidebar-min-main-width: 480px"))
-    XCTAssertTrue(styles.contains("grid-template-columns: var(--sidebar-rendered-width)"))
-    let appShellStyles = try XCTUnwrap(cssBlock(named: ".app-shell", in: styles))
-    XCTAssertTrue(appShellStyles.contains("--sidebar-rendered-width: clamp("))
-    XCTAssertTrue(appShellStyles.contains("var(--sidebar-preferred-width)"))
-    let workspaceMainStyles = try XCTUnwrap(cssBlock(named: ".workspace-main", in: styles))
-    XCTAssertTrue(workspaceMainStyles.contains("min-height: 0"))
-    XCTAssertTrue(workspaceMainStyles.contains("height: 100%"))
-    XCTAssertTrue(workspaceMainStyles.contains("overflow: hidden"))
-    let sidebarResizeStyles = try XCTUnwrap(
-      cssBlock(named: ".sidebar-resize-handle", in: styles)
-    )
-    XCTAssertTrue(sidebarResizeStyles.contains("position: absolute"))
-    XCTAssertTrue(sidebarResizeStyles.contains("width: 16px"))
-    XCTAssertTrue(sidebarResizeStyles.contains("touch-action: none"))
-    XCTAssertTrue(sidebarResizeStyles.contains("background: transparent"))
-    XCTAssertTrue(sidebarResizeStyles.contains("border: 0"))
-    XCTAssertFalse(sidebarResizeStyles.contains("border-left"))
-    let sidebarResizeIndicatorStyles = try XCTUnwrap(
-      cssBlock(named: ".sidebar-resize-handle > span", in: styles)
-    )
-    XCTAssertTrue(sidebarResizeIndicatorStyles.contains("width: 2px"))
-    XCTAssertTrue(sidebarResizeIndicatorStyles.contains("height: 34px"))
-    XCTAssertTrue(sidebarResizeIndicatorStyles.contains("opacity: 0"))
-    let sidebarScrollStyles = try XCTUnwrap(cssBlock(named: ".sidebar-scroll", in: styles))
-    XCTAssertTrue(sidebarScrollStyles.contains("overflow-y: auto"))
-    XCTAssertTrue(sidebarScrollStyles.contains("overscroll-behavior: contain"))
-    XCTAssertTrue(sidebarScrollStyles.contains("scrollbar-gutter: stable"))
-    let domainSidebarStyles = try XCTUnwrap(cssBlock(named: ".domain-sidebar", in: styles))
-    XCTAssertTrue(domainSidebarStyles.contains("overflow: hidden"))
-    XCTAssertFalse(domainSidebarStyles.contains("overflow: hidden auto"))
-    let domainSidebarContentStyles = try XCTUnwrap(
-      cssBlock(named: ".domain-sidebar-content", in: styles)
-    )
-    XCTAssertTrue(domainSidebarContentStyles.contains("overflow-y: auto"))
-    XCTAssertTrue(domainSidebarContentStyles.contains("overscroll-behavior: contain"))
-    XCTAssertTrue(domainSidebarContentStyles.contains("scrollbar-gutter: stable"))
-    XCTAssertTrue(workspaceScrollRegionStyles.contains("min-height: 0"))
-    XCTAssertTrue(workspaceScrollRegionStyles.contains("overflow-x: hidden"))
-    XCTAssertTrue(workspaceScrollRegionStyles.contains("overflow-y: auto"))
-    XCTAssertTrue(workspaceScrollRegionStyles.contains("overscroll-behavior: contain"))
-    XCTAssertTrue(workspaceScrollRegionStyles.contains("scrollbar-gutter: stable"))
-    let dialogBlock = try XCTUnwrap(cssBlock(named: ".compact-dialog", in: styles))
-    XCTAssertTrue(dialogBlock.contains("border: 0;"))
-    XCTAssertFalse(dialogBlock.contains("border: 1px"))
-    XCTAssertFalse(dialogBlock.contains("var(--border"))
+    for selector in [".sidebar-scroll", ".domain-sidebar-content", ".workspace-scroll-region"] {
+      let scroll = try XCTUnwrap(
+        cssBlocks(named: selector, in: styles).first(where: { $0.contains("overflow-y: auto") })
+      )
+      XCTAssertTrue(scroll.contains("overscroll-behavior: contain"), selector)
+      XCTAssertTrue(scroll.contains("min-height: 0"), selector)
+    }
+    let workspace = try XCTUnwrap(cssBlock(named: ".workspace-content", in: styles))
+    XCTAssertTrue(workspace.contains("width: 100%"))
+    XCTAssertTrue(workspace.contains("max-width: var(--workspace-column-max)"))
+    XCTAssertTrue(workspace.contains("margin-inline: auto"))
+    let domainSidebar = try XCTUnwrap(cssBlock(named: ".domain-sidebar", in: styles))
+    XCTAssertTrue(domainSidebar.contains("overflow: hidden"))
+    let domainFilter = try XCTUnwrap(cssBlock(named: ".agent-filter-menu", in: styles))
+    XCTAssertTrue(domainFilter.contains("min-width: 100%"))
+    XCTAssertTrue(domainFilter.contains("left: 0"))
+    XCTAssertTrue(domainFilter.contains("right: auto"))
+    let textOnly = try XCTUnwrap(cssBlock(named: ".menu-row-text-only", in: styles))
+    XCTAssertTrue(textOnly.contains("grid-template-columns: minmax(0, 1fr) auto"))
+    let menu = try XCTUnwrap(cssBlock(named: ".menu-row", in: styles))
+    XCTAssertTrue(menu.contains("grid-template-columns: 16px minmax(0, 1fr) auto"))
+    XCTAssertTrue(styles.contains("@container web-workspace"))
+    XCTAssertTrue(styles.contains(".web-overlay-portal > .web-portal-surface"))
+    XCTAssertFalse(styles.contains(".genie-glass-wrapper"))
+    XCTAssertFalse(styles.contains("--console-occlusion"))
   }
 
   func testStableVisualIdentityProducesDeterministicShapeBucketsAndColorCycles() throws {
@@ -2759,7 +2625,7 @@ final class WebBackendTests: XCTestCase {
     XCTAssertTrue(snapshot.primaryAgents.isEmpty)
     XCTAssertTrue(snapshot.otherAgents.isEmpty)
     XCTAssertTrue(snapshot.objects.isEmpty)
-    XCTAssertTrue(snapshot.reports.isEmpty)
+    XCTAssertTrue(snapshot.notifications.isEmpty)
     XCTAssertEqual(
       try Data(contentsOf: root.appendingPathComponent("config.json")),
       beforeConfiguration
@@ -2770,13 +2636,14 @@ final class WebBackendTests: XCTestCase {
   func testLoopbackServerStartsAndStops() async throws {
     let server = KhorosWebServer()
     let request = WebLaunchRequest(
-      canonicalRoot: URL(fileURLWithPath: "/tmp/mikrokhoros-web-loopback", isDirectory: true),
+      canonicalRoot: isolatedWebRoot("loopback"),
       portSelection: .available
     )
     let serving = Task {
       try await server.serve(request) { launchURL in
         XCTAssertEqual(launchURL.host, "127.0.0.1")
-        XCTAssertTrue(launchURL.fragment?.hasPrefix("token=") == true)
+        XCTAssertEqual(launchURL.path, "/")
+        XCTAssertNil(launchURL.fragment)
         Task { await server.stop() }
       }
     }
@@ -2787,10 +2654,7 @@ final class WebBackendTests: XCTestCase {
     for invalidSelection in [WebPortSelection.explicit(0), .explicit(65_536)] {
       let server = KhorosWebServer()
       let request = WebLaunchRequest(
-        canonicalRoot: URL(
-          fileURLWithPath: "/tmp/mikrokhoros-web-invalid-port-\(UUID().uuidString)",
-          isDirectory: true
-        ),
+        canonicalRoot: isolatedWebRoot("invalid-port"),
         portSelection: invalidSelection
       )
       do {
@@ -2804,24 +2668,31 @@ final class WebBackendTests: XCTestCase {
     }
   }
 
+  func testLaunchWaitSurfacesServerFailureBeforeTheCallback() async throws {
+    let request = WebLaunchRequest(
+      canonicalRoot: isolatedWebRoot("launch-error"),
+      portSelection: .explicit(0)
+    )
+    do {
+      let server = KhorosWebServer()
+      let (_, serving) = try await startWebServer(server, request)
+      await server.stop()
+      try await serving.value
+      XCTFail("an invalid port unexpectedly launched")
+    } catch let error as WebServerError {
+      XCTAssertEqual(error, .invalidPort)
+    }
+  }
+
   func testLoopbackServerClassifiesMikroKhorosPortCollisionAndReusesReleasedPort()
     async throws
   {
     let first = KhorosWebServer()
     let firstRequest = WebLaunchRequest(
-      canonicalRoot: URL(
-        fileURLWithPath: "/tmp/mikrokhoros-web-first-\(UUID().uuidString)",
-        isDirectory: true
-      ),
+      canonicalRoot: isolatedWebRoot("first"),
       portSelection: .available
     )
-    let (launches, continuation) = AsyncStream<URL>.makeStream()
-    let servingFirst = Task {
-      try await first.serve(firstRequest) { continuation.yield($0) }
-    }
-    var iterator = launches.makeAsyncIterator()
-    let nextLaunch = await iterator.next()
-    let firstURL = try XCTUnwrap(nextLaunch)
+    let (firstURL, servingFirst) = try await startWebServer(first, firstRequest)
     let port = try XCTUnwrap(firstURL.port)
 
     let probeGroup = MultiThreadedEventLoopGroup(numberOfThreads: 1)
@@ -2834,15 +2705,13 @@ final class WebBackendTests: XCTestCase {
 
     let second = KhorosWebServer()
     let secondRequest = WebLaunchRequest(
-      canonicalRoot: URL(
-        fileURLWithPath: "/tmp/mikrokhoros-web-second-\(UUID().uuidString)",
-        isDirectory: true
-      ),
+      canonicalRoot: isolatedWebRoot("second"),
       portSelection: .explicit(port)
     )
     do {
       try await second.serve(secondRequest) { _ in
         XCTFail("a colliding listener unexpectedly launched")
+        Task { await second.stop() }
       }
       XCTFail("a colliding listener unexpectedly succeeded")
     } catch let error as WebServingError {
@@ -2854,7 +2723,6 @@ final class WebBackendTests: XCTestCase {
 
     await first.stop()
     try await servingFirst.value
-    continuation.finish()
 
     let relaunched = Task {
       try await second.serve(secondRequest) { launchURL in
@@ -2878,10 +2746,7 @@ final class WebBackendTests: XCTestCase {
 
     let server = KhorosWebServer()
     let request = WebLaunchRequest(
-      canonicalRoot: URL(
-        fileURLWithPath: "/tmp/mikrokhoros-web-other-listener-\(UUID().uuidString)",
-        isDirectory: true
-      ),
+      canonicalRoot: isolatedWebRoot("other-listener"),
       portSelection: .explicit(port)
     )
 
@@ -2889,6 +2754,7 @@ final class WebBackendTests: XCTestCase {
     do {
       try await server.serve(request) { _ in
         XCTFail("a listener collision unexpectedly launched")
+        Task { await server.stop() }
       }
       XCTFail("a listener collision unexpectedly succeeded")
       servingError = nil
@@ -2903,28 +2769,320 @@ final class WebBackendTests: XCTestCase {
     try? await group.shutdownGracefully()
   }
 
-  func testUnreachableBindProbeMapsToGenericBindFailure() {
+  func testLoopbackCollisionProbeUsesHEADWithoutReadingAStaticBody() async throws {
+    let method = LockedProbeMethod()
+    let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
+    let listener = try await ServerBootstrap(group: group)
+      .serverChannelOption(.backlog, value: 8)
+      .childChannelInitializer { channel in
+        channel.pipeline.addHandler(
+          PlainHTTPPortListener { line in
+            method.record(line)
+          })
+      }
+      .bind(host: "127.0.0.1", port: 0)
+      .get()
+    let port = try XCTUnwrap(listener.localAddress?.port)
+    defer {
+      Task {
+        try? await listener.close()
+        try? await group.shutdownGracefully()
+      }
+    }
+
+    let result = await WebListenerProbe.classify(port: port, group: group)
+    XCTAssertEqual(result, .other)
+    XCTAssertEqual(method.value, "HEAD")
+  }
+
+  func testUnreachableBindProbeMapsToPortReleasing() {
     XCTAssertEqual(
       WebListenerProbe.servingError(for: 47_568, result: .unreachable),
-      .bindFailed
+      .portReleasing(port: 47_568)
     )
+  }
+
+  func testBindDiagnosticRetainsOnlyItsStageAndTypedOSCode() {
+    let initial = WebBindDiagnostic(stage: .initialBind, osCode: 48)
+    XCTAssertEqual(initial.stage, .initialBind)
+    XCTAssertEqual(initial.osCode, 48)
+    let line = WebBindDiagnostics.redactedLine(initial)
+    XCTAssertEqual(line, "web bind failed stage=initial-bind os_code=48\n")
+    XCTAssertFalse(line.contains("127.0.0.1"))
+    XCTAssertFalse(line.contains("47567"))
+    XCTAssertFalse(line.contains("/"))
+
+    let retry = WebBindDiagnostic(stage: .retryBind, osCode: nil)
+    XCTAssertEqual(
+      WebBindDiagnostics.redactedLine(retry),
+      "web bind failed stage=retry-bind os_code=unknown\n"
+    )
+  }
+
+  func testRealSocketRejectsPipeliningWithA400AndRequestID() async throws {
+    try await withRunningWebServer { _, port in
+      let request = Data(
+        ("GET / HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nConnection: keep-alive\r\n\r\n"
+          + "GET / HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nConnection: close\r\n\r\n").utf8
+      )
+      let response = try await rawHTTPExchange(port: port, request: request)
+      let text = String(decoding: response, as: UTF8.self).lowercased()
+      XCTAssertTrue(text.contains("http/1.1 400 bad request"))
+      XCTAssertTrue(text.contains("x-mikrokhoros-request-id:"))
+      XCTAssertTrue(text.contains("connection: close"))
+      XCTAssertTrue(text.contains("{\"error\":\"request_rejected\"}"))
+    }
+  }
+
+  func testRealSocketReturns413ForADeclaredOversizedBody() async throws {
+    try await withRunningWebServer { _, port in
+      let request = Data(
+        ("POST /api/v1/worlds HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n"
+          + "Content-Type: application/json\r\nContent-Length: 65537\r\n"
+          + "Connection: close\r\n\r\n").utf8
+      )
+      let response = try await rawHTTPExchange(port: port, request: request)
+      let text = String(decoding: response, as: UTF8.self).lowercased()
+      XCTAssertTrue(text.contains("http/1.1 413"))
+      XCTAssertTrue(text.contains("x-mikrokhoros-request-id:"))
+      XCTAssertTrue(text.contains("content-type: application/json"))
+      XCTAssertTrue(text.contains("{\"error\":\"request_rejected\"}"))
+    }
+  }
+
+  func testRealSocketReturns431ForOversizedHeaders() async throws {
+    try await withRunningWebServer { _, port in
+      let filler = String(repeating: "a", count: 17_000)
+      let request = Data(
+        ("GET / HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nX-Filler: \(filler)\r\n"
+          + "Connection: close\r\n\r\n").utf8
+      )
+      let response = try await rawHTTPExchange(port: port, request: request)
+      let text = String(decoding: response, as: UTF8.self).lowercased()
+      XCTAssertTrue(text.contains("http/1.1 431"))
+      XCTAssertTrue(text.contains("x-mikrokhoros-request-id:"))
+      XCTAssertTrue(text.contains("{\"error\":\"request_rejected\"}"))
+    }
+  }
+
+  func testRealSocketClosesAnIncompleteRequestAfterTheAbsoluteDeadline() async throws {
+    try await withRunningWebServer { _, port in
+      let request = Data(
+        "GET / HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n".utf8
+      )
+      let response = try await rawHTTPExchange(
+        port: port,
+        request: request,
+        timeout: .seconds(7)
+      )
+      XCTAssertTrue(response.isEmpty)
+    }
+  }
+
+  func testRealSocketStartsAFreshIncompleteDeadlineForEachKeepAliveMessage() async throws {
+    try await withRunningWebServer { _, port in
+      let firstRequest = Data(
+        "GET / HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nConnection: keep-alive\r\n\r\n".utf8
+      )
+      try await withRawHTTPClient(port: port, request: firstRequest) { client, channel in
+        let receivedOK = await client.waitUntilContains("HTTP/1.1 200 OK")
+        XCTAssertTrue(receivedOK)
+
+        // The first message is complete, so an idle keep-alive connection must
+        // not consume the next message's five-second budget.  The old
+        // connection-scoped timer would close this connection at roughly five
+        // seconds after accept, only two seconds after this second message
+        // begins.
+        try await Task.sleep(for: .seconds(3))
+        let secondPrefix = Data(
+          "GET / HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n".utf8
+        )
+        try await client.send(secondPrefix, on: channel)
+        try await Task.sleep(for: .seconds(3))
+        XCTAssertFalse(client.isClosed())
+      }
+    }
+  }
+
+  func testCancellationInsensitiveStreamIsJoinedBeforeStopAndCannotWriteAfterClose()
+    async throws
+  {
+    let service = CancellationInsensitiveStreamService()
+    let root = temporaryProductRoot("cancellation-insensitive-stream")
+    let server = KhorosWebServer(webCapabilities: service)
+    let request = WebLaunchRequest(canonicalRoot: root, portSelection: .available)
+    let (launch, serving) = try await startWebServer(server, request)
+
+    do {
+      let port = try XCTUnwrap(launch.port)
+      let streamBody = Data(#"{"operationID":"stream.fixture","fields":{}}"#.utf8)
+      let streamRequest =
+        Data(
+          ("POST /api/v1/web/report-follow HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n"
+            + "Origin: http://127.0.0.1:\(port)\r\n"
+            + "Content-Type: application/json\r\nContent-Length: \(streamBody.count)\r\n"
+            + "Connection: keep-alive\r\n\r\n")
+            .utf8
+        ) + streamBody
+      try await withRawHTTPClient(port: port, request: streamRequest) { client, channel in
+        await service.state.waitUntilStarted()
+
+        let stopCount = LockedLaunchCounter()
+        let stopping = Task {
+          await server.stop()
+          stopCount.record()
+        }
+        // The registry gives an active request two seconds before it sends
+        // cancellation.  Keep the server waiting past that threshold so this
+        // regression proves the iterator itself remains owned and joined,
+        // rather than merely observing a producer that happened to finish
+        // during the grace window.
+        try await Task.sleep(for: .milliseconds(2_250))
+        XCTAssertEqual(stopCount.value, 0)
+
+        await service.state.releaseProducer()
+        await stopping.value
+        XCTAssertEqual(stopCount.value, 1)
+        let producerFinished = await service.state.isFinished()
+        XCTAssertTrue(producerFinished)
+        let responseText = String(decoding: client.data(), as: UTF8.self)
+        XCTAssertFalse(responseText.contains("late"))
+      }
+      try await serving.value
+    } catch {
+      await server.stop()
+      _ = try? await serving.value
+      throw error
+    }
+    try? FileManager.default.removeItem(at: root)
+  }
+
+  func testCancellationResponsiveInfiniteStreamStopsWithoutManualRelease() async throws {
+    let service = CancellationResponsiveInfiniteStreamService()
+    let root = temporaryProductRoot("cancellation-responsive-stream")
+    let server = KhorosWebServer(webCapabilities: service)
+    let request = WebLaunchRequest(canonicalRoot: root, portSelection: .available)
+    let (launch, serving) = try await startWebServer(server, request)
+
+    do {
+      let port = try XCTUnwrap(launch.port)
+      let streamBody = Data(#"{"operationID":"stream.infinite","fields":{}}"#.utf8)
+      let streamRequest =
+        Data(
+          ("POST /api/v1/web/report-follow HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n"
+            + "Origin: http://127.0.0.1:\(port)\r\n"
+            + "Content-Type: application/json\r\nContent-Length: \(streamBody.count)\r\n"
+            + "Connection: keep-alive\r\n\r\n")
+            .utf8
+        ) + streamBody
+      try await withRawHTTPClient(port: port, request: streamRequest) { client, _ in
+        await service.state.waitUntilStarted()
+
+        let stopStart = ContinuousClock.now
+        await server.stop()
+        let stopDuration = ContinuousClock.now - stopStart
+        XCTAssertLessThan(stopDuration, .seconds(3))
+        let producerFinished = await service.state.isFinished()
+        XCTAssertTrue(producerFinished)
+        XCTAssertTrue(client.isClosed())
+      }
+      try await serving.value
+    } catch {
+      await server.stop()
+      _ = try? await serving.value
+      try? FileManager.default.removeItem(at: root)
+      throw error
+    }
+    try? FileManager.default.removeItem(at: root)
+  }
+
+  func testIncompleteKeepAliveMessageClosesDuringAnActiveStream() async throws {
+    let service = CancellationInsensitiveStreamService()
+    let root = temporaryProductRoot("stream-incomplete-next-message")
+    let server = KhorosWebServer(webCapabilities: service)
+    let request = WebLaunchRequest(canonicalRoot: root, portSelection: .available)
+    let (launch, serving) = try await startWebServer(server, request)
+
+    do {
+      let port = try XCTUnwrap(launch.port)
+      let streamBody = Data(#"{"operationID":"stream.fixture","fields":{}}"#.utf8)
+      let streamRequest =
+        Data(
+          ("POST /api/v1/web/report-follow HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n"
+            + "Origin: http://127.0.0.1:\(port)\r\n"
+            + "Content-Type: application/json\r\nContent-Length: \(streamBody.count)\r\n"
+            + "Connection: keep-alive\r\n\r\n")
+            .utf8
+        ) + streamBody
+      try await withRawHTTPClient(port: port, request: Data()) { client, channel in
+        let partialSecondRequest = Data(
+          "GET / HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n".utf8
+        )
+        // Deliberately send the complete streaming request and the partial
+        // next request in one socket write. NIO's decoder retains the latter
+        // internally, so the raw timeout account must preserve it across the
+        // first request end event.
+        try await client.send(streamRequest + partialSecondRequest, on: channel)
+        await service.state.waitUntilStarted()
+        try await Task.sleep(for: .seconds(5.5))
+        XCTAssertTrue(client.isClosed())
+
+        await service.state.releaseProducer()
+      }
+      await server.stop()
+      try await serving.value
+    } catch {
+      await service.state.releaseProducer()
+      await server.stop()
+      _ = try? await serving.value
+      throw error
+    }
+    try? FileManager.default.removeItem(at: root)
+  }
+
+  func testKeepAliveConnectionQuiescesOnStopAndExactPortRestarts() async throws {
+    let server = KhorosWebServer()
+    let root = temporaryProductRoot("keep-alive-stop")
+    let request = WebLaunchRequest(canonicalRoot: root, portSelection: .available)
+    let (launch, serving) = try await startWebServer(server, request)
+    let port = try XCTUnwrap(launch.port)
+
+    do {
+      try await withRawHTTPClient(
+        port: port,
+        request: Data(
+          "GET / HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nConnection: keep-alive\r\n\r\n".utf8
+        )
+      ) { client, _ in
+        let received = await client.waitUntilContains("HTTP/1.1 200 OK")
+        XCTAssertTrue(received)
+        await server.stop()
+        try await serving.value
+      }
+
+      let restart = Task {
+        try await server.serve(
+          WebLaunchRequest(canonicalRoot: root, portSelection: .explicit(port))
+        ) { _ in
+          Task { await server.stop() }
+        }
+      }
+      try await restart.value
+    } catch {
+      await server.stop()
+      _ = try? await serving.value
+      throw error
+    }
+    try? FileManager.default.removeItem(at: root)
   }
 
   func testLoopbackServerRejectsASecondStartWithoutReplacingTheActiveListener() async throws {
     let server = KhorosWebServer()
     let request = WebLaunchRequest(
-      canonicalRoot: URL(fileURLWithPath: "/tmp/mikrokhoros-web-loopback", isDirectory: true),
+      canonicalRoot: isolatedWebRoot("loopback"),
       portSelection: .available
     )
-    let (launches, launchContinuation) = AsyncStream<URL>.makeStream()
-    let serving = Task {
-      try await server.serve(request) { launchURL in
-        launchContinuation.yield(launchURL)
-      }
-    }
-    var iterator = launches.makeAsyncIterator()
-    let nextLaunch = await iterator.next()
-    let launchURL = try XCTUnwrap(nextLaunch)
+    let (launchURL, serving) = try await startWebServer(server, request)
     XCTAssertEqual(launchURL.host, "127.0.0.1")
 
     do {
@@ -2938,7 +3096,6 @@ final class WebBackendTests: XCTestCase {
 
     await server.stop()
     try await serving.value
-    launchContinuation.finish()
   }
 
   func testLoopbackServerJoinsOverlappingStopsBeforeReturningAndCanRestart() async throws {
@@ -2947,21 +3104,10 @@ final class WebBackendTests: XCTestCase {
       await gate.observe(event)
     })
     let request = WebLaunchRequest(
-      canonicalRoot: URL(
-        fileURLWithPath: "/tmp/mikrokhoros-web-joined-stop-\(UUID().uuidString)",
-        isDirectory: true
-      ),
+      canonicalRoot: isolatedWebRoot("joined-stop"),
       portSelection: .available
     )
-    let (launches, launchContinuation) = AsyncStream<URL>.makeStream()
-    let serving = Task {
-      try await server.serve(request) { launchURL in
-        launchContinuation.yield(launchURL)
-      }
-    }
-    var iterator = launches.makeAsyncIterator()
-    let firstLaunch = await iterator.next()
-    _ = try XCTUnwrap(firstLaunch)
+    let (_, serving) = try await startWebServer(server, request)
 
     let owningStop = Task { await server.stop() }
     await gate.waitUntilShutdownCompletionIsHeld()
@@ -2982,7 +3128,6 @@ final class WebBackendTests: XCTestCase {
     }
     try await restarted.value
     XCTAssertEqual(restartLaunches.value, 1)
-    launchContinuation.finish()
   }
 
   func testLoopbackServerDoesNotLaunchAfterStopWinsBeforeCallback() async throws {
@@ -2992,19 +3137,24 @@ final class WebBackendTests: XCTestCase {
       await gate.observe(event)
     })
     let request = WebLaunchRequest(
-      canonicalRoot: URL(
-        fileURLWithPath: "/tmp/mikrokhoros-web-suppressed-launch-\(UUID().uuidString)",
-        isDirectory: true
-      ),
+      canonicalRoot: isolatedWebRoot("suppressed-launch"),
       portSelection: .available
     )
     let serving = Task {
-      try await server.serve(request) { _ in
-        launches.record()
+      do {
+        try await server.serve(request) { _ in
+          launches.record()
+        }
+      } catch {
+        await gate.startupFailed()
+        throw error
       }
     }
 
-    await gate.waitUntilLaunchCallbackIsHeld()
+    guard await gate.waitUntilLaunchCallbackIsHeld() else {
+      try await serving.value
+      return XCTFail("server exited before launch")
+    }
     let stopping = Task { await server.stop() }
     await gate.waitUntilShutdownCompletionIsObserved()
     await stopping.value
@@ -3110,14 +3260,183 @@ final class WebBackendTests: XCTestCase {
     )
   }
 
-  private struct AuthenticatedFixture {
-    let router: KhorosWebRouter
-    let layout: ProductLayout
-    let cookie: String
+  private struct RawSocketTimeout: Error {}
+
+  private final class RawHTTPClient: ChannelInboundHandler, @unchecked Sendable {
+    typealias InboundIn = ByteBuffer
+    typealias OutboundOut = ByteBuffer
+
+    private let request: Data
+    private let lock = NSLock()
+    private var received = Data()
+    private var closed = false
+    private var waiters: [(needle: String, continuation: CheckedContinuation<Bool, Never>)] = []
+
+    init(request: Data) {
+      self.request = request
+    }
+
+    func channelActive(context: ChannelHandlerContext) {
+      var buffer = context.channel.allocator.buffer(capacity: request.count)
+      buffer.writeBytes(request)
+      context.channel.writeAndFlush(buffer, promise: nil)
+    }
+
+    func send(_ request: Data, on channel: Channel) async throws {
+      var buffer = channel.allocator.buffer(capacity: request.count)
+      buffer.writeBytes(request)
+      try await channel.writeAndFlush(buffer).get()
+    }
+
+    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+      var buffer = Self.unwrapInboundIn(data)
+      let bytes = buffer.readBytes(length: buffer.readableBytes) ?? []
+      let pending = lock.withLock { () -> [CheckedContinuation<Bool, Never>] in
+        received.append(contentsOf: bytes)
+        let text = String(decoding: received, as: UTF8.self)
+        var matching: [CheckedContinuation<Bool, Never>] = []
+        waiters.removeAll { waiter in
+          guard text.contains(waiter.needle) else { return false }
+          matching.append(waiter.continuation)
+          return true
+        }
+        return matching
+      }
+      for continuation in pending { continuation.resume(returning: true) }
+    }
+
+    func channelInactive(context: ChannelHandlerContext) {
+      let pending = lock.withLock { () -> [CheckedContinuation<Bool, Never>] in
+        closed = true
+        let pending = waiters.map(\.continuation)
+        waiters.removeAll()
+        return pending
+      }
+      for continuation in pending { continuation.resume(returning: false) }
+      context.fireChannelInactive()
+    }
+
+    func waitUntilContains(_ needle: String) async -> Bool {
+      await withCheckedContinuation { continuation in
+        let result = lock.withLock { () -> Bool? in
+          let text = String(decoding: received, as: UTF8.self)
+          if text.contains(needle) { return true }
+          if closed { return false }
+          waiters.append((needle: needle, continuation: continuation))
+          return nil
+        }
+        if let result { continuation.resume(returning: result) }
+      }
+    }
+
+    func data() -> Data {
+      lock.withLock { received }
+    }
+
+    func isClosed() -> Bool {
+      lock.withLock { closed }
+    }
   }
 
-  private func sessionCookieHeader(port: Int, value: String) -> String {
-    "khoros_session_\(port)=\(value)"
+  private func withRunningWebServer<Result>(
+    webCapabilities: (any WebCapabilityServing)? = nil,
+    operation: (KhorosWebServer, Int) async throws -> Result
+  ) async throws -> Result {
+    let root = temporaryProductRoot("real-socket")
+    let server = KhorosWebServer(webCapabilities: webCapabilities)
+    let request = WebLaunchRequest(canonicalRoot: root, portSelection: .available)
+    let (launch, serving) = try await startWebServer(server, request)
+    do {
+      let port = try XCTUnwrap(launch.port)
+      let result = try await operation(server, port)
+      await server.stop()
+      try await serving.value
+      try? FileManager.default.removeItem(at: root)
+      return result
+    } catch {
+      await server.stop()
+      _ = try? await serving.value
+      try? FileManager.default.removeItem(at: root)
+      throw error
+    }
+  }
+
+  private func withRawHTTPClient<Result>(
+    port: Int,
+    request: Data,
+    operation: (RawHTTPClient, Channel) async throws -> Result
+  ) async throws -> Result {
+    let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
+    let client = RawHTTPClient(request: request)
+    let channel: Channel
+    do {
+      channel = try await ClientBootstrap(group: group)
+        .channelInitializer { channel in channel.pipeline.addHandler(client) }
+        .connect(host: "127.0.0.1", port: port)
+        .get()
+    } catch {
+      try? await group.shutdownGracefully()
+      throw error
+    }
+    do {
+      let result = try await operation(client, channel)
+      try? await channel.close()
+      try? await group.shutdownGracefully()
+      return result
+    } catch {
+      try? await channel.close()
+      try? await group.shutdownGracefully()
+      throw error
+    }
+  }
+
+  private func rawHTTPExchange(
+    port: Int,
+    request: Data,
+    timeout: Duration = .seconds(3)
+  ) async throws -> Data {
+    try await withRawHTTPClient(port: port, request: request) { client, channel in
+      try await withThrowingTaskGroup(of: Void.self) { group in
+        group.addTask { try await channel.closeFuture.get() }
+        group.addTask {
+          try await Task.sleep(for: timeout)
+          try? await channel.close()
+          throw RawSocketTimeout()
+        }
+        _ = try await group.next()
+        group.cancelAll()
+      }
+      return client.data()
+    }
+  }
+
+  private struct DirectFixture {
+    let router: KhorosWebRouter
+    let layout: ProductLayout
+  }
+
+  private func isolatedWebRoot(_ label: String) -> URL {
+    let root = temporaryProductRoot(label)
+    addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+    return root
+  }
+
+  /// Close the launch stream even when the server throws before its callback.
+  /// Awaiting the task then reports the real startup error to XCTest.
+  private func startWebServer(
+    _ server: KhorosWebServer, _ request: WebLaunchRequest
+  ) async throws -> (URL, Task<Void, Error>) {
+    let (launches, continuation) = AsyncStream<URL>.makeStream()
+    let serving = Task {
+      defer { continuation.finish() }
+      try await server.serve(request) { continuation.yield($0) }
+    }
+    var iterator = launches.makeAsyncIterator()
+    guard let url = await iterator.next() else {
+      try await serving.value
+      throw CancellationError()
+    }
+    return (url, serving)
   }
 
   private func temporaryProductRoot(_ label: String) -> URL {
@@ -3127,49 +3446,24 @@ final class WebBackendTests: XCTestCase {
     )
   }
 
-  private func authenticatedFixture(
+  private func directFixture(
     root: URL,
     port: Int,
     commandConsole: (any WorldCommandConsoleServing)? = nil,
     webCapabilities: (any WebCapabilityServing)? = nil
-  ) throws -> AuthenticatedFixture {
+  ) throws -> DirectFixture {
     let layout = ProductLayout(canonicalRoot: root)
-    let sessions = WebSessionStore()
     let router = KhorosWebRouter(
       projection: WorldProjectionService(layout: layout),
       commandConsole: commandConsole,
-      webCapabilities: webCapabilities,
-      sessions: sessions
+      webCapabilities: webCapabilities
     )
     router.setEndpoint(port: port)
-    let token = router.installBootstrapToken()
-    let session = router.route(
-      KhorosWebRequest(
-        method: "POST",
-        uri: "/api/v1/session",
-        headers: [
-          "host": ["127.0.0.1:\(port)"],
-          "origin": ["http://127.0.0.1:\(port)"],
-          "content-type": ["application/json"],
-        ],
-        body: Data(#"{"token":"\#(token)"}"#.utf8)
-      )
-    )
-    XCTAssertEqual(session.statusCode, 200)
-    let setCookie = try XCTUnwrap(session.headers["set-cookie"])
-    XCTAssertTrue(setCookie.hasPrefix("khoros_session_\(port)="))
-    let cookie = try XCTUnwrap(
-      setCookie.split(separator: ";", maxSplits: 1).first?
-        .split(separator: "=", maxSplits: 1).last
-    )
-    XCTAssertEqual(cookie.count, 64)
-    XCTAssertTrue(cookie.allSatisfy(\.isHexDigit))
-    return AuthenticatedFixture(router: router, layout: layout, cookie: String(cookie))
+    return DirectFixture(router: router, layout: layout)
   }
 
   private func worldCreationRequest(
     port: Int,
-    cookie: String,
     body: Data,
     uri: String = "/api/v1/worlds",
     headers extraHeaders: [String: [String]] = [:]
@@ -3177,7 +3471,6 @@ final class WebBackendTests: XCTestCase {
     var headers = [
       "host": ["127.0.0.1:\(port)"],
       "origin": ["http://127.0.0.1:\(port)"],
-      "cookie": [sessionCookieHeader(port: port, value: cookie)],
       "content-type": ["application/json"],
     ]
     for (key, values) in extraHeaders {
@@ -3188,13 +3481,11 @@ final class WebBackendTests: XCTestCase {
 
   private func worldAgentOptionsRequest(
     port: Int,
-    cookie: String,
     worldID: String,
     headers extraHeaders: [String: [String]] = [:]
   ) -> KhorosWebRequest {
     var headers = [
-      "host": ["127.0.0.1:\(port)"],
-      "cookie": [sessionCookieHeader(port: port, value: cookie)],
+      "host": ["127.0.0.1:\(port)"]
     ]
     for (key, values) in extraHeaders {
       headers[key] = values
@@ -3217,7 +3508,6 @@ final class WebBackendTests: XCTestCase {
 
   private func worldAgentAdditionRequest(
     port: Int,
-    cookie: String,
     worldID: String? = nil,
     agentID: String? = nil,
     x: Int = 0,
@@ -3236,7 +3526,6 @@ final class WebBackendTests: XCTestCase {
     var headers = [
       "host": ["127.0.0.1:\(port)"],
       "origin": ["http://127.0.0.1:\(port)"],
-      "cookie": [sessionCookieHeader(port: port, value: cookie)],
       "content-type": ["application/json"],
     ]
     for (key, values) in extraHeaders {
@@ -3263,7 +3552,6 @@ final class WebBackendTests: XCTestCase {
 
   private func worldCommandRequest(
     port: Int,
-    cookie: String,
     body: Data,
     endpoint: String,
     method: String = "POST",
@@ -3272,7 +3560,6 @@ final class WebBackendTests: XCTestCase {
     var headers = [
       "host": ["127.0.0.1:\(port)"],
       "origin": ["http://127.0.0.1:\(port)"],
-      "cookie": [sessionCookieHeader(port: port, value: cookie)],
       "content-type": ["application/json"],
     ]
     for (key, values) in extraHeaders {
@@ -3292,7 +3579,6 @@ final class WebBackendTests: XCTestCase {
 
   private func webRequest(
     port: Int,
-    cookie: String,
     body: Data,
     endpoint: String,
     method: String = "POST",
@@ -3301,7 +3587,6 @@ final class WebBackendTests: XCTestCase {
     var headers = [
       "host": ["127.0.0.1:\(port)"],
       "origin": ["http://127.0.0.1:\(port)"],
-      "cookie": [sessionCookieHeader(port: port, value: cookie)],
       "content-type": ["application/json"],
     ]
     for (key, values) in extraHeaders {
@@ -3479,6 +3764,7 @@ final class WebBackendTests: XCTestCase {
 
   private actor LoopbackLaunchGate {
     private var launchCallbackHeld = false
+    private var launchFailed = false
     private var launchCallbackReleased = false
     private var shutdownCompletionObserved = false
     private var launchCallbackWaiter: CheckedContinuation<Void, Never>?
@@ -3504,11 +3790,19 @@ final class WebBackendTests: XCTestCase {
       }
     }
 
-    func waitUntilLaunchCallbackIsHeld() async {
-      guard !launchCallbackHeld else { return }
-      await withCheckedContinuation { continuation in
-        launchCallbackWaiter = continuation
+    func startupFailed() {
+      launchFailed = true
+      launchCallbackWaiter?.resume()
+      launchCallbackWaiter = nil
+    }
+
+    func waitUntilLaunchCallbackIsHeld() async -> Bool {
+      if !launchCallbackHeld && !launchFailed {
+        await withCheckedContinuation { continuation in
+          launchCallbackWaiter = continuation
+        }
       }
+      return launchCallbackHeld
     }
 
     func waitUntilShutdownCompletionIsObserved() async {
@@ -3590,10 +3884,35 @@ final class WebBackendTests: XCTestCase {
     typealias InboundIn = ByteBuffer
     typealias OutboundOut = ByteBuffer
 
+    private let onRequest: ((String) -> Void)?
+
+    init(_ onRequest: ((String) -> Void)? = nil) {
+      self.onRequest = onRequest
+    }
+
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+      var request = unwrapInboundIn(data)
+      if let line = request.readString(length: request.readableBytes)?
+        .split(separator: " ", maxSplits: 1).first
+      {
+        onRequest?(String(line))
+      }
       var response = context.channel.allocator.buffer(capacity: 64)
       response.writeString("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
       context.writeAndFlush(wrapOutboundOut(response), promise: nil)
+    }
+  }
+
+  private final class LockedProbeMethod: @unchecked Sendable {
+    private let lock = NSLock()
+    private var method: String?
+
+    func record(_ value: String) {
+      lock.withLock { method = value }
+    }
+
+    var value: String? {
+      lock.withLock { method }
     }
   }
 
@@ -3610,9 +3929,7 @@ final class WebBackendTests: XCTestCase {
         request.portSelection.requestedPort == 0
         ? 49_123
         : request.portSelection.requestedPort
-      onLaunch(
-        URL(string: "http://127.0.0.1:\(port)/#token=\(String(repeating: "a", count: 64))")!
-      )
+      onLaunch(URL(string: "http://127.0.0.1:\(port)/")!)
     }
 
     func stop() async {}
@@ -3659,6 +3976,241 @@ final class WebBackendTests: XCTestCase {
 
     func readLine(prompt: String, hidden: Bool) throws -> String? { nil }
     func readStandardInputToEnd() throws -> Data { Data() }
+  }
+
+  private actor DelayedStreamState {
+    private var producerStarted = false
+    private var producerFinished = false
+    private var producerYielded = false
+    private var releaseRequested = false
+    private var startedWaiter: CheckedContinuation<Void, Never>?
+    private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func markStarted() {
+      producerStarted = true
+      startedWaiter?.resume()
+      startedWaiter = nil
+    }
+
+    func waitUntilStarted() async {
+      guard !producerStarted else { return }
+      await withCheckedContinuation { continuation in
+        startedWaiter = continuation
+      }
+    }
+
+    func waitForRelease() async {
+      guard !releaseRequested else { return }
+      // Deliberately ignore Task cancellation.  The web server must retain the
+      // relay and wait for this transaction boundary instead of detaching an
+      // inner producer when it cancels the request task.
+      await withCheckedContinuation { continuation in
+        releaseWaiters.append(continuation)
+      }
+    }
+
+    func releaseProducer() {
+      releaseRequested = true
+      let waiters = releaseWaiters
+      releaseWaiters.removeAll()
+      for waiter in waiters { waiter.resume() }
+    }
+
+    func markFinished() {
+      producerFinished = true
+    }
+
+    func nextOutputAfterRelease() -> String? {
+      guard !producerYielded else { return nil }
+      producerYielded = true
+      producerFinished = true
+      return "late"
+    }
+
+    func isFinished() -> Bool {
+      producerFinished
+    }
+  }
+
+  private final class CancellationInsensitiveStreamService: WebCapabilityServing,
+    @unchecked Sendable
+  {
+    let state = DelayedStreamState()
+    private let descriptor: WebCapabilityDescriptor
+
+    init() {
+      descriptor = WebCapabilityDescriptor(
+        id: "stream.fixture",
+        commandKind: "test.fixture",
+        canonicalPath: ["test", "fixture"],
+        label: "Delayed report",
+        summary: "A cancellation-insensitive stream fixture.",
+        help: "",
+        fields: [],
+        placement: .world,
+        section: "Test",
+        scope: .selectedWorld,
+        interaction: .reportStream
+      )
+    }
+
+    func descriptors(
+      in context: WebCapabilityContext
+    ) throws -> [WebCapabilityDescriptor] {
+      [descriptor]
+    }
+
+    func completions(
+      for request: WebCapabilityCompletionRequest,
+      in context: WebCapabilityContext
+    ) async throws -> [WebCapabilityCompletionValue] {
+      []
+    }
+
+    func execute(
+      _ request: WebCapabilityRequest,
+      in context: WebCapabilityContext
+    ) async throws -> WebCapabilityExecutionResult {
+      throw WebCapabilityError.unavailable
+    }
+
+    func prepare(
+      _ request: WebCapabilityRequest,
+      in context: WebCapabilityContext
+    ) async throws -> WebCapabilityPlan {
+      throw WebCapabilityError.unavailable
+    }
+
+    func commit(
+      _ request: WebCapabilityCommitRequest,
+      in context: WebCapabilityContext
+    ) async throws -> WebCapabilityExecutionResult {
+      throw WebCapabilityError.unavailable
+    }
+
+    func reportStream(
+      _ request: WebCapabilityRequest,
+      in context: WebCapabilityContext
+    ) async throws -> AsyncThrowingStream<String, Error> {
+      let state = self.state
+      // The provider's work is an async iterator operation rather than an
+      // unstructured producer.  The HTTP request task therefore owns the
+      // operation and the server can join it during graceful shutdown.
+      return AsyncThrowingStream(unfolding: {
+        await state.markStarted()
+        await state.waitForRelease()
+        return await state.nextOutputAfterRelease()
+      })
+    }
+  }
+
+  private actor InfiniteStreamState {
+    private var producerStarted = false
+    private var producerFinished = false
+    private var startedWaiter: CheckedContinuation<Void, Never>?
+
+    func nextChunk() async -> String? {
+      guard !producerStarted else { return await waitForNextChunk() }
+      producerStarted = true
+      startedWaiter?.resume()
+      startedWaiter = nil
+      return await waitForNextChunk()
+    }
+
+    func waitUntilStarted() async {
+      guard !producerStarted else { return }
+      await withCheckedContinuation { continuation in
+        startedWaiter = continuation
+      }
+    }
+
+    func isFinished() -> Bool {
+      producerFinished
+    }
+
+    private func waitForNextChunk() async -> String? {
+      do {
+        try await Task.sleep(for: .milliseconds(25))
+      } catch {
+        // The stream is intentionally cancellation-responsive.  Mark the
+        // producer before returning so the shutdown test can prove that the
+        // relay observed cancellation rather than merely closing its socket.
+        producerFinished = true
+        return nil
+      }
+      guard !Task.isCancelled else {
+        producerFinished = true
+        return nil
+      }
+      return "tick"
+    }
+  }
+
+  private final class CancellationResponsiveInfiniteStreamService: WebCapabilityServing,
+    @unchecked Sendable
+  {
+    let state = InfiniteStreamState()
+    private let descriptor: WebCapabilityDescriptor
+
+    init() {
+      descriptor = WebCapabilityDescriptor(
+        id: "stream.infinite",
+        commandKind: "test.infinite",
+        canonicalPath: ["test", "infinite"],
+        label: "Infinite report",
+        summary: "A cancellation-responsive stream fixture.",
+        help: "",
+        fields: [],
+        placement: .world,
+        section: "Test",
+        scope: .selectedWorld,
+        interaction: .reportStream
+      )
+    }
+
+    func descriptors(
+      in context: WebCapabilityContext
+    ) throws -> [WebCapabilityDescriptor] {
+      [descriptor]
+    }
+
+    func completions(
+      for request: WebCapabilityCompletionRequest,
+      in context: WebCapabilityContext
+    ) async throws -> [WebCapabilityCompletionValue] {
+      []
+    }
+
+    func execute(
+      _ request: WebCapabilityRequest,
+      in context: WebCapabilityContext
+    ) async throws -> WebCapabilityExecutionResult {
+      throw WebCapabilityError.unavailable
+    }
+
+    func prepare(
+      _ request: WebCapabilityRequest,
+      in context: WebCapabilityContext
+    ) async throws -> WebCapabilityPlan {
+      throw WebCapabilityError.unavailable
+    }
+
+    func commit(
+      _ request: WebCapabilityCommitRequest,
+      in context: WebCapabilityContext
+    ) async throws -> WebCapabilityExecutionResult {
+      throw WebCapabilityError.unavailable
+    }
+
+    func reportStream(
+      _ request: WebCapabilityRequest,
+      in context: WebCapabilityContext
+    ) async throws -> AsyncThrowingStream<String, Error> {
+      let state = self.state
+      return AsyncThrowingStream(unfolding: {
+        await state.nextChunk()
+      })
+    }
   }
 
   private final class StubWebCapabilityService: WebCapabilityServing,

@@ -41,7 +41,24 @@ public struct PurchaseResult {
   public let item: MikroObject
   public let price: Decimal
   public let restocked: MikroObject?
+  /// Every concrete object created by the purchase's immediate refill. The
+  /// legacy `restocked` accessor remains the first item for older callers.
+  public let restockedObjects: [MikroObject]
   public let creditRecord: SignedCreditRecord
+
+  public init(
+    item: MikroObject,
+    price: Decimal,
+    restocked: MikroObject?,
+    restockedObjects: [MikroObject]? = nil,
+    creditRecord: SignedCreditRecord
+  ) {
+    self.item = item
+    self.price = price
+    self.restockedObjects = restockedObjects ?? restocked.map { [$0] } ?? []
+    self.restocked = self.restockedObjects.first
+    self.creditRecord = creditRecord
+  }
 }
 
 private struct WalletCustodyState {
@@ -71,6 +88,11 @@ public final class Harness {
   private var servingActionTicket: UInt64 = 0
   private let runtimeIdentityProvider: () -> String
   private let runtimeDateProvider: () -> Date
+  /// A standalone Harness is still useful for ephemeral test/support graphs,
+  /// but a WorldRuntime must never publish a source-less concrete object.  The
+  /// runtime opts into this guard at construction time so the compatibility
+  /// Harness API does not become a second production materializer.
+  private let requiresMaterializationEvidence: Bool
   private var humanReportHandler: ((MikroObject, HumanObjectReportDraft) throws -> Void)?
   private var objectStateChangeHandler: ((MikroObject) throws -> Void)?
   private var externalEffectHandler: ((String, MikroObject, String, String, Date) throws -> Void)?
@@ -88,12 +110,14 @@ public final class Harness {
     runtimeIdentityProvider: @escaping () -> String = {
       UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
     },
-    runtimeDateProvider: @escaping () -> Date = Date.init
+    runtimeDateProvider: @escaping () -> Date = Date.init,
+    requiresMaterializationEvidence: Bool = false
   ) throws {
     try limits.validate()
     self.limits = limits
     self.runtimeIdentityProvider = runtimeIdentityProvider
     self.runtimeDateProvider = runtimeDateProvider
+    self.requiresMaterializationEvidence = requiresMaterializationEvidence
     self.world = try world ?? createWorld()
     guard self.world.container != nil else {
       throw MikroKhorosError.placement("the world must have container capability")
@@ -101,7 +125,7 @@ public final class Harness {
     guard self.world.parentSpace == nil else {
       throw MikroKhorosError.placement("the root world cannot be placed inside another object")
     }
-    registerTree(self.world)
+    try registerTree(self.world)
     // Credit authority is product-root state owned by the world runtime. A
     // standalone harness starts without an accounting service; callers inject
     // a pinned service through `setCreditService`.
@@ -176,6 +200,7 @@ public final class Harness {
     }
     for root in equipmentRoots {
       try ensureTreeAvailable(root)
+      try validateMaterializationTree(root)
       for member in [root] + root.walkContents() {
         guard equipmentIDs.insert(member.hash).inserted,
           objectRegistry[member.hash] == nil
@@ -199,7 +224,7 @@ public final class Harness {
       throw MikroKhorosError.placement("agent identity is already registered")
     }
     agentRegistry[agent.hash] = agent
-    for root in equipmentRoots { registerTree(root) }
+    for root in equipmentRoots { try registerTree(root) }
     do {
       if let creditService {
         let commitment = try locationIndex().locationCommitment(for: resolvedWallet.hash)
@@ -222,7 +247,6 @@ public final class Harness {
     }
     if let messenger = resolvedBackpack.walkContents()
       .compactMap({ $0 as? MessengerObject })
-      .filter({ $0.origin == .genesis })
       .sorted(by: { $0.hash < $1.hash })
       .first
     {
@@ -444,7 +468,7 @@ public final class Harness {
     guard let messenger = agentMessengerRegistry[agent.hash],
       findObject(messenger.hash) === messenger
     else {
-      throw MikroKhorosError.function("agent has no registered genesis messager.object")
+      throw MikroKhorosError.function("agent has no registered Messenger object")
     }
     return messenger
   }
@@ -481,6 +505,7 @@ public final class Harness {
     } else {
       resolvedEye = try eye ?? EyeObject()
       try ensureTreeAvailable(resolvedEye!)
+      try validateMaterializationTree(resolvedEye!)
     }
     // Agents are occupants, not material objects. They may enter, stand on,
     // and leave a coordinate containing a placed object; `autoAdapt` remains
@@ -492,7 +517,7 @@ public final class Harness {
     if let resolvedEye { try agent.holdings.putPrimary(resolvedEye) }
     agent.isInWorld = true
     agent.hasEnteredWorld = true
-    if let resolvedEye { registerTree(resolvedEye) }
+    if let resolvedEye { try registerTree(resolvedEye) }
     if agent.aiProfile != nil { enqueueLatestUnreadFromCarriedSources(for: agent) }
     return AgentPlacement(requested: requested, actual: actual, adapted: requested != actual)
   }
@@ -507,18 +532,18 @@ public final class Harness {
     guard agentRegistry[agent.hash] === agent else {
       throw MikroKhorosError.profile("agent is not registered with this world")
     }
-    guard let definition = AIAdapterCatalog.definition(id: profile.adapterID) else {
+    let registry = AIAdapterRegistry.loadDefault()
+    try profile.validateAdapterOptions(in: registry)
+    guard let definition = registry.definition(id: profile.adapterID) else {
       throw MikroKhorosError.profile("AI profile references an unknown adapter")
+    }
+    if profile.transport == .roleSeparatedBridge, definition.category == .localCLI {
+      agent.aiProfile = profile
+      enqueueLatestUnreadFromCarriedSources(for: agent)
+      return
     }
     guard definition.transport == profile.transport else {
       throw MikroKhorosError.profile("AI profile transport does not match its adapter")
-    }
-    if definition.requiresRoleSeparatedBridge {
-      guard profile.endpoint != nil, profile.transport == .roleSeparatedBridge else {
-        throw MikroKhorosError.profile(
-          "this coding-agent adapter requires a role-separated HTTP bridge endpoint"
-        )
-      }
     }
     agent.aiProfile = profile
     enqueueLatestUnreadFromCarriedSources(for: agent)
@@ -683,9 +708,11 @@ public final class Harness {
     at coordinate: Coordinate = .origin,
     in space: Space? = nil
   ) throws {
+    try requireMutableObjectIsNotFixedBackpack(object)
     let destination = space ?? world.container!
     try requireRegisteredSpace(destination)
     try ensureTreeAvailable(object)
+    try validateMaterializationTree(object)
     if let blocker = materialBlocker(in: destination, at: coordinate, excluding: nil) {
       throw MikroKhorosError.runtime(
         "placement.occupied",
@@ -695,7 +722,7 @@ public final class Harness {
       )
     }
     try destination.place(object, at: coordinate)
-    registerTree(object)
+    try registerTree(object)
     // A newly placed object has no prior custody state. Registered wallets,
     // however, can be temporarily unplaced during a host transfer; authenticate
     // that transition once the graph has a concrete location again.
@@ -709,6 +736,7 @@ public final class Harness {
     to destination: Coordinate,
     in targetSpace: Space? = nil
   ) throws {
+    try requireMutableObjectIsNotFixedBackpack(object)
     try requireNoActiveAgentInside(object)
     let custodyBefore = try walletCustodySnapshot(for: object)
     let holdingCarrier = agents.first {
@@ -775,11 +803,9 @@ public final class Harness {
   }
 
   public func removeObject(_ object: MikroObject) throws {
+    try requireMutableObjectIsNotFixedBackpack(object)
     guard object !== world else {
       throw MikroKhorosError.placement("the root world cannot be removed")
-    }
-    guard !agents.contains(where: { object === $0.backpack }) else {
-      throw MikroKhorosError.placement("agent-attached objects cannot be removed")
     }
     guard
       !([object] + object.walkContents()).contains(where: { member in
@@ -877,6 +903,7 @@ public final class Harness {
         suggestions: ["move onto an object before running `pickup`"]
       )
     }
+    try requireMutableObjectIsNotFixedBackpack(object)
     try requireAgentObjectAccess(object, for: agent)
     if let lock = object.lockInfo, !lock.permits(agentID: agent.hash) {
       var details = ["object": object.hash, "authority": lock.authority.description]
@@ -914,6 +941,7 @@ public final class Harness {
         suggestions: ["select a holding with an object before running `drop`"]
       )
     }
+    try requireMutableObjectIsNotFixedBackpack(object)
     guard (-1...1).contains(delta.x), (-1...1).contains(delta.y) else {
       throw MikroKhorosError.runtime(
         "drop.delta_invalid",
@@ -950,6 +978,7 @@ public final class Harness {
     guard let object = agent.primaryHeldObject else {
       throw MikroKhorosError.runtime("backpack.store.primary_empty", "the primary holding is empty")
     }
+    try requireMutableObjectIsNotFixedBackpack(object)
     let coordinate = nearestAvailableCoordinate(in: agent.backpack.container!, around: .origin)
     _ = agent.holdings.removePrimary()
     do { try agent.backpack.container!.place(object, at: coordinate) } catch {
@@ -1132,6 +1161,7 @@ public final class Harness {
     else {
       throw MikroKhorosError.runtime("object.unavailable", "the requested object is unavailable")
     }
+    try requireMutableObjectIsNotFixedBackpack(object)
     try requireAgentObjectAccess(object, for: agent)
     guard object !== world,
       !agents.contains(where: { object === $0.backpack || object === $0.wallet }),
@@ -1173,10 +1203,16 @@ public final class Harness {
 
   @discardableResult
   public func stowPrimaryAndSummon(_ hash: String, for agent: Agent) throws -> MikroObject {
-    let target = try validateSummon(hash, for: agent)
     guard let tool = agent.primaryHeldObject else {
       throw MikroKhorosError.runtime("backpack.store.primary_empty", "the primary holding is empty")
     }
+    // Reject the fixed Backpack before resolving the summon target. A malformed
+    // caller can place the attachment in a holding as well as its canonical
+    // equipment role; target resolution builds the location index and would
+    // otherwise surface that derived ambiguity instead of the authoritative
+    // fixed-attachment rule.
+    try requireMutableObjectIsNotFixedBackpack(tool)
+    let target = try validateSummon(hash, for: agent)
     let slot = agent.primaryHoldingNumber
     let coordinate = nearestAvailableCoordinate(in: agent.backpack.container!, around: .origin)
     _ = agent.holdings.removePrimary()
@@ -1225,6 +1261,9 @@ public final class Harness {
         "purchase operation identity conflicts with a non-purchase credit record"
       )
     }
+    guard !itemSelector.isEmpty else {
+      throw MikroKhorosError.runtime("purchase.item_unknown", "an item id is required")
+    }
     let candidates: [String]
     if let replayRecord {
       guard replayRecord.unsigned.causalItemIDs.count == 1,
@@ -1261,21 +1300,15 @@ public final class Harness {
       throw MikroKhorosError.runtime(
         "purchase.item_moved", "the item is no longer inside this shop")
     }
-    let purchaseClaim = ObjectLock(
-      mode: .allowOnly,
-      authority: .system,
-      owner: merchant.hash,
-      reason: "purchased_claim",
-      allowedAgentIDs: [agent.hash],
-      clearsOnPickup: true
+    let purchaseClaim = MerchantObject.purchasedClaimLock(
+      for: merchant.hash,
+      agentID: agent.hash
     )
-    let inventoryAvailable =
-      item.lockInfo
-      == ObjectLock(
-        authority: .system,
-        owner: merchant.hash,
-        reason: "shop_inventory"
-      )
+    let inventoryAvailable = MerchantObject.isSaleableItem(
+      item,
+      in: shop,
+      merchantID: merchant.hash
+    )
     guard inventoryAvailable || (replayRecord != nil && item.lockInfo == purchaseClaim) else {
       throw MikroKhorosError.runtime(
         "purchase.item_unavailable",
@@ -1296,16 +1329,15 @@ public final class Harness {
     }
 
     let walletMode = try creditService.mode(for: walletID)
-    var replacement: MikroObject?
-    var replacementCoordinate: Coordinate?
-    var replacementPrice = price
+    var replacements: [MikroObject] = []
     var restockPlan: InventoryRestockPlan?
+    var standaloneReplacement: (object: MikroObject, coordinate: Coordinate)?
     if let replayRecord {
       guard replayRecord.unsigned.sourceWalletID == walletID,
         replayRecord.unsigned.sourceWalletOwner == agent.hash,
         replayRecord.unsigned.causalMerchantIDs == [merchant.hash],
         replayRecord.unsigned.causalFunctionIDs.contains("merchant.buy"),
-        replayRecord.unsigned.causalFunctionIDs.count <= 2,
+        replayRecord.unsigned.causalFunctionIDs.count <= 10_001,
         replayRecord.unsigned.nominalPurchaseAmount?.minorUnits == amount.minorUnits,
         replayRecord.unsigned.appliedPurchaseAmount?.minorUnits
           == (walletMode == .unlimited ? 0 : amount.minorUnits)
@@ -1317,27 +1349,31 @@ public final class Harness {
       let replacementIDs = replayRecord.unsigned.causalObjectIDs.filter {
         $0 != item.hash && $0 != walletID
       }
-      guard replacementIDs.count <= 1,
+      guard Set(replacementIDs).count == replacementIDs.count,
         Set(replayRecord.unsigned.causalObjectIDs)
-          == Set([item.hash, walletID] + replacementIDs)
+          == Set([item.hash, walletID] + replacementIDs),
+        replacementIDs.count == replayRecord.unsigned.causalObjectIDs.count - 2
       else {
         throw MikroKhorosError.persistence(
           "purchase replay contains an invalid signed replacement identity"
         )
       }
-      replacement = replacementIDs.first.flatMap { findObject($0) }
-      if replacementIDs.first != nil, replacement == nil {
+      replacements = replacementIDs.compactMap { findObject($0) }
+      if replacements.count != replacementIDs.count {
         throw MikroKhorosError.persistence(
           "purchase replay replacement is missing from the world graph"
         )
       }
     } else if item.lineage?.restockRuleID != nil {
       restockPlan = try inventoryRestockHandler?(item, merchant)
-      replacement = restockPlan?.object
-      replacementCoordinate = restockPlan?.coordinate
-      replacementPrice = restockPlan?.price ?? price
+      replacements = restockPlan?.objects ?? []
     } else if merchant.autoRestock {
-      guard inventoryRestockHandler == nil || activeCreditOperation?.actor != .agent else {
+      // Merchant autoRestock is retained only for a standalone Harness which
+      // has no Inventory restock callback and therefore has no durable world
+      // journal to protect.  WorldRuntime always installs the callback, so a
+      // persistent world rejects this unjournaled fresh-copy path regardless
+      // of whether the caller is an agent, human, or system operation.
+      guard inventoryRestockHandler == nil else {
         throw MikroKhorosError.runtime(
           "purchase.restock_not_durable",
           "automatic restock requires an Inventory-backed restock rule in a persistent world",
@@ -1345,20 +1381,33 @@ public final class Harness {
         )
       }
       let fresh = try item.freshCopy(hash: nextRuntimeIdentity())
-      try fresh.lock(authority: .system, owner: merchant.hash, reason: "shop_inventory")
-      replacement = fresh
-      replacementCoordinate = nearestAvailableCoordinate(
+      try fresh.lock(MerchantObject.shopInventoryLock(for: merchant.hash))
+      let coordinate = nearestAvailableCoordinate(
         in: shop.container!, around: .origin, excluding: nil
       )
+      standaloneReplacement = (fresh, coordinate)
+      replacements = [fresh]
     }
 
     var causalFunctionIDs = ["merchant.buy"]
-    if let replacement, let lineage = replacement.lineage,
-      let restockRuleID = lineage.restockRuleID,
-      let coordinate = replacementCoordinate ?? replacement.coordinate,
-      let resolvedPrice = replayRecord == nil
-        ? Optional(replacementPrice) : merchant.prices[replacement.hash]
-    {
+    for (index, replacement) in replacements.enumerated() {
+      guard let lineage = replacement.lineage,
+        let restockRuleID = lineage.restockRuleID
+      else {
+        // Ephemeral standalone-Harness compatibility is intentionally not a
+        // persisted replacement mutation.
+        continue
+      }
+      let plannedEntry =
+        restockPlan?.entries.indices.contains(index) == true
+        ? restockPlan?.entries[index] : nil
+      guard let coordinate = plannedEntry?.coordinate ?? replacement.coordinate,
+        let resolvedPrice = plannedEntry?.price ?? merchant.prices[replacement.hash]
+      else {
+        throw MikroKhorosError.persistence(
+          "purchase replacement has no durable coordinate or price"
+        )
+      }
       let replacementAmount = try MerchantObject.creditAmount(for: resolvedPrice)
       let mutation = WorldPurchaseRestockMutation(
         objectID: replacement.hash,
@@ -1376,17 +1425,11 @@ public final class Harness {
     let creditCheckpoint = creditService.snapshot()
     do {
       if item.lockInfo != purchaseClaim {
-        try item.claimPickup(
-          for: agent.hash,
-          authority: .system,
-          owner: merchant.hash,
-          reason: "purchased_claim",
-          clearsOnPickup: true
-        )
+        try item.lock(purchaseClaim)
       }
       let causalObjectIDs =
         replayRecord?.unsigned.causalObjectIDs
-        ?? [item.hash, walletID] + (replacement.map { [$0.hash] } ?? [])
+        ?? [item.hash, walletID] + replacements.map(\.hash)
       _ = try creditService.deduct(
         walletID: walletID,
         amount: amount,
@@ -1404,25 +1447,52 @@ public final class Harness {
         causalMerchantIDs: [merchant.hash],
         causalItemIDs: [item.hash]
       )
-      if let replacement, let replacementCoordinate {
-        try place(replacement, at: replacementCoordinate, in: shop.container!)
-        try merchant.addPrice(replacementPrice, for: replacement.hash)
+      if replayRecord == nil, let restockPlan {
+        for entry in restockPlan.entries {
+          try place(entry.object, at: entry.coordinate, in: shop.container!)
+          try merchant.addPrice(entry.price, for: entry.object.hash)
+        }
+      }
+      if replayRecord == nil, let standaloneReplacement {
+        try place(
+          standaloneReplacement.object,
+          at: standaloneReplacement.coordinate,
+          in: shop.container!
+        )
+        try merchant.addPrice(price, for: standaloneReplacement.object.hash)
       }
       restockPlan?.commit()
     } catch {
       let operationError = error
+      var rollbackErrors: [String] = []
       item.restoreLock(previousLock)
-      if let replacement {
+      for replacement in replacements.reversed() {
         merchant.removePrice(for: replacement.hash)
         if replacement.parentSpace != nil {
-          try? removeObject(replacement)
+          do {
+            try removeObject(replacement)
+          } catch {
+            // A replacement can already be absent after a partial commit, but
+            // a real removal failure must remain visible.  Silently ignoring
+            // it can leave a concrete, saleable-looking object without a
+            // matching journal record.
+            rollbackErrors.append("\(replacement.hash): \(error)")
+          }
         }
       }
       do {
         try creditService.restore(creditCheckpoint)
       } catch {
-        throw MikroKhorosError.persistence(
-          "purchase rollback could not restore the signed credit checkpoint"
+        rollbackErrors.append("credit checkpoint: \(error)")
+      }
+      guard rollbackErrors.isEmpty else {
+        throw MikroKhorosError.runtime(
+          "purchase.rollback_failed",
+          "the purchase failed and its rollback is incomplete",
+          details: ["failures": rollbackErrors.joined(separator: "; ")],
+          suggestions: [
+            "stop using the affected world until its persisted transaction is recovered"
+          ]
         )
       }
       throw operationError
@@ -1441,7 +1511,8 @@ public final class Harness {
     return PurchaseResult(
       item: item,
       price: price,
-      restocked: replacement,
+      restocked: replacements.first,
+      restockedObjects: replacements,
       creditRecord: creditRecord
     )
   }
@@ -1567,9 +1638,17 @@ public final class Harness {
     let destinationTitle =
       destination.threads.first(where: { $0.id == threadID })?.title
       ?? "Conversation with \(sender.name)"
-    _ = try source.ensureThread(id: threadID, title: sourceTitle)
+    _ = try source.ensureThread(
+      id: threadID,
+      title: sourceTitle,
+      contact: .agent(recipient.hash)
+    )
     if destination !== source {
-      _ = try destination.ensureThread(id: threadID, title: destinationTitle)
+      _ = try destination.ensureThread(
+        id: threadID,
+        title: destinationTitle,
+        contact: .agent(sender.hash)
+      )
     }
 
     let id = nextRuntimeIdentity()
@@ -1627,9 +1706,13 @@ public final class Harness {
     }
   }
 
-  public func selfState(_ agent: Agent) throws -> String {
+  func prepareObservation(_ agent: Agent) throws {
     try requireActive(agent)
     try (agent.space.owner as? LiveWorldObject)?.prepareForInteraction(harness: self)
+  }
+
+  public func selfState(_ agent: Agent) throws -> String {
+    try prepareObservation(agent)
     var lines = [
       "agent:",
       "  id: \(yamlScalar(agent.hash, limit: 128))",
@@ -1835,6 +1918,36 @@ public final class Harness {
     }
   }
 
+  /// The agent's Backpack is an attachment, not a relocatable object.  Keep
+  /// this check at the Harness boundary so every legacy mutation path shares
+  /// the same identity-based rule.  Identity is deliberate: hashes and
+  /// package/type names are not authority for an exact agent attachment.
+  ///
+  /// Walking the complete subtree also closes the bypass where a caller tries
+  /// to move, place, or remove a container that contains the attached
+  /// Backpack.  The traversal is cycle-safe even if a malformed in-memory
+  /// graph was assembled by a test or an untrusted decoder.
+  private func requireMutableObjectIsNotFixedBackpack(_ object: MikroObject) throws {
+    var pending = [object]
+    var visited: Set<ObjectIdentifier> = []
+    let backpacks = agents.map(\.backpack)
+
+    while let current = pending.popLast() {
+      guard visited.insert(ObjectIdentifier(current)).inserted else { continue }
+      if backpacks.contains(where: { $0 === current }) {
+        throw MikroKhorosError.runtime(
+          "object.fixed_agent_attachment",
+          "the agent's Backpack is a fixed attachment and cannot be dropped, moved, or removed",
+          details: ["object": current.hash],
+          suggestions: [
+            "use `backpack open` or `backpack close` to change the agent's active space"
+          ]
+        )
+      }
+      pending.append(contentsOf: current.container?.items.map(\.object) ?? [])
+    }
+  }
+
   private static let holdingNumbers: [HoldingNumber] = [.one, .two, .three, .four]
   private static let maximumBroadcastEnumeration = 64
   private static let maximumBroadcastEncodedBytes = 65_536
@@ -2017,7 +2130,31 @@ public final class Harness {
     }
   }
 
-  private func registerTree(_ object: MikroObject) {
+  private func registerTree(_ object: MikroObject) throws {
+    try validateMaterializationTree(object)
     for member in [object] + object.walkContents() { objectRegistry[member.hash] = member }
+  }
+
+  private func validateMaterializationTree(_ object: MikroObject) throws {
+    guard requiresMaterializationEvidence else { return }
+    for member in [object] + object.walkContents() where member !== world {
+      guard let lineage = member.lineage,
+        InventoryIdentity.isValid(member.hash),
+        InventoryIdentity.isValid(lineage.inventoryObjectID),
+        InventoryIdentity.isValid(lineage.deploymentID),
+        InventoryIdentity.isValid(lineage.materializationOperationID),
+        lineage.inventoryRevision > 0,
+        !lineage.packageID.isEmpty,
+        !lineage.packageVersion.isEmpty,
+        lineage.packageHash.count == 64,
+        lineage.packageHash.allSatisfy({ $0.isHexDigit }),
+        !lineage.definitionID.isEmpty,
+        !lineage.definitionNodeKey.isEmpty
+      else {
+        throw MikroKhorosError.persistence(
+          "a concrete object cannot be registered without verified materialization evidence"
+        )
+      }
+    }
   }
 }

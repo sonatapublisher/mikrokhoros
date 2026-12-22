@@ -28,10 +28,11 @@ public enum WebView: String, CaseIterable, Codable, Sendable {
 }
 
 extension WebView {
-  /// The five persistent browser routes. Settings and Help are also
-  /// descriptor placements, but are not world-page routes.
+  /// The persistent human-facing browser routes. Packages remains an enum
+  /// value for compatibility with older deep links and API snapshots, but is
+  /// intentionally not part of primary discovery/navigation.
   public static var primary: [WebView] {
-    [.world, .agentManager, .inventory, .packages, .templates]
+    [.world, .agentManager, .inventory, .templates]
   }
 }
 
@@ -50,6 +51,9 @@ public enum WebCapabilityInteractionMode: String, Codable, Sendable {
   case confirmation
   case secret
   case agentController
+  /// Canonical human-facing notification stream. `reportStream` remains a
+  /// decode/compatibility value for older browser clients and snapshots.
+  case notificationStream
   case reportStream
   case download
   case privateViewer
@@ -197,8 +201,32 @@ public struct WebCapabilityField: Codable, Equatable, Sendable {
   public let help: String
   public let syntax: WebCapabilityFieldSyntax
   public let cardinality: WebCapabilityFieldCardinality
+  /// The semantic input control declared by the command/object schema.  This
+  /// is deliberately separate from the display label and identifier: a host
+  /// must never decide that a field is a file, number, or URL by matching
+  /// words in human-facing text.
+  ///
+  /// This remains an optional wire member for compatibility with older Web
+  /// bundles.  New descriptors always populate it at the CLI/Web boundary.
+  public let kind: String?
+  /// Explicit rendering primitive from the shared Object/Command SDK, such
+  /// as `textField`, `textArea`, `numberField`, or `objectPicker`.
+  public let control: String?
   public let completion: WebCapabilityCompletion
   public let safeDefault: String?
+  /// The value currently stored for the selected object/agent, when the host
+  /// can safely expose it.  Only raw secrets are represented by
+  /// ``valueSource`` and never by their raw contents.  A path is ordinary
+  /// persisted configuration in the local Web host and remains visible so a
+  /// form can be reopened without losing the user's value.
+  public let currentValue: String?
+  /// The value a fresh form should submit if the user leaves this field
+  /// unchanged.  It is kept distinct from ``safeDefault`` so a UI can tell a
+  /// persisted value from a package/command declaration default.
+  public let effectiveValue: String?
+  /// One of `stored`, `default`, `redacted`, or `absent`.  An unconstrained
+  /// string preserves forward compatibility for object-specific controls.
+  public let valueSource: String?
   public let historyPolicy: WebCapabilityHistoryPolicy
 
   public init(
@@ -209,20 +237,36 @@ public struct WebCapabilityField: Codable, Equatable, Sendable {
     cardinality: WebCapabilityFieldCardinality,
     completion: WebCapabilityCompletion = .none,
     safeDefault: String? = nil,
-    historyPolicy: WebCapabilityHistoryPolicy = .store
+    historyPolicy: WebCapabilityHistoryPolicy = .store,
+    kind: String? = nil,
+    control: String? = nil,
+    currentValue: String? = nil,
+    effectiveValue: String? = nil,
+    valueSource: String? = nil
   ) {
     self.id = id
     self.label = label
     self.help = help
     self.syntax = syntax
     self.cardinality = cardinality
+    self.kind = kind
+    self.control = control
     self.completion = completion
-    self.safeDefault = historyPolicy == .store ? safeDefault : nil
+    let secret = kind?.lowercased() == "secret"
+    let redacted = secret || valueSource?.lowercased() == "redacted"
+    self.safeDefault = redacted ? nil : safeDefault
+    // History policy controls console history, not whether a local Web form
+    // may hydrate its current value.  Keep non-secret current/effective
+    // values even for `.omit`; only a typed secret or an explicit redaction
+    // marker may clear them.
+    self.currentValue = redacted ? nil : currentValue
+    self.effectiveValue = redacted ? nil : effectiveValue
+    self.valueSource = redacted ? "redacted" : valueSource
     self.historyPolicy = historyPolicy
   }
 
   public var isPrivate: Bool { historyPolicy == .omit }
-  public var isSecret: Bool { historyPolicy == .omit && completion == .none }
+  public var isSecret: Bool { kind?.lowercased() == "secret" || valueSource == "redacted" }
 }
 
 /// A complete, transport-neutral description of one live command leaf.
@@ -517,6 +561,10 @@ public enum WebCapabilityError: Error, Equatable, Sendable {
   case wrongInteraction
   case unavailable
   case busy
+  /// A read-only completion could not acquire the product lock within its
+  /// bounded browser deadline. Mutating execution keeps its existing
+  /// transaction deadline and never maps through this case.
+  case productBusy
   case secretRequired
   case secretNotAllowed
   case invalidSession
@@ -553,4 +601,17 @@ public protocol WebCapabilityServing: Sendable {
     _ request: WebCapabilityRequest,
     in context: WebCapabilityContext
   ) async throws -> AsyncThrowingStream<String, Error>
+}
+
+extension WebCapabilityServing {
+  /// Canonical name for the human notification stream.  The older
+  /// `reportStream` requirement remains the implementation hook so existing
+  /// hosts can keep decoding/serving compatibility requests without making
+  /// the legacy report spelling part of the Web discovery contract.
+  public func notificationStream(
+    _ request: WebCapabilityRequest,
+    in context: WebCapabilityContext
+  ) async throws -> AsyncThrowingStream<String, Error> {
+    try await reportStream(request, in: context)
+  }
 }

@@ -186,7 +186,7 @@ final class AgentStoreTests: XCTestCase {
     }
   }
 
-  func testUnassignedAgentProfileStillEnforcesAdapterBoundary() throws {
+  func testUnassignedLegacyBridgeProfileCanBeLoadedAndCleared() throws {
     let fixture = try fixture()
     defer { try? FileManager.default.removeItem(at: fixture.root) }
     let source = try fixture.store.create(name: "Detached", maximumActionsPerResponse: 8)
@@ -197,9 +197,9 @@ final class AgentStoreTests: XCTestCase {
       model: "gpt-5.6-sol"
     )
 
-    XCTAssertThrowsError(try fixture.store.setProfile(profile, for: source.id)) { error in
-      XCTAssertEqual((error as? MikroKhorosError)?.issue.code, "ai.profile_invalid")
-    }
+    XCTAssertNoThrow(try fixture.store.setProfile(profile, for: source.id))
+    XCTAssertEqual(try fixture.store.resolve(source.id).profile, profile)
+    XCTAssertNoThrow(try fixture.store.setProfile(nil, for: source.id))
     XCTAssertNil(try fixture.store.resolve(source.id).profile)
   }
 

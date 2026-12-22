@@ -31,7 +31,38 @@ enum WebPresentationContext {
 /// second command grammar or dispatch table.
 public enum CLIWebCapabilityRegistry {
   public static func descriptors() -> [WebCapabilityDescriptor] {
-    CommandCatalog.all.map(descriptor(for:))
+    // `all` is the parser compatibility set. Browser discovery must expose
+    // only the canonical command surface, and Packages remain an internal
+    // compatibility detail rather than a human-facing Web destination.
+    CommandCatalog.canonical
+      .filter {
+        policy(for: $0).view != .packages
+          && !isInventoryFolderCommand($0)
+          && !isWebDiscoveryHidden($0)
+      }
+      .map(descriptor(for:))
+  }
+
+  private static func isWebDiscoveryHidden(_ definition: CommandDefinition) -> Bool {
+    switch definition.kind {
+    case .doctor, .inventoryCopiesList:
+      // Diagnostics and the unbounded concrete-copy listing are local CLI
+      // administration surfaces.  They must not be advertised as browser
+      // capabilities; bounded domain projections remain available instead.
+      true
+    default:
+      false
+    }
+  }
+
+  private static func isInventoryFolderCommand(_ definition: CommandDefinition) -> Bool {
+    switch definition.kind {
+    case .inventoryFolderCreate, .inventoryFolderList, .inventoryFolderShow,
+      .inventoryFolderRename, .inventoryFolderMove, .inventoryFolderDelete:
+      true
+    default:
+      false
+    }
   }
 
   public static func descriptor(
@@ -42,6 +73,14 @@ public enum CLIWebCapabilityRegistry {
     var fields = definition.fields
       .filter {
         if definition.kind == .web { return false }
+        if definition.kind == .agentShell && $0.id != "action" && $0.id != "agent-id" {
+          return false
+        }
+        if definition.kind == .agentProfileSet,
+          ["working-directory", "credential-env"].contains($0.id)
+        {
+          return false
+        }
         if definition.kind == .inventorySecretSet,
           ["stdin", "from-env"].contains($0.id)
         {
@@ -70,7 +109,12 @@ public enum CLIWebCapabilityRegistry {
           cardinality: cardinality,
           completion: projected.completion,
           safeDefault: projected.safeDefault,
-          historyPolicy: projected.historyPolicy
+          historyPolicy: projected.historyPolicy,
+          kind: projected.kind,
+          control: projected.control,
+          currentValue: projected.currentValue,
+          effectiveValue: projected.effectiveValue,
+          valueSource: projected.valueSource
         )
       }
     if definition.kind == .inventorySecretSet {
@@ -81,12 +125,13 @@ public enum CLIWebCapabilityRegistry {
           help: "Write-only value. It is cleared after submission and never returned.",
           syntax: .positional,
           cardinality: .required,
-          historyPolicy: .omit
+          historyPolicy: .omit,
+          kind: "secret"
         )
       )
     }
     return WebCapabilityDescriptor(
-      id: definition.kind.rawValue,
+      id: capabilityID(for: definition.kind),
       commandKind: definition.kind.rawValue,
       canonicalPath: definition.path,
       label: definition.path.joined(separator: " "),
@@ -105,7 +150,24 @@ public enum CLIWebCapabilityRegistry {
   }
 
   static func definition(id: String) -> CommandDefinition? {
-    CommandCatalog.all.first { $0.kind.rawValue == id }
+    let definition = CommandCatalog.canonical.first {
+      if id == canonicalNotificationFollowID {
+        return $0.kind == .inventoryReportsFollow
+      }
+      if id == legacyNotificationFollowID {
+        return $0.kind == .inventoryReportsFollow
+      }
+      return $0.kind.rawValue == id
+    }
+    guard let definition, !isWebDiscoveryHidden(definition) else { return nil }
+    return definition
+  }
+
+  private static let canonicalNotificationFollowID = "worldNotificationsFollow"
+  private static let legacyNotificationFollowID = "inventoryReportsFollow"
+
+  private static func capabilityID(for kind: CommandKind) -> String {
+    kind == .inventoryReportsFollow ? canonicalNotificationFollowID : kind.rawValue
   }
 
   /// Small browser-specific descriptions make security projections explicit
@@ -133,6 +195,10 @@ public enum CLIWebCapabilityRegistry {
       "Unavailable in the local browser because this command exposes a raw administrative object snapshot. Use the local CLI."
     case .inventoryShow:
       "Unavailable in the local browser because this command exposes an administrative source snapshot. Use the local CLI."
+    case .inventoryMove:
+      "Unavailable in the local browser because moving an Inventory object between scopes requires two confirmations and a five-second lock. Use the local CLI."
+    case .worldTemplateCreate:
+      "Unavailable in the local browser because template capture is a local CLI workflow until the Templates view provides its preview."
     default:
       nil
     }
@@ -164,8 +230,11 @@ public enum CLIWebCapabilityRegistry {
     case .packageID: completion = .catalog("packageID")
     case .worldObjectID: completion = .catalog("worldObjectID")
     case .merchantID: completion = .catalog("merchantID")
-    case .reportID: completion = .catalog("reportID")
+    // `reportID` is the CLI/parser compatibility spelling. The browser
+    // contract names the same human-facing identity as a notification.
+    case .reportID: completion = .catalog("notificationID")
     case .restockRuleID: completion = .catalog("restockRuleID")
+    case .inventoryScope: completion = .catalog("inventoryScope")
     case .worldID: completion = .catalog("worldID")
     case .worldTemplateID: completion = .catalog("worldTemplateID")
     }
@@ -175,11 +244,28 @@ public enum CLIWebCapabilityRegistry {
     } else {
       safeDefault = nil
     }
+    // The browser receives the same semantic kind/control as the CLI.  This
+    // is read from the command declaration only; labels and identifiers are
+    // never parsed for hints (that was the source of the old endpoint/file
+    // bugs).
+    let kind: String
+    switch field.kind {
+    case .shortText: kind = "text"
+    case .longText: kind = "longtext"
+    case .integer: kind = "integer"
+    case .decimal: kind = "decimal"
+    case .boolean: kind = "boolean"
+    case .choice: kind = "choice"
+    case .autocomplete: kind = "autocomplete"
+    case .objectSelector: kind = "object"
+    case .navigation: kind = "navigation"
+    case .secret: kind = "secret"
+    }
     let label: String
     let help: String
-    if commandKind == .inventoryInstall, field.id == "path-or-url" {
-      label = "Trusted package source"
-      help = "Use an available built-in package such as builtin:paper, or an HTTPS URL."
+    if commandKind == .inventoryInstall, field.id == "source" {
+      label = "Object source"
+      help = "Choose a built-in object source or provide an HTTPS source URL."
     } else {
       label = field.label
       help = field.interactiveHelp
@@ -192,7 +278,9 @@ public enum CLIWebCapabilityRegistry {
       cardinality: cardinality,
       completion: completion,
       safeDefault: safeDefault,
-      historyPolicy: field.historyPolicy == .store ? .store : .omit
+      historyPolicy: field.historyPolicy == .store ? .store : .omit,
+      kind: kind,
+      control: field.control.rawValue
     )
   }
 
@@ -210,16 +298,18 @@ public enum CLIWebCapabilityRegistry {
     let scope = scope(for: definition.kind)
     let refreshTargets: [WebCapabilityRefreshTarget]
     if definition.kind == .initialize {
-      refreshTargets = [.world, .agents, .inventory, .packages, .templates, .settings]
+      // Inventory is the canonical object surface. Package storage is an
+      // implementation detail and must not appear as a browser refresh
+      // target, even for the initialize operation.
+      refreshTargets = [.world, .agents, .inventory, .templates, .settings]
     } else if isReadOnly(definition.kind)
-      || [.help, .hostStatus, .privateViewer, .download, .reportStream]
+      || [.help, .hostStatus, .privateViewer, .download, .reportStream, .notificationStream]
         .contains(interaction)
     {
       refreshTargets = [.none]
     } else {
       var targets = [refreshTarget(for: view)]
       if scope != .global, !targets.contains(.world) { targets.append(.world) }
-      if view == .packages { targets.append(.inventory) }
       if view == .templates, definition.kind == .worldTemplateApply {
         targets.append(contentsOf: [.inventory, .world])
       }
@@ -237,13 +327,20 @@ public enum CLIWebCapabilityRegistry {
   private static func placement(for kind: CommandKind) -> WebView {
     switch kind {
     case .help: .help
-    case .web, .initialize, .status, .doctor, .configShow, .configPath, .configKeys,
+    case .version, .web, .initialize, .status, .doctor, .configShow, .configPath, .configKeys,
       .configGet, .configSet, .configReset, .configValidate, .adapters:
+      .settings
+    case .dataReset:
       .settings
     case .agentCreate, .agentList, .agentShow, .agentConfigure, .agentAdd, .agentRemove,
       .agentProfileSet, .agentProfileClear, .agentRetry, .agentShell:
       .agentManager
-    case .inventoryInstall, .inventoryPackageAvailable, .inventoryPackageList,
+    // Installing an object source is an Inventory operation.  Package
+    // storage remains an implementation detail of that operation; it must
+    // not move the browser into a separate Packages domain.
+    case .inventoryInstall:
+      .inventory
+    case .inventoryPackageAvailable, .inventoryPackageList,
       .inventoryPackageShow, .inventoryPackageRemove:
       .packages
     case .inventoryCreate, .inventoryFolderCreate, .inventoryFolderList,
@@ -259,7 +356,8 @@ public enum CLIWebCapabilityRegistry {
       .inventoryRestockCreate, .inventoryRestockList, .inventoryRestockShow,
       .inventoryRestockSet, .inventoryRestockRun, .inventoryRestockDelete:
       .inventory
-    case .worldTemplateList, .worldTemplateShow, .worldTemplateStatus, .worldTemplateApply:
+    case .worldTemplateList, .worldTemplateShow, .worldTemplateCreate, .worldTemplateStatus,
+      .worldTemplateApply:
       .templates
     case .libraryFetch, .libraryList, .worldList, .worldUse, .worldCreate, .worldRename,
       .worldDelete, .worldShow, .worldInspect, .worldExport, .worldObjectList,
@@ -275,7 +373,8 @@ public enum CLIWebCapabilityRegistry {
     case .help: "Reference"
     case .web: "Host"
     case .initialize, .status: "Setup"
-    case .doctor: "Diagnostics"
+    case .version, .doctor: "Diagnostics"
+    case .dataReset: "Data management"
     case .configShow, .configPath, .configKeys, .configGet, .configSet, .configReset,
       .configValidate:
       "Configuration"
@@ -286,7 +385,9 @@ public enum CLIWebCapabilityRegistry {
     case .agentProfileSet, .agentProfileClear: "Profiles"
     case .agentShell: "Controller"
     case .libraryFetch, .libraryList: "Library"
-    case .inventoryInstall, .inventoryPackageAvailable, .inventoryPackageList,
+    case .inventoryInstall:
+      "Sources"
+    case .inventoryPackageAvailable, .inventoryPackageList,
       .inventoryPackageShow, .inventoryPackageRemove:
       "Package catalog"
     case .inventoryCreate, .inventoryMove, .inventoryFork, .inventoryList,
@@ -308,11 +409,12 @@ public enum CLIWebCapabilityRegistry {
     case .inventoryListenEnable, .inventoryListenDisable, .inventoryListenList:
       "Listeners"
     case .inventoryReportsList, .inventoryReportsShow, .inventoryReportsFollow:
-      "Reports"
+      "Notifications"
     case .inventoryRestockCreate, .inventoryRestockList, .inventoryRestockShow,
       .inventoryRestockSet, .inventoryRestockRun, .inventoryRestockDelete:
       "Restocking"
     case .worldTemplateList, .worldTemplateShow: "Template catalog"
+    case .worldTemplateCreate: "Template authoring"
     case .worldTemplateStatus, .worldTemplateApply: "World application"
     case .worldList, .worldUse, .worldCreate, .worldRename, .worldDelete: "World catalog"
     case .worldShow, .worldInspect, .worldExport: "State and journal"
@@ -332,7 +434,7 @@ public enum CLIWebCapabilityRegistry {
       .inventoryReportsList, .inventoryReportsShow, .inventoryReportsFollow,
       .inventoryRestockCreate, .inventoryRestockList, .inventoryRestockShow,
       .inventoryRestockSet, .inventoryRestockRun, .inventoryRestockDelete,
-      .worldTemplateStatus, .worldTemplateApply:
+      .worldTemplateCreate, .worldTemplateStatus, .worldTemplateApply:
       .explicitWorld
     case .agentRemove, .agentRetry, .agentShell:
       .assignmentDerived
@@ -340,7 +442,7 @@ public enum CLIWebCapabilityRegistry {
       .worldObjectInterface, .worldObjectActionList, .worldObjectActionRun,
       .worldObjectViewList, .worldObjectViewShow, .worldObjectMove:
       .selectedWorld
-    case .help, .web, .initialize, .status, .doctor, .configShow, .configPath,
+    case .help, .version, .web, .initialize, .status, .doctor, .configShow, .configPath,
       .configKeys, .configGet, .configSet, .configReset, .configValidate, .adapters,
       .agentCreate, .agentList, .agentShow, .agentConfigure, .agentProfileSet,
       .agentProfileClear, .inventoryInstall, .inventoryPackageAvailable,
@@ -355,6 +457,8 @@ public enum CLIWebCapabilityRegistry {
       .worldUse, .worldCreate, .worldRename, .worldDelete, .worldTemplateList,
       .worldTemplateShow:
       .global
+    case .dataReset:
+      .global
     }
   }
 
@@ -366,7 +470,7 @@ public enum CLIWebCapabilityRegistry {
     case .web: .hostStatus
     case .inventorySecretSet: .secret
     case .agentShell: .agentController
-    case .inventoryReportsFollow: .reportStream
+    case .inventoryReportsFollow: .notificationStream
     case .worldInspect: .privateViewer
     case .worldExport: .download
     default:
@@ -382,7 +486,7 @@ public enum CLIWebCapabilityRegistry {
 
   private static func isReadOnly(_ kind: CommandKind) -> Bool {
     switch kind {
-    case .help, .web, .status, .doctor, .configShow, .configPath, .configKeys,
+    case .help, .version, .web, .status, .doctor, .configShow, .configPath, .configKeys,
       .configGet, .configValidate, .adapters, .agentList, .agentShow, .libraryList,
       .inventoryPackageAvailable, .inventoryPackageList, .inventoryPackageShow,
       .inventoryFolderList, .inventoryFolderShow, .inventoryList, .inventoryShow,
@@ -405,8 +509,9 @@ public enum CLIWebCapabilityRegistry {
       .inventoryActionRun, .inventoryDeploy, .inventoryCopiesDelete,
       .inventoryListenEnable, .inventoryListenDisable, .inventoryRestockCreate,
       .inventoryRestockSet, .inventoryRestockRun, .inventoryRestockDelete,
-      .worldUse, .worldCreate, .worldRename, .worldDelete, .worldTemplateApply,
-      .worldObjectActionRun, .worldObjectMove:
+      .worldUse, .worldCreate, .worldRename, .worldDelete, .worldTemplateCreate,
+      .worldTemplateApply,
+      .worldObjectActionRun, .worldObjectMove, .dataReset:
       false
     }
   }
@@ -418,7 +523,9 @@ public enum CLIWebCapabilityRegistry {
     case .world: .world
     case .agentManager: .agents
     case .inventory: .inventory
-    case .packages: .packages
+    // Package commands are retained only for parser/API compatibility. Their
+    // durable result is an Inventory source, so clients refresh Inventory.
+    case .packages: .inventory
     case .templates: .templates
     case .settings: .settings
     case .help: .none
@@ -443,6 +550,46 @@ public final class CLIWebCapabilityGateway: WebCapabilityServing,
   public static let maximumConcurrentReportStreams = 8
   public static let planLifetime: TimeInterval = 90
 
+  /// Owns one report-stream reservation independently of the stream's value
+  /// semantics. The stream's unfolding closure captures this object, so
+  /// dropping an unconsumed stream also releases the concurrency slot.
+  private final class ReportStreamReservation: @unchecked Sendable {
+    private let lock = NSLock()
+    private weak var owner: CLIWebCapabilityGateway?
+    private var finished = false
+
+    init(owner: CLIWebCapabilityGateway) {
+      self.owner = owner
+    }
+
+    func finish() {
+      let owner = lock.withLock { () -> CLIWebCapabilityGateway? in
+        guard !finished else { return nil }
+        finished = true
+        return self.owner
+      }
+      owner?.finishReportStream()
+    }
+
+    deinit {
+      finish()
+    }
+  }
+
+  private final class ReportStreamState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var previous: String?
+
+    func changedOutput(_ snapshot: String) -> String? {
+      lock.withLock {
+        guard snapshot != previous else { return nil }
+        let output = (previous == nil ? "" : "\n--- notifications updated ---\n") + snapshot
+        previous = snapshot
+        return output
+      }
+    }
+  }
+
   private struct ValidatedRequest {
     let definition: CommandDefinition
     let descriptor: WebCapabilityDescriptor
@@ -464,13 +611,21 @@ public final class CLIWebCapabilityGateway: WebCapabilityServing,
   private var consumedPlans: [String: Date] = [:]
   private var activeReportStreams = 0
   private let testBeforeExecution: (@Sendable () async -> Void)?
+  private let readLockTimeout: TimeInterval
 
   public init() {
     testBeforeExecution = nil
+    readLockTimeout = 2
   }
 
   init(testBeforeExecution: @escaping @Sendable () async -> Void) {
     self.testBeforeExecution = testBeforeExecution
+    readLockTimeout = 2
+  }
+
+  init(readLockTimeout: TimeInterval) {
+    testBeforeExecution = nil
+    self.readLockTimeout = readLockTimeout
   }
 
   public func descriptors(
@@ -488,33 +643,34 @@ public final class CLIWebCapabilityGateway: WebCapabilityServing,
       let field = definition.fields.first(where: { $0.id == request.fieldID })
     else { throw WebCapabilityError.invalidField(request.fieldID) }
     if field.completion == .filesystemPath { return [] }
-    let configuration = try ConfigurationStore.load(from: context.layout.configurationURL)
-    let worldID = try resolvedWorldID(
-      request.exactWorldID,
-      fields: request.fields,
-      definition: definition,
-      context: context,
-      required: false
-    )
-    if field.completion == .worldID {
-      return try exactWorldCompletionValues(context: context, configuration: configuration)
+    return try withReadContext(context, acquisitionTimeout: readLockTimeout) { readContext in
+      let configuration = try readContext.configuration()
+      let worldID = try resolvedWorldID(
+        request.exactWorldID,
+        fields: request.fields,
+        definition: definition,
+        readContext: readContext,
+        required: false
+      )
+      if field.completion == .worldID {
+        return try exactWorldCompletionValues(
+          readContext: readContext,
+          configuration: configuration
+        )
         .filter {
           request.source.isEmpty || $0.label.localizedCaseInsensitiveContains(request.source)
             || $0.value.hasPrefix(request.source.lowercased())
         }
         .prefix(configuration.console.maximumSuggestions)
         .map { $0 }
-    }
-    let globals = CommandGlobalOptions(
-      configurationPath: context.layout.configurationURL.path,
-      worldID: worldID,
-      outputMode: .human,
-      colorMode: .never
-    )
-    return MikroKhorosPathContext.$canonicalRootOverride.withValue(
-      context.layout.canonicalRoot
-    ) {
-      CompletionResolver.values(
+      }
+      let globals = CommandGlobalOptions(
+        configurationPath: context.layout.configurationURL.path,
+        worldID: worldID,
+        outputMode: .human,
+        colorMode: .never
+      )
+      return CompletionResolver.values(
         for: field.completion,
         globals: globals,
         configuration: configuration,
@@ -535,10 +691,17 @@ public final class CLIWebCapabilityGateway: WebCapabilityServing,
     guard beginExecution() else { throw WebCapabilityError.busy }
     defer { finishExecution() }
     await waitForTestExecutionReservation()
-    let validated = try validate(request, context: context)
-    try validateBrowserManagementPathInputs(validated, context: context)
+    // Validation and management-contract inspection are one short read
+    // transaction. Release it before command execution acquires the mutation
+    // lock; a prepared browser request must never retain a read lock across
+    // product interaction or a transaction boundary.
+    let validated = try withReadContext(context) { readContext in
+      let validated = try validate(request, readContext: readContext, context: context)
+      try validateBrowserManagementPathInputs(validated, readContext: readContext)
+      return validated
+    }
     switch validated.descriptor.interaction {
-    case .confirmation, .reportStream:
+    case .confirmation, .reportStream, .notificationStream:
       throw WebCapabilityError.wrongInteraction
     case .secret:
       guard validated.secret?.isEmpty == false else {
@@ -560,13 +723,14 @@ public final class CLIWebCapabilityGateway: WebCapabilityServing,
     _ request: WebCapabilityRequest,
     in context: WebCapabilityContext
   ) async throws -> WebCapabilityPlan {
-    let (validated, stateFingerprint) = try withLockedProductState(context: context) {
-      let validated = try validate(request, context: context)
+    let (validated, stateFingerprint) = try withReadContext(context) { readContext in
+      let validated = try validate(request, readContext: readContext, context: context)
       guard validated.descriptor.interaction == .confirmation else {
         throw WebCapabilityError.wrongInteraction
       }
       guard validated.secret == nil else { throw WebCapabilityError.secretNotAllowed }
-      return (validated, try WebProductStateFingerprint.capture(layout: context.layout))
+      let fingerprint = try WebProductStateFingerprint.capture(layout: context.layout)
+      return (validated, fingerprint)
     }
     let planID = randomIdentity()
     let expiresAt = Date().addingTimeInterval(Self.planLifetime)
@@ -617,7 +781,9 @@ public final class CLIWebCapabilityGateway: WebCapabilityServing,
       exactWorldID: stored.request.exactWorldID,
       secret: nil
     )
-    try validateBrowserManagementPathInputs(committed, context: context)
+    try withReadContext(context, acquisitionTimeout: readLockTimeout) { readContext in
+      try validateBrowserManagementPathInputs(committed, readContext: readContext)
+    }
     return await executeValidated(
       committed,
       context: context,
@@ -629,11 +795,19 @@ public final class CLIWebCapabilityGateway: WebCapabilityServing,
     _ request: WebCapabilityRequest,
     in context: WebCapabilityContext
   ) async throws -> AsyncThrowingStream<String, Error> {
-    let validated = try validate(request, context: context)
-    guard validated.descriptor.interaction == .reportStream else {
+    let validated = try withReadContext(context) { readContext in
+      try validate(request, readContext: readContext, context: context)
+    }
+    guard
+      validated.descriptor.interaction == .notificationStream
+        || validated.descriptor.interaction == .reportStream
+    else {
       throw WebCapabilityError.wrongInteraction
     }
-    guard let listDefinition = CommandCatalog.all.first(where: { $0.kind == .inventoryReportsList })
+    guard
+      let listDefinition = CommandCatalog.canonical.first(where: {
+        $0.kind == .inventoryReportsList
+      })
     else { throw WebCapabilityError.unavailable }
     guard beginReportStream() else { throw WebCapabilityError.busy }
     let listDescriptor = CLIWebCapabilityRegistry.descriptor(for: listDefinition)
@@ -644,41 +818,43 @@ public final class CLIWebCapabilityGateway: WebCapabilityServing,
       exactWorldID: validated.exactWorldID,
       secret: nil
     )
-    return AsyncThrowingStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
-      let task = Task { [self] in
-        defer { finishReportStream() }
-        var previous: String?
-        do {
-          while !Task.isCancelled {
-            guard self.beginExecution() else {
-              try await Task.sleep(for: .milliseconds(200))
-              continue
-            }
-            let result = await self.executeValidated(listRequest, context: context)
-            self.finishExecution()
-            guard result.accepted else {
-              throw WebCapabilityError.unavailable
-            }
-            let snapshot = result.standardOutput
-            if snapshot != previous {
-              continuation.yield((previous == nil ? "" : "\n--- reports updated ---\n") + snapshot)
-              previous = snapshot
-            }
-            try await Task.sleep(for: .milliseconds(500))
+    let reservation = ReportStreamReservation(owner: self)
+    let state = ReportStreamState()
+    // The unfolding closure executes in the caller's iterator task. This
+    // keeps command work inside the server request tracker instead of
+    // launching an unstructured producer that shutdown cannot join.
+    return AsyncThrowingStream(unfolding: { [self, reservation, state] in
+      do {
+        while !Task.isCancelled {
+          guard self.beginExecution() else {
+            try await Task.sleep(for: .milliseconds(200))
+            continue
           }
-          continuation.finish()
-        } catch is CancellationError {
-          continuation.finish()
-        } catch {
-          continuation.finish(throwing: error)
+          let result = await self.executeValidated(listRequest, context: context)
+          self.finishExecution()
+          guard result.accepted else {
+            throw WebCapabilityError.unavailable
+          }
+          if let output = state.changedOutput(result.standardOutput) {
+            return output
+          }
+          try await Task.sleep(for: .milliseconds(500))
         }
+        reservation.finish()
+        return nil
+      } catch is CancellationError {
+        reservation.finish()
+        return nil
+      } catch {
+        reservation.finish()
+        throw error
       }
-      continuation.onTermination = { @Sendable _ in task.cancel() }
-    }
+    })
   }
 
   private func validate(
     _ request: WebCapabilityRequest,
+    readContext: ProductReadContext,
     context: WebCapabilityContext
   ) throws -> ValidatedRequest {
     guard request.sessionID == nil || request.sessionID == context.sessionID else {
@@ -743,10 +919,29 @@ public final class CLIWebCapabilityGateway: WebCapabilityServing,
       if !cleaned.isEmpty { normalized[field.id] = cleaned }
     }
     if definition.kind == .inventoryInstall,
-      let source = normalized["path-or-url"]?.last
+      let source = normalized["source"]?.last
     {
       guard Self.isBrowserSafePackageInstallSource(source) else {
-        throw WebCapabilityError.invalidValue("path-or-url")
+        throw WebCapabilityError.invalidValue("source")
+      }
+    }
+    if definition.kind == .agentProfileSet {
+      // Browser requests may select a registered adapter and safe model
+      // options, but host filesystem paths and environment references remain
+      // outside browser authority.
+      guard normalized["working-directory"] == nil,
+        normalized["credential-env"] == nil
+      else {
+        throw WebCapabilityError.invalidValue("working-directory")
+      }
+      if let adapterID = normalized["adapter"]?.last,
+        let adapter = AIAdapterRegistry.loadDefault().definition(id: adapterID),
+        adapter.category == .localCLI
+      {
+        for fieldID in ["endpoint", "temperature", "max-output-tokens"]
+        where normalized[fieldID] != nil {
+          throw WebCapabilityError.invalidValue(fieldID)
+        }
       }
     }
     if definition.kind == .inventorySecretSet { normalized["stdin"] = ["true"] }
@@ -755,7 +950,7 @@ public final class CLIWebCapabilityGateway: WebCapabilityServing,
       request.exactWorldID,
       fields: normalized,
       definition: definition,
-      context: context,
+      readContext: readContext,
       required: requiredWorld
     )
     if descriptor.scope == .global, request.exactWorldID != nil {
@@ -782,12 +977,12 @@ public final class CLIWebCapabilityGateway: WebCapabilityServing,
   /// through to the CLI.
   private func validateBrowserManagementPathInputs(
     _ request: ValidatedRequest,
-    context: WebCapabilityContext
+    readContext: ProductReadContext
   ) throws {
     switch request.definition.kind {
     case .inventoryConfigure:
       guard let sourceID = request.fields["inventory-id"]?.last else { return }
-      let contract = try inventoryManagementContract(sourceID: sourceID, context: context)
+      let contract = try inventoryManagementContract(sourceID: sourceID, readContext: readContext)
       let pathFieldIDs = Set(contract.fields.lazy.filter { $0.kind == "path" }.map(\.id))
       try rejectBrowserPathAssignments(
         request.fields["set"] ?? [],
@@ -803,7 +998,7 @@ public final class CLIWebCapabilityGateway: WebCapabilityServing,
       guard let sourceID = request.fields["inventory-id"]?.last,
         let actionID = request.fields["action"]?.last
       else { return }
-      let contract = try inventoryManagementContract(sourceID: sourceID, context: context)
+      let contract = try inventoryManagementContract(sourceID: sourceID, readContext: readContext)
       try rejectBrowserUnsafeManagementContract(contract, fieldID: "action")
       guard contract.actions.contains(where: { $0.id == actionID }) else { return }
     case .worldObjectActionRun:
@@ -814,7 +1009,7 @@ public final class CLIWebCapabilityGateway: WebCapabilityServing,
       let contract = try worldManagementContract(
         worldID: worldID,
         objectID: objectID,
-        context: context
+        readContext: readContext
       )
       try rejectBrowserUnsafeManagementContract(contract, fieldID: "action")
       guard contract.actions.contains(where: { $0.id == actionID }) else { return }
@@ -822,7 +1017,7 @@ public final class CLIWebCapabilityGateway: WebCapabilityServing,
       guard let sourceID = request.fields["inventory-id"]?.last,
         let viewID = request.fields["view"]?.last
       else { return }
-      let contract = try inventoryManagementContract(sourceID: sourceID, context: context)
+      let contract = try inventoryManagementContract(sourceID: sourceID, readContext: readContext)
       try rejectBrowserUnsafeManagementContract(contract, fieldID: "view")
       try rejectBrowserConfigurationView(
         contract.views.first(where: { $0.id == viewID }),
@@ -836,7 +1031,7 @@ public final class CLIWebCapabilityGateway: WebCapabilityServing,
       let contract = try worldManagementContract(
         worldID: worldID,
         objectID: objectID,
-        context: context
+        readContext: readContext
       )
       try rejectBrowserUnsafeManagementContract(contract, fieldID: "view")
       try rejectBrowserConfigurationView(
@@ -850,9 +1045,11 @@ public final class CLIWebCapabilityGateway: WebCapabilityServing,
 
   private func inventoryManagementContract(
     sourceID: String,
-    context: WebCapabilityContext
+    readContext: ProductReadContext
   ) throws -> NativeManagementContract {
-    let snapshot = try WebProjectionService(layout: context.layout).inventory()
+    let snapshot = try WebProjectionService(layout: readContext.layout).inventory(
+      readContext: readContext
+    )
     guard let source = snapshot.sources.first(where: { $0.id == sourceID }) else {
       throw WebCapabilityError.unavailable
     }
@@ -862,16 +1059,25 @@ public final class CLIWebCapabilityGateway: WebCapabilityServing,
   private func worldManagementContract(
     worldID: String,
     objectID: String,
-    context: WebCapabilityContext
+    readContext: ProductReadContext
   ) throws -> NativeManagementContract {
-    let snapshot = try WorldProjectionService(layout: context.layout).objectSnapshot(
+    let snapshot = try WorldProjectionService(layout: readContext.layout).objectSnapshot(
       world: worldID,
-      object: objectID
+      object: objectID,
+      readContext: readContext
     )
     guard let interface = snapshot.interface,
       case .object(let wrapper) = interface,
-      let contract = wrapper["object"]
+      var contract = wrapper["object"]
     else { throw WebCapabilityError.unavailable }
+    // World objects deliberately expose only their Using surface. The
+    // canonical world projection therefore omits the Inventory-only
+    // `fields` key; decode that shape as an empty top-level field list so the
+    // shared contract validator can still inspect typed actions and views.
+    if case .object(var values) = contract, values["fields"] == nil {
+      values["fields"] = .array([])
+      contract = .object(values)
+    }
     let data = try JSONEncoder().encode(contract)
     do {
       return try JSONDecoder().decode(NativeManagementContract.self, from: data)
@@ -915,6 +1121,7 @@ public final class CLIWebCapabilityGateway: WebCapabilityServing,
     let hasPathField = contract.fields.contains { $0.kind == "path" }
     let hasPathActionInput = contract.actions.contains { action in
       action.inputTypes.values.contains("path")
+        || action.inputFields.contains { $0.kind == "path" }
     }
     guard !hasPathField, !hasPathActionInput else {
       throw WebCapabilityError.invalidValue(fieldID)
@@ -949,7 +1156,7 @@ public final class CLIWebCapabilityGateway: WebCapabilityServing,
     _ supplied: String?,
     fields: [String: [String]],
     definition: CommandDefinition,
-    context: WebCapabilityContext,
+    readContext: ProductReadContext,
     required: Bool
   ) throws -> String? {
     if let supplied, let fieldWorld = fields["world"]?.last, supplied != fieldWorld {
@@ -963,15 +1170,16 @@ public final class CLIWebCapabilityGateway: WebCapabilityServing,
     guard InventoryIdentity.isValid(candidate), candidate == candidate.lowercased() else {
       throw WebCapabilityError.invalidWorldContext
     }
-    let configuration = try ConfigurationStore.load(from: context.layout.configurationURL)
-    let catalog = try WorldCatalogStore(
-      url: context.layout.catalogURL,
-      maximumBytes: configuration.runtime.maximumWorldBytes
-    )
+    let catalog = try readContext.catalog()
     guard catalog.document.worlds.contains(where: { $0.id == candidate }) else {
       throw WebCapabilityError.invalidWorldContext
     }
-    _ = definition
+    // The download transport must reject an unreadable target before any
+    // transcript can be presented as a successful HTTP response. Inspect
+    // this exact document only, independent of sibling experiments.
+    if definition.kind == .worldExport {
+      _ = try readContext.worldRuntime(worldID: candidate)
+    }
     return candidate
   }
 
@@ -980,10 +1188,17 @@ public final class CLIWebCapabilityGateway: WebCapabilityServing,
     context: WebCapabilityContext,
     expectedProductStateFingerprint: String? = nil
   ) async -> WebCapabilityExecutionResult {
+    // A declared World view is a typed ObjectSDK projection. The browser
+    // presentation renderer consumes that exact JSON value; routing it through
+    // the CLI's human renderer would turn it into display text and destroy the
+    // structured boundary. Keep ordinary browser command transcripts human-
+    // readable, but preserve this projection as canonical JSON.
+    let outputMode: OutputMode =
+      request.definition.kind == .worldObjectViewShow ? .json : .human
     let globals = CommandGlobalOptions(
       configurationPath: context.layout.configurationURL.path,
       worldID: request.exactWorldID,
-      outputMode: .human,
+      outputMode: outputMode,
       colorMode: .never
     )
     let submission = InteractiveCommandSubmission(
@@ -1014,10 +1229,14 @@ public final class CLIWebCapabilityGateway: WebCapabilityServing,
     // browser contract is different: it reveals only that a configuration
     // file is selected, so avoid making that guarantee depend on host-specific
     // URL path rendering.
-    let standardOutput =
-      transcript.exitStatus == 0 && request.definition.kind == .configPath
-      ? "[configuration file]\n"
-      : browserSafeTranscript(transcript.standardOutput, context: context)
+    let standardOutput: String
+    if transcript.exitStatus == 0 && request.definition.kind == .configPath {
+      standardOutput = "[configuration file]\n"
+    } else {
+      let safe = browserSafeTranscript(transcript.standardOutput, context: context)
+      standardOutput =
+        request.definition.kind == .adapters ? browserSafeAdapterTranscript(safe) : safe
+    }
     let bounded = Self.boundedBrowserOutput(
       stdout: standardOutput,
       stderr: browserSafeTranscript(transcript.standardError, context: context),
@@ -1053,6 +1272,24 @@ public final class CLIWebCapabilityGateway: WebCapabilityServing,
     return replacements.reduce(value) { result, replacement in
       result.replacingOccurrences(of: replacement.0, with: replacement.1)
     }
+  }
+
+  /// CLI diagnostics may show a canonical executable path. Web receives only
+  /// its basename; environment references and probe stderr are never printed
+  /// by the canonical adapter diagnostic in the first place.
+  private func browserSafeAdapterTranscript(_ value: String) -> String {
+    value.split(separator: "\n", omittingEmptySubsequences: false).map { line in
+      let source = String(line)
+      let marker = "executable: \""
+      guard let range = source.range(of: marker), source.hasSuffix("\"") else {
+        return source
+      }
+      let pathStart = range.upperBound
+      let pathEnd = source.index(before: source.endIndex)
+      let path = String(source[pathStart..<pathEnd])
+      let basename = URL(fileURLWithPath: path).lastPathComponent
+      return String(source[..<pathStart]) + basename + "\""
+    }.joined(separator: "\n")
   }
 
   static func boundedBrowserOutput(
@@ -1146,13 +1383,10 @@ public final class CLIWebCapabilityGateway: WebCapabilityServing,
   }
 
   private func exactWorldCompletionValues(
-    context: WebCapabilityContext,
+    readContext: ProductReadContext,
     configuration: RuntimeConfiguration
   ) throws -> [WebCapabilityCompletionValue] {
-    let catalog = try WorldCatalogStore(
-      url: context.layout.catalogURL,
-      maximumBytes: configuration.runtime.maximumWorldBytes
-    )
+    let catalog = try readContext.catalog()
     return catalog.document.worlds.sorted {
       $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
     }
@@ -1231,22 +1465,39 @@ public final class CLIWebCapabilityGateway: WebCapabilityServing,
   private func productStateFingerprint(
     context: WebCapabilityContext
   ) throws -> String {
-    try withLockedProductState(context: context) {
+    try withReadContext(context, acquisitionTimeout: readLockTimeout) { _ in
       try WebProductStateFingerprint.capture(layout: context.layout)
     }
   }
 
-  private func withLockedProductState<Value>(
-    context: WebCapabilityContext,
-    _ body: () throws -> Value
+  private func withReadContext<Value>(
+    _ context: WebCapabilityContext,
+    acquisitionTimeout: TimeInterval? = nil,
+    _ body: (ProductReadContext) throws -> Value
   ) throws -> Value {
-    let productLock = try ProductStateLock(root: context.layout.canonicalRoot)
-    defer { withExtendedLifetime(productLock) {} }
-    return try MikroKhorosPathContext.$canonicalRootOverride.withValue(
-      context.layout.canonicalRoot
-    ) {
-      try ProductStateTransaction.recoverPending()
-      return try body()
+    do {
+      let readContext = try ProductReadContext(
+        layout: context.layout,
+        acquisitionTimeout: acquisitionTimeout ?? readLockTimeout
+      )
+      return try readContext.withCanonicalRoot {
+        try body(readContext)
+      }
+    } catch let error as WebProjectionFailure {
+      switch error {
+      case .productBusy:
+        throw WebCapabilityError.productBusy
+      case .notInitialized, .invalidRequiredState, .migrationRequired, .missingRequiredResource,
+        .internalFailure:
+        throw WebCapabilityError.unavailable
+      }
+    } catch let error as WebCapabilityError {
+      throw error
+    } catch {
+      // Keep unexpected persistence/runtime failures inside the capability
+      // boundary. The transport may expose only the stable unavailable code;
+      // the detailed cause belongs in the host diagnostic.
+      throw WebCapabilityError.unavailable
     }
   }
 

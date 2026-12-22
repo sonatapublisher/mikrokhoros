@@ -15,6 +15,7 @@
 import Foundation
 import MikroKhoros
 import MikroKhorosServices
+import MikroKhorosTemplates
 
 public enum ConsoleControl: Equatable, Sendable {
   case queue
@@ -314,13 +315,27 @@ final class ConsoleCommandIO: CommandIO, @unchecked Sendable {
 }
 
 public enum InteractiveConsole {
+  private struct ResolvedManagementContext {
+    let interface: ObjectManagementInterface
+    let humanHost: ObjectHumanHostService?
+    let objectID: String
+    let worldID: String?
+  }
+
+  private struct ManagementFieldPromptResult {
+    let values: [String]
+    let action: InteractiveFieldAction?
+    let resolvedValues: [String: JSONValue]
+  }
+
   @discardableResult
   public static func run(
     initialGlobals: CommandGlobalOptions,
     io _: any CommandIO,
     terminal suppliedTerminal: (any TerminalBackend)? = nil,
     historyURL: URL = ConsoleHistoryStore.defaultURL,
-    webHost: (any KhorosWebServing)? = nil
+    webHost: (any KhorosWebServing)? = nil,
+    currentValueResolver: CommandCurrentValueResolver? = nil
   ) async -> Int {
     let terminal = suppliedTerminal ?? SystemTerminalBackend()
     guard terminal.isInteractive else {
@@ -338,7 +353,8 @@ public enum InteractiveConsole {
         initialGlobals: initialGlobals,
         terminal: terminal,
         historyURL: historyURL,
-        webHost: webHost
+        webHost: webHost,
+        currentValueResolver: currentValueResolver
       )
     } catch {
       terminal.end()
@@ -351,14 +367,24 @@ public enum InteractiveConsole {
     initialGlobals: CommandGlobalOptions,
     terminal: any TerminalBackend,
     historyURL: URL,
-    webHost: (any KhorosWebServing)?
+    webHost: (any KhorosWebServing)?,
+    currentValueResolver: CommandCurrentValueResolver?
   ) async throws -> Int {
     var globals = initialGlobals
-    var configuration = try loadConfiguration(for: globals)
+    var applicationSession = try makeApplicationSession(for: globals)
+    var configuration = try applicationSession.configuration()
+    // The configuration loader performs reset/transaction recovery under the
+    // product lock. History is product data too, so open it only after a
+    // second lock-scoped recovery boundary rather than allowing an interrupted
+    // reset/transaction to be observed by the console.
+    let history = try ProductDataResetService.withRecoveredPendingReset(
+      root: MikroKhorosPaths.root
+    ) { _ in
+      try ConsoleHistoryStore(url: historyURL, configuration: configuration)
+    }
     (terminal as? SystemTerminalBackend)?.setEscapeTimeout(
       milliseconds: configuration.console.escapeTimeoutMilliseconds
     )
-    let history = try ConsoleHistoryStore(url: historyURL, configuration: configuration)
     let queue = ConsoleCommandQueue(maximumDepth: configuration.console.maximumQueueDepth)
     let commandIO = ConsoleCommandIO(
       maximumInputCharacters: configuration.console.maximumInputCharacters
@@ -373,7 +399,12 @@ public enum InteractiveConsole {
       unicodeEnabled: presentation.unicodeEnabled && terminal.capabilities.supportsUnicode
     )
     terminal.writeScrollback(
-      consoleHeader(globals: globals, configuration: configuration, terminal: terminal)
+      consoleHeader(
+        globals: globals,
+        configuration: configuration,
+        terminal: terminal,
+        applicationSession: applicationSession
+      )
     )
 
     let worker = Task {
@@ -383,7 +414,7 @@ public enum InteractiveConsole {
     var shouldQuit = false
     var pendingInterruptArmed = false
     while !shouldQuit {
-      configuration = try loadConfiguration(for: globals)
+      configuration = try loadConfiguration(for: globals, applicationSession: applicationSession)
       (terminal as? SystemTerminalBackend)?.setEscapeTimeout(
         milliseconds: configuration.console.escapeTimeoutMilliseconds
       )
@@ -465,6 +496,7 @@ public enum InteractiveConsole {
         guard !source.isEmpty else { continue }
         if source.hasPrefix(":") {
           do {
+            let previousConfigurationPath = globals.configurationPath
             let control = try ConsoleControl(source: source)
             shouldQuit = try handle(
               control: control,
@@ -475,6 +507,10 @@ public enum InteractiveConsole {
               terminal: terminal,
               configuration: configuration
             )
+            if !shouldQuit, previousConfigurationPath != globals.configurationPath {
+              applicationSession = try makeApplicationSession(for: globals)
+              configuration = try applicationSession.configuration()
+            }
           } catch {
             writeConsoleIssue(error: error, terminal: terminal)
           }
@@ -500,7 +536,7 @@ public enum InteractiveConsole {
           writeConsoleIssue(error: error, terminal: terminal)
           continue
         }
-        let matchingDefinition = CommandCatalog.all.compactMap {
+        let matchingDefinition = CommandCatalog.canonical.compactMap {
           definition -> (path: [String], definition: CommandDefinition)? in
           definition.allPaths.filter { tokens.starts(with: $0) }
             .max(by: { $0.count < $1.count }).map { ($0, definition) }
@@ -510,7 +546,7 @@ public enum InteractiveConsole {
         if let match = matchingDefinition, tokens.count == match.path.count {
           let definition = match.definition
           guard
-            let built = try build(
+            let built = try await build(
               definition: definition,
               barrier: barrier,
               globals: globals,
@@ -518,7 +554,9 @@ public enum InteractiveConsole {
               history: history,
               editor: editor,
               terminal: terminal,
-              commandIO: commandIO
+              commandIO: commandIO,
+              currentValueResolver: currentValueResolver,
+              applicationSession: applicationSession
             )
           else {
             continue
@@ -652,14 +690,12 @@ public enum InteractiveConsole {
   private static func consoleHeader(
     globals: CommandGlobalOptions,
     configuration: RuntimeConfiguration,
-    terminal: any TerminalBackend
+    terminal: any TerminalBackend,
+    applicationSession: PersistentProductApplicationSession
   ) -> String {
-    let catalog = try? WorldCatalogStore(maximumBytes: configuration.runtime.maximumWorldBytes)
     let record: WorldCatalogRecord?
-    if let catalog {
-      record = try? catalog.selected(globals.worldID)
-    } else {
-      record = nil
+    record = try? applicationSession.withAuthoritativeRead { context in
+      try context.catalog().selected(globals.worldID)
     }
     let presentation = PresentationEnvironment.resolve(
       globals: globals,
@@ -698,10 +734,16 @@ public enum InteractiveConsole {
     history: ConsoleHistoryStore,
     editor: LineEditor,
     terminal: any TerminalBackend,
-    commandIO: ConsoleCommandIO
-  ) throws -> InteractiveCommandSubmission? {
+    commandIO: ConsoleCommandIO,
+    currentValueResolver: CommandCurrentValueResolver?,
+    applicationSession: PersistentProductApplicationSession
+  ) async throws -> InteractiveCommandSubmission? {
     var capturedGlobals = globals
-    let resolvedWorldID = try selectedWorldID(globals: globals, configuration: configuration)
+    let resolvedWorldID = try selectedWorldID(
+      globals: globals,
+      configuration: configuration,
+      applicationSession: applicationSession
+    )
     if definition.requiresSelectedWorld, capturedGlobals.worldID == nil {
       let worldField = InteractiveGlobalField.world
       let result = try readLine(
@@ -728,7 +770,11 @@ public enum InteractiveConsole {
         capturedGlobals.worldID = source.isEmpty ? resolvedWorldID : source
       }
     }
-    let worldID = try selectedWorldID(globals: capturedGlobals, configuration: configuration)
+    let worldID = try selectedWorldID(
+      globals: capturedGlobals,
+      configuration: configuration,
+      applicationSession: applicationSession
+    )
     let context = CommandResolutionContext(
       configuration: configuration,
       globals: capturedGlobals,
@@ -736,70 +782,267 @@ public enum InteractiveConsole {
     )
     var values: [String: [String]] = [:]
     var explicit = Set<String>()
+    var fieldActions: [String: InteractiveFieldAction] = [:]
+    let adapterRegistry = AIAdapterRegistry.loadDefault()
+    var profileAvailability: AIAdapterAvailability?
+    var expandedInventoryConfiguration = false
     for (fieldIndex, field) in definition.fields.enumerated() {
-      let management = try managementInterface(
+      // The scope-move and exact-object-delete confirmation switches are
+      // deliberately non-interactive escape hatches for scripts. The guided
+      // console owns each confirmation choreography itself, so exposing these
+      // booleans as ordinary form fields would create a misleading third
+      // prompt and could make the user think the five-second second step had
+      // been skipped.
+      if [CommandKind.inventoryMove, .inventoryCopiesDelete].contains(definition.kind),
+        field.id == "confirm-first" || field.id == "confirm-second"
+      {
+        continue
+      }
+      if expandedInventoryConfiguration, definition.kind == .inventoryConfigure,
+        field.id == "unset"
+      {
+        continue
+      }
+      let selectedAdapter = values["adapter"]?.first.flatMap(adapterRegistry.definition(id:))
+      if definition.kind == .agentProfileSet, let selectedAdapter {
+        let applies: Bool
+        switch field.id {
+        case "endpoint": applies = selectedAdapter.category != .localCLI
+        case "credential-env": applies = selectedAdapter.category == .provider
+        case "temperature": applies = selectedAdapter.supportsTemperature
+        case "max-output-tokens": applies = selectedAdapter.supportsMaximumOutputTokens
+        case "reasoning": applies = selectedAdapter.supportsReasoning
+        case "service-tier": applies = selectedAdapter.supportsServiceTier
+        case "working-directory": applies = selectedAdapter.category == .localCLI
+        default: applies = true
+        }
+        if !applies { continue }
+        if selectedAdapter.category == .localCLI, profileAvailability == nil,
+          field.id != "adapter"
+        {
+          profileAvailability = await adapterRegistry.diagnose(adapterID: selectedAdapter.id)
+        }
+      }
+      let managementContext = try managementInterface(
         for: definition.kind,
         values: values,
         globals: capturedGlobals,
-        configuration: configuration
+        configuration: configuration,
+        applicationSession: applicationSession
       )
+      let management = managementContext?.interface
+      if definition.kind == .inventoryConfigure,
+        field.id == "set",
+        let inventoryID = values["inventory-id"]?.first,
+        let managementContext
+      {
+        let packageFields = try inventoryConfigurationFields(
+          inventoryID: inventoryID,
+          configuration: configuration,
+          applicationSession: applicationSession
+        )
+        if !packageFields.isEmpty {
+          expandedInventoryConfiguration = true
+          for managementField in packageFields {
+            let current = try inventoryConfigurationCurrentValue(
+              inventoryID: inventoryID,
+              field: managementField,
+              configuration: configuration,
+              applicationSession: applicationSession
+            )
+            guard
+              let result = try promptManagementField(
+                managementField,
+                actionID: "config",
+                currentValue: current,
+                host: managementContext.humanHost,
+                worldID: managementContext.worldID,
+                objectID: managementContext.objectID,
+                enteredValues: [:],
+                editor: editor,
+                terminal: terminal,
+                commandIO: commandIO,
+                history: history,
+                configuration: configuration,
+              )
+            else {
+              return nil
+            }
+            if !result.values.isEmpty {
+              values["set", default: []].append(
+                "\(managementField.id)=\(result.values.joined(separator: ","))"
+              )
+              explicit.insert("set")
+            }
+            if result.action == .useFromGeneral {
+              values["unset", default: []].append(managementField.id)
+              explicit.insert("unset")
+              fieldActions[managementField.id] = .useFromGeneral
+            } else if result.action == .keepCurrent {
+              fieldActions[managementField.id] = .keepCurrent
+            }
+          }
+          // The typed object contract owns all configuration fields. Do not
+          // subsequently ask for the legacy raw --unset field as a second,
+          // conflicting form.
+          continue
+        }
+      }
       if field.id == "input",
         let actionID = values["action"]?.first,
-        let action = management?.actions.first(where: { $0.id == actionID })
+        let action = management?.actions.first(where: {
+          $0.id == actionID
+            && (definition.kind == .inventoryActionRun
+              ? $0.scope.acceptsInventory
+              : $0.scope.acceptsWorld)
+        }),
+        let managementContext
       {
         var assignments: [String] = []
-        for parameter in action.parameters {
-          let inputType = action.inputTypes[parameter] ?? .text
-          let defaultValue = action.inputDefaults[parameter].map(managementInputText)
-          let choices =
-            action.inputChoices[parameter]
-            ?? (inputType == .boolean ? ["false", "true"] : [])
-          let result = try readLine(
-            editor: editor,
-            terminal: terminal,
-            commandIO: commandIO,
-            prompt: editor.prompt(parameter),
-            help: "Object-defined \(inputType.rawValue) input for \(action.id).",
-            maximumCharacters: configuration.console.maximumInputCharacters,
-            history: [],
-            suggestions: { source in
-              var values = choices.filter {
-                source.isEmpty || $0.localizedCaseInsensitiveContains(source)
-              }
-              if source.isEmpty, let defaultValue, !values.contains(defaultValue) {
-                values.insert(defaultValue, at: 0)
-              }
-              return values.map {
-                .init(
-                  value: $0,
-                  summary: $0 == defaultValue ? "default" : inputType.rawValue
-                )
-              }
-            }
-          )
-          switch result {
-          case .cancelled, .interrupted, .endOfInput:
+        var enteredValues: [String: JSONValue] = [:]
+        var actionFields = action.inputFields
+        // ManagementAction keeps `inputFields` canonical, but this fallback
+        // makes old decoded manifests behave exactly as before when they only
+        // contain the compatibility dictionaries.
+        if actionFields.isEmpty {
+          actionFields = action.parameters.compactMap { parameter in
+            try? ManagementField(
+              id: parameter,
+              label: parameter,
+              kind: action.inputTypes[parameter] ?? .text,
+              defaultValue: action.inputDefaults[parameter],
+              choices: action.inputChoices[parameter]
+                ?? ((action.inputTypes[parameter] ?? .text) == .boolean
+                  ? ["false", "true"] : [])
+            )
+          }
+        }
+        for managementField in actionFields {
+          guard
+            let result = try promptManagementField(
+              managementField,
+              actionID: action.id,
+              currentValue: managementCurrentValue(
+                enteredValues[managementField.id],
+                field: managementField
+              ),
+              host: managementContext.humanHost,
+              worldID: managementContext.worldID,
+              objectID: managementContext.objectID,
+              enteredValues: enteredValues,
+              editor: editor,
+              terminal: terminal,
+              commandIO: commandIO,
+              history: history,
+              configuration: configuration,
+            )
+          else {
             return nil
-          case .suspended:
-            preconditionFailure("readLine resolves suspension internally")
-          case .submitted(let source):
-            if !source.isEmpty || defaultValue != nil {
-              assignments.append("\(parameter)=\(source.isEmpty ? defaultValue! : source)")
-              if !source.isEmpty {
-                explicit.insert(field.id)
-              }
+          }
+          for (key, value) in result.resolvedValues { enteredValues[key] = value }
+          if !result.values.isEmpty {
+            let serialized =
+              result.values.count == 1
+              ? result.values[0]
+              : "[\(result.values.map { "\($0)" }.joined(separator: ","))]"
+            assignments.append("\(managementField.id)=\(serialized)")
+            enteredValues[managementField.id] =
+              result.values.count == 1
+              ? .string(result.values[0])
+              : .array(result.values.map(JSONValue.string))
+            explicit.insert(field.id)
+          } else if result.action == .keepCurrent {
+            // Action execution still requires one string per declared
+            // parameter. A current value supplied by a host is safe to pass
+            // through here; the semantic action is retained separately for
+            // clients that inspect the submission.
+            fieldActions[managementField.id] = .keepCurrent
+            if let current = enteredValues[managementField.id] {
+              assignments.append("\(managementField.id)=\(managementInputText(current))")
             }
+            explicit.insert(field.id)
           }
         }
         if !assignments.isEmpty { values[field.id] = assignments }
         continue
       }
-      let resolvedDefault = field.defaultValue?.resolve(in: context)
+      let currentValue = try await
+        (currentValueResolver ?? Self.currentValueResolver(for: applicationSession))(
+          definition,
+          field,
+          values,
+          context
+        )
+      // `default-khoros` is a guided-form default, not a parser default.
+      // Keeping it here means the historical one-shot command
+      // `world create` (with no --template) remains an Empty world while an
+      // interactive user gets the product's normal template as the first
+      // choice. The explicit `empty` choice below is the opt-out.
+      let isWorldCreateTemplate =
+        definition.kind == .worldCreate && field.id == "template"
+      let resolvedDefault =
+        isWorldCreateTemplate
+        ? "default-khoros"
+        : field.defaultValue?.resolve(in: context)
       var available = CompletionResolver.values(
         for: field.completion,
         globals: capturedGlobals,
-        configuration: configuration
+        configuration: configuration,
+        applicationSession: applicationSession
       )
+      if isWorldCreateTemplate {
+        // Interactive creation defaults to the standard host template, while
+        // Empty remains an explicit opt-out. Keep user templates between the
+        // default and Empty so the selector reads like the product's actual
+        // choices rather than exposing the catalog's storage order.
+        let nonSpecial = available.filter {
+          $0.caseInsensitiveCompare("default-khoros") != .orderedSame
+            && $0.caseInsensitiveCompare("empty") != .orderedSame
+        }
+        available = ["default-khoros"] + nonSpecial + ["empty"]
+      }
+      if definition.kind == .inventoryDeploy, field.id == "to" {
+        // The root World is a valid destination but is intentionally omitted
+        // from ordinary world-object completion (the world itself is not a
+        // child object). Keep it in this destination palette so typing a
+        // prefix such as `wo` still offers the default target.
+        available = ["world"] + available
+      }
+      if definition.kind == .agentProfileSet,
+        let adapterID = values["adapter"]?.first,
+        let local = adapterRegistry.localDefinition(id: adapterID)
+      {
+        switch field.id {
+        case "model":
+          available = (profileAvailability?.models ?? local.fallbackModels).map(\.id)
+        case "reasoning":
+          let model = values["model"]?.first ?? "default"
+          let modelOptions =
+            (profileAvailability?.models ?? local.fallbackModels)
+            .first(where: { $0.id == model })?.reasoningOptions ?? []
+          available = modelOptions.isEmpty ? local.reasoningOptions : modelOptions
+        case "service-tier":
+          let model = values["model"]?.first ?? "default"
+          let modelOptions =
+            (profileAvailability?.models ?? local.fallbackModels)
+            .first(where: { $0.id == model })?.serviceTierOptions ?? []
+          available = modelOptions.isEmpty ? local.serviceTierOptions : modelOptions
+        default:
+          break
+        }
+      }
+      if definition.kind == .inventoryMove, field.id == "to" {
+        // Scope destinations are not ordinary world destinations: General is
+        // a first-class human scope, while every World is offered by both its
+        // friendly name and exact identity so the accepted value is never
+        // hidden behind a label.
+        available = CompletionResolver.values(
+          for: .inventoryScope,
+          globals: capturedGlobals,
+          configuration: configuration,
+          applicationSession: applicationSession
+        )
+      }
       if field.id == "action" {
         available +=
           management?.actions.filter {
@@ -813,10 +1056,27 @@ public enum InteractiveConsole {
               ? $0.scope.acceptsInventory : $0.scope.acceptsWorld
           }.map(\.id) ?? []
       }
-      let effectiveDefault =
-        resolvedDefault
-        ?? (field.cardinality == .required && Set(available).count == 1 ? available.first : nil)
+      // A persisted value is not a default. It is offered as an explicit
+      // action and is also the safe fallback for an untouched optional field.
+      // This distinction prevents a fresh declaration default from replacing
+      // the value the user actually stored.
+      let effectiveDefault: String? =
+        currentValue?.isPresent == true
+        ? nil
+        : (resolvedDefault
+          ?? (field.cardinality == .required && Set(available).count == 1 ? available.first : nil))
       let interactiveAliases = field.interactiveAliases
+      let keepCurrentSuggestion: LineEditorSuggestion? =
+        currentValue?.isPresent == true
+        ? .keepCurrent(currentValue?.promptValue, secret: currentValue?.isSecret == true)
+        : nil
+      let useFromGeneralSuggestion: LineEditorSuggestion? =
+        currentValue?.hasGeneralValue == true
+        ? .useFromGeneral(
+          currentValue?.generalValue,
+          secret: currentValue?.generalValueIsSecret == true
+        )
+        : nil
       var collected: [String] = []
       var finishedRepeatedField = false
       repeat {
@@ -824,7 +1084,8 @@ public enum InteractiveConsole {
           fieldPromptLabel(
             index: fieldIndex,
             count: definition.fields.count,
-            field: field
+            field: field,
+            currentValue: currentValue?.promptValue
           )
         )
         let safeHistory = history.values(commandPath: definition.command, fieldID: field.id)
@@ -843,41 +1104,59 @@ public enum InteractiveConsole {
                 for: field.completion,
                 globals: capturedGlobals,
                 configuration: configuration,
-                source: source
+                source: source,
+                applicationSession: applicationSession
               )
               : available
-            var candidates = completionValues.filter { canonical in
+            let matches: (String) -> Bool = { candidate in
               source.isEmpty
-                || canonical.localizedCaseInsensitiveContains(source)
-                || interactiveAliases.displayValue(for: canonical)
+                || candidate.localizedCaseInsensitiveContains(source)
+                || interactiveAliases.displayValue(for: candidate)
                   .localizedCaseInsensitiveContains(source)
             }
-            candidates += safeHistory.filter { canonical in
+            var suggestions: [LineEditorSuggestion] = []
+            // Actions intentionally precede literal choices. In the normal
+            // empty-field state this makes Down + Enter select "Keep current
+            // value (X)" without making the user know the stored value.
+            if let keepCurrentSuggestion,
               source.isEmpty
-                || canonical.localizedCaseInsensitiveContains(source)
-                || interactiveAliases.displayValue(for: canonical)
+                || keepCurrentSuggestion.presentationValue
                   .localizedCaseInsensitiveContains(source)
+            {
+              suggestions.append(keepCurrentSuggestion)
             }
+            if let useFromGeneralSuggestion,
+              source.isEmpty
+                || useFromGeneralSuggestion.presentationValue
+                  .localizedCaseInsensitiveContains(source)
+            {
+              suggestions.append(useFromGeneralSuggestion)
+            }
+            var candidates = completionValues.filter(matches)
+            candidates += safeHistory.filter(matches)
             if source.isEmpty, let effectiveDefault, !candidates.contains(effectiveDefault) {
               candidates.insert(effectiveDefault, at: 0)
             }
             var seen = Set<String>()
-            return candidates.filter { seen.insert($0).inserted }
-              .prefix(configuration.console.maximumSuggestions).map {
-                let displayValue = interactiveAliases.displayValue(for: $0)
-                let provenance: String? =
-                  if $0 == effectiveDefault {
-                    resolvedDefault == nil ? "only available · default" : "default"
-                  } else if safeHistory.contains($0) {
-                    "history"
-                  } else {
-                    nil
-                  }
-                return .init(
-                  value: displayValue,
-                  summary: provenance
-                )
-              }
+            suggestions += candidates.filter { seen.insert($0).inserted }.map {
+              let displayValue = interactiveAliases.displayValue(for: $0)
+              let provenance: String? =
+                if $0 == effectiveDefault {
+                  resolvedDefault == nil ? "only available · default" : "default"
+                } else if safeHistory.contains($0) {
+                  "history"
+                } else {
+                  nil
+                }
+              return .init(
+                acceptedValue: $0,
+                displayLabel: displayValue,
+                summary: provenance
+              )
+            }
+            return
+              suggestions
+              .prefix(configuration.console.maximumSuggestions).map { $0 }
           }
         )
         switch result {
@@ -886,8 +1165,35 @@ public enum InteractiveConsole {
         case .suspended:
           preconditionFailure("readLine resolves suspension internally")
         case .submitted(let source):
-          if source.isEmpty {
-            if collected.isEmpty, let effectiveDefault { collected.append(effectiveDefault) }
+          if let selection = LineEditorSuggestionAction(rawValue: source) {
+            explicit.insert(field.id)
+            switch selection {
+            case .keepCurrent:
+              fieldActions[field.id] = .keepCurrent
+              if let value = currentValue?.value, !currentValue!.isSecret {
+                collected.append(value)
+              }
+            case .useFromGeneral:
+              fieldActions[field.id] = .useFromGeneral
+              if let value = currentValue?.generalValue,
+                !currentValue!.generalValueIsSecret
+              {
+                collected.append(value)
+              }
+            }
+          } else if source.isEmpty {
+            if collected.isEmpty {
+              if let currentValue, currentValue.isPresent {
+                if let value = currentValue.value, !currentValue.isSecret {
+                  collected.append(value)
+                } else {
+                  fieldActions[field.id] = .keepCurrent
+                  explicit.insert(field.id)
+                }
+              } else if let effectiveDefault {
+                collected.append(effectiveDefault)
+              }
+            }
             finishedRepeatedField = true
           } else {
             collected.append(interactiveAliases.canonicalValue(for: source) ?? source)
@@ -904,14 +1210,21 @@ public enum InteractiveConsole {
       commandPath: definition.command,
       values: values,
       explicitFieldIDs: explicit,
+      fieldActions: fieldActions,
       globals: capturedGlobals,
       stopsQueueOnError: barrier
     )
   }
 
-  static func fieldPromptLabel(index: Int, count: Int, field: CommandField) -> String {
+  static func fieldPromptLabel(
+    index: Int,
+    count: Int,
+    field: CommandField,
+    currentValue: String? = nil
+  ) -> String {
     let cardinality = field.cardinality == .repeated ? "repeatable" : field.cardinality.rawValue
-    return "\(index + 1)/\(count) \(field.label) [\(cardinality)]"
+    let current = currentValue.map { " · current: \(TerminalText.escapedUntrusted($0))" } ?? ""
+    return "\(index + 1)/\(count) \(field.label) [\(cardinality)]\(current)"
   }
 
   private static func treasuryAuthority(for configuration: RuntimeConfiguration) throws
@@ -938,51 +1251,54 @@ public enum InteractiveConsole {
     for kind: CommandKind,
     values: [String: [String]],
     globals: CommandGlobalOptions,
-    configuration: RuntimeConfiguration
-  ) throws -> ObjectManagementInterface? {
-    let inventoryKinds: Set<CommandKind> = [.inventoryActionRun, .inventoryViewShow]
+    configuration: RuntimeConfiguration,
+    applicationSession: PersistentProductApplicationSession
+  ) throws -> ResolvedManagementContext? {
+    let inventoryKinds: Set<CommandKind> = [
+      .inventoryConfigure, .inventoryActionRun, .inventoryViewShow,
+    ]
     let worldKinds: Set<CommandKind> = [.worldObjectActionRun, .worldObjectViewShow]
     guard inventoryKinds.contains(kind) || worldKinds.contains(kind) else { return nil }
-    let inventory = try InventoryStore(
-      limits: configuration.runtime,
-      runtimeRegistry: .installedCLI()
-    )
     if inventoryKinds.contains(kind) {
       guard let id = values["inventory-id"]?.first else { return nil }
-      let record = try inventory.resolve(id)
-      return try inventory.package(contentHash: record.packageHash).manifest.management
+      return try applicationSession.withAuthoritativeRead { context in
+        let inventory = try context.inventoryStore()
+        let record = try inventory.resolve(id)
+        return ResolvedManagementContext(
+          interface: try inventory.package(contentHash: record.packageHash).manifest.management,
+          humanHost: nil,
+          objectID: record.id,
+          worldID: nil
+        )
+      }
     }
     guard let id = values["world-object-id"]?.first else { return nil }
-    let catalog = try WorldCatalogStore(maximumBytes: configuration.runtime.maximumWorldBytes)
-    let record = try catalog.selected(globals.worldID)
-    let worldURL = try WorldStore.url(for: record.id)
-    let document = try WorldStore.load(
-      from: worldURL,
-      maximumBytes: configuration.runtime.maximumWorldBytes
-    )
-    let treasuryAuthorityState = try treasuryAuthority(for: configuration)
-    let runtime = try WorldRuntime(
-      document: document,
-      configuration: configuration,
-      inventory: inventory,
-      treasuryAuthority: treasuryAuthorityState
-    )
-    _ = try runtime.exactWorldObject(id)
-    // TODO(runtime-management-provider): prefer a native runtime provider API when exposed.
-    // Expected shape: runtime.managementProvider(for: id)? or runtime.managementDescriptor(for: id)?
-    // Expected contract:
-    // - accepts world object IDs without package/type dispatch
-    // - exposes actions and views via scope-aware typed declarations
-    // Current fallback keeps behavior for package-provided management interfaces.
-    let interface = try runtime.worldManagementInterface(for: id)
-    guard case .object(let root) = interface,
-      let object = root["object"],
-      case .object(let contract) = object
-    else {
-      return nil
+    return try applicationSession.withAuthoritativeRead { context in
+      let record = try context.catalog().selected(globals.worldID)
+      let runtime = try context.worldRuntime(worldID: record.id)
+      _ = try runtime.exactWorldObject(id)
+      // TODO(runtime-management-provider): prefer a native runtime provider API when exposed.
+      // Expected shape: runtime.managementProvider(for: id)? or runtime.managementDescriptor(for: id)?
+      // Expected contract:
+      // - accepts world object IDs without package/type dispatch
+      // - exposes actions and views via scope-aware typed declarations
+      // Current fallback keeps behavior for package-provided management interfaces.
+      let interface = try runtime.worldManagementInterface(for: id)
+      guard case .object(let root) = interface,
+        let objectValue = root["object"],
+        case .object(let contract) = objectValue
+      else {
+        return nil
+      }
+      let data = try JSONEncoder().encode(contract)
+      let object = try runtime.exactWorldObject(id)
+      return ResolvedManagementContext(
+        interface: try JSONDecoder().decode(ObjectManagementInterface.self, from: data),
+        humanHost: try runtime.humanUsingHostService(for: object),
+        objectID: object.hash,
+        worldID: record.id
+      )
     }
-    let data = try JSONEncoder().encode(contract)
-    return try JSONDecoder().decode(ObjectManagementInterface.self, from: data)
   }
 
   private static func managementInputText(_ value: JSONValue) -> String {
@@ -994,6 +1310,388 @@ public enum InteractiveConsole {
     case .null: return ""
     case .array, .object: return value.description
     }
+  }
+
+  private static func inventoryConfigurationFields(
+    inventoryID: String,
+    configuration: RuntimeConfiguration,
+    applicationSession: PersistentProductApplicationSession
+  ) throws -> [ManagementField] {
+    try applicationSession.withAuthoritativeRead { context in
+      let inventory = try context.inventoryStore()
+      let record = try inventory.resolve(inventoryID)
+      return try inventory.package(contentHash: record.packageHash).manifest.management.fields
+    }
+  }
+
+  /// Resolves Inventory configuration state for the guided form. Secret
+  /// values are represented only by presence/origin; the credential store
+  /// handle and its contents never become a prompt value, suggestion, or
+  /// command argument.
+  static func inventoryConfigurationCurrentValue(
+    inventoryID: String,
+    field: ManagementField,
+    configuration: RuntimeConfiguration,
+    applicationSession: PersistentProductApplicationSession? = nil
+  ) throws -> CommandFieldCurrentValue? {
+    if let applicationSession {
+      return try applicationSession.withAuthoritativeRead { context in
+        try inventoryConfigurationCurrentValue(
+          inventoryID: inventoryID,
+          field: field,
+          configuration: configuration,
+          inventory: try context.inventoryStore()
+        )
+      }
+    }
+    let inventory = try InventoryStore(
+      limits: configuration.runtime,
+      runtimeRegistry: .installedCLI()
+    )
+    return try inventoryConfigurationCurrentValue(
+      inventoryID: inventoryID,
+      field: field,
+      configuration: configuration,
+      inventory: inventory
+    )
+  }
+
+  private static func inventoryConfigurationCurrentValue(
+    inventoryID: String,
+    field: ManagementField,
+    configuration: RuntimeConfiguration,
+    inventory: InventoryStore
+  ) throws -> CommandFieldCurrentValue? {
+    let record = try inventory.resolve(inventoryID)
+    let effectiveCredentials = inventory.effectiveCredentialHandles(of: record)
+    let localSecretPresent =
+      record.credentialHandles[field.id].map {
+        inventory.credentialStore.contains(handle: $0)
+      } ?? false
+    let effectiveSecretPresent =
+      effectiveCredentials[field.id].map {
+        inventory.credentialStore.contains(handle: $0)
+      } ?? false
+    let effective = inventory.effectiveConfiguration(of: record)
+    let isInherited = record.isFork && record.configurationOverrides[field.id] == nil
+
+    var generalValue: String?
+    var generalSecret = false
+    if let provenance = record.forkProvenance,
+      let parent = try? inventory.resolve(provenance.parentInventoryObjectID)
+    {
+      let parentConfiguration = inventory.effectiveConfiguration(of: parent)
+      if let value = parentConfiguration[field.id], field.kind != .secret {
+        generalValue = managementInputText(value)
+      }
+      generalSecret =
+        field.kind == .secret
+        && (inventory.effectiveCredentialHandles(of: parent)[field.id].map {
+          inventory.credentialStore.contains(handle: $0)
+        } ?? false)
+    }
+
+    if field.kind == .secret {
+      let source: CommandFieldValueSource
+      let isPresent: Bool
+      if localSecretPresent {
+        source = .redacted
+        isPresent = true
+      } else if effectiveSecretPresent {
+        // The effective handle came through the fork's explicit inherited
+        // mode. It is still a secret, but the source is useful to the CLI for
+        // distinguishing “already using General” from a local override.
+        source = .inheritedFromGeneral
+        isPresent = true
+      } else {
+        // `.cleared` and legacy-isolated absence intentionally have no
+        // current value. A General secret, when present, remains available as
+        // the separate Use from General action below.
+        source = .absent
+        isPresent = false
+      }
+      guard isPresent || generalSecret else { return nil }
+      return CommandFieldCurrentValue(
+        source: source,
+        isSecret: isPresent,
+        generalValue: generalValue,
+        generalValueIsSecret: generalSecret,
+        // Preserve the effective origin for the interactive prompt. The
+        // initializer intentionally redacts any accidental value argument.
+        // An absent source is retained when only Use from General is valid.
+      )
+    }
+    guard let value = effective[field.id] else { return nil }
+    return CommandFieldCurrentValue(
+      value: managementInputText(value),
+      source: isInherited ? .inheritedFromGeneral : .stored,
+      generalValue: isInherited ? nil : generalValue,
+      generalValueIsSecret: isInherited ? false : generalSecret
+    )
+  }
+
+  private static func managementCurrentValue(
+    _ value: JSONValue?,
+    field: ManagementField
+  ) -> CommandFieldCurrentValue? {
+    guard let value else { return nil }
+    return CommandFieldCurrentValue(
+      value: managementInputText(value),
+      source: field.kind == .secret ? .redacted : .stored,
+      isSecret: field.kind == .secret
+    )
+  }
+
+  private static func promptManagementField(
+    _ field: ManagementField,
+    actionID: String,
+    currentValue: CommandFieldCurrentValue?,
+    host: ObjectHumanHostService?,
+    worldID: String?,
+    objectID: String,
+    enteredValues: [String: JSONValue],
+    editor: LineEditor,
+    terminal: any TerminalBackend,
+    commandIO: ConsoleCommandIO,
+    history: ConsoleHistoryStore,
+    configuration: RuntimeConfiguration
+  ) throws -> ManagementFieldPromptResult? {
+    // Secrets have a separate Inventory secret command for setting/clearing,
+    // but the Config form still needs to let a user preserve a local secret or
+    // resume General inheritance. Render those as semantic choices only: no
+    // secret text, handle, or history value is ever accepted here.
+    if field.kind == .secret {
+      let current = currentValue
+      guard current?.isPresent == true || current?.hasGeneralValue == true else {
+        return ManagementFieldPromptResult(
+          values: [],
+          action: nil,
+          resolvedValues: [:]
+        )
+      }
+      var safeSuggestions: [LineEditorSuggestion] = []
+      if current?.isPresent == true {
+        safeSuggestions.append(.keepCurrent(nil, secret: true))
+      }
+      if current?.hasGeneralValue == true {
+        safeSuggestions.append(.useFromGeneral(nil, secret: true))
+      }
+      let currentLabel =
+        current?.promptValue.map {
+          " · current: \(TerminalText.escapedUntrusted($0))"
+        } ?? ""
+      let result = try readLine(
+        editor: editor,
+        terminal: terminal,
+        commandIO: commandIO,
+        prompt: editor.prompt("\(field.label) [secret]\(currentLabel)"),
+        help: "Choose Keep current value or Use from General. Secret contents are never shown.",
+        maximumCharacters: configuration.console.maximumInputCharacters,
+        history: [],
+        suggestions: { source in
+          safeSuggestions.filter {
+            source.isEmpty
+              || $0.displayValue.localizedCaseInsensitiveContains(source)
+          }
+        }
+      )
+      let action: InteractiveFieldAction?
+      switch result {
+      case .cancelled, .interrupted, .endOfInput:
+        return nil
+      case .suspended:
+        preconditionFailure("readLine resolves suspension internally")
+      case .submitted(let submitted):
+        if let selection = LineEditorSuggestionAction(rawValue: submitted) {
+          action = selection == .keepCurrent ? .keepCurrent : .useFromGeneral
+        } else if submitted.isEmpty {
+          if current?.isPresent == true {
+            action = .keepCurrent
+          } else if current?.hasGeneralValue == true {
+            action = .useFromGeneral
+          } else {
+            action = nil
+          }
+        } else {
+          throw MikroKhorosError.command(
+            "secret fields accept only Keep current value or Use from General"
+          )
+        }
+      }
+      return ManagementFieldPromptResult(
+        values: [],
+        action: action,
+        resolvedValues: [:]
+      )
+    }
+
+    let current = currentValue
+    let defaultValue = field.defaultValue.map(managementInputText)
+    let maximumCharacters = min(
+      configuration.console.maximumInputCharacters,
+      field.maximumCharacters ?? configuration.console.maximumInputCharacters
+    )
+    let completionLimit = min(
+      configuration.console.maximumSuggestions,
+      field.completion?.maximumSuggestions ?? configuration.console.maximumSuggestions
+    )
+    let caseSensitive = field.completion?.caseSensitive ?? false
+
+    func matches(_ candidate: String, _ source: String) -> Bool {
+      guard !source.isEmpty else { return true }
+      if caseSensitive { return candidate.contains(source) }
+      return candidate.localizedCaseInsensitiveContains(source)
+    }
+
+    func dynamicOptions(_ source: String) -> [ObjectManagementOption] {
+      guard field.optionSource == .dynamic,
+        field.completion.map({ source.count >= $0.minimumCharacters }) ?? true,
+        let host,
+        let worldID,
+        let request = try? ObjectManagementOptionRequest(
+          worldID: worldID,
+          objectID: objectID,
+          actionID: actionID,
+          fieldID: field.id,
+          query: source,
+          enteredValues: enteredValues
+        )
+      else { return [] }
+      return (try? host.resolveManagementOptions(request)) ?? []
+    }
+
+    func suggestions(for source: String) -> [LineEditorSuggestion] {
+      var result: [LineEditorSuggestion] = []
+      if let current, current.isPresent,
+        matches("Keep current value", source)
+          || current.promptValue.map({ matches($0, source) }) == true
+      {
+        result.append(
+          .keepCurrent(current.promptValue, secret: current.isSecret)
+        )
+      }
+      if let current, current.hasGeneralValue,
+        matches("Use from General", source)
+          || current.generalValue.map({ matches($0, source) }) == true
+      {
+        result.append(
+          .useFromGeneral(
+            current.generalValue,
+            secret: current.generalValueIsSecret
+          )
+        )
+      }
+
+      var options = field.choices.compactMap {
+        try? ObjectManagementOption(
+          value: $0,
+          label: $0,
+          summary: "choice",
+          resolvedValues: [:]
+        )
+      }
+      if field.kind == .boolean && options.isEmpty {
+        options = ["false", "true"].compactMap {
+          try? ObjectManagementOption(value: $0, label: $0, summary: "boolean")
+        }
+      }
+      options += dynamicOptions(source)
+      if options.isEmpty, field.control == .select || field.control == .autocomplete {
+        // Dynamic fields without a host resolver remain free-form. Static
+        // fields with no options do not gain guessed values here.
+        options = []
+      }
+      var seen = Set<String>()
+      for option in options
+      where matches(option.value, source)
+        || option.label.map({ matches($0, source) }) == true
+        || option.summary.map({ matches($0, source) }) == true
+      {
+        guard seen.insert(option.value).inserted else { continue }
+        result.append(
+          LineEditorSuggestion(
+            acceptedValue: option.value,
+            displayLabel: option.label,
+            summary: option.summary
+          )
+        )
+      }
+      if current?.isPresent != true, let defaultValue,
+        matches(defaultValue, source), seen.insert(defaultValue).inserted
+      {
+        result.append(
+          LineEditorSuggestion(
+            acceptedValue: defaultValue,
+            displayLabel: defaultValue,
+            summary: "default"
+          )
+        )
+      }
+      return Array(result.prefix(completionLimit))
+    }
+
+    var collected: [String] = []
+    var selectedAction: InteractiveFieldAction?
+    var selectedResolvedValues: [String: JSONValue] = [:]
+    var finished = false
+    repeat {
+      let currentLabel =
+        current?.promptValue.map {
+          " · current: \(TerminalText.escapedUntrusted($0))"
+        } ?? ""
+      let repeatedLabel =
+        field.valueShape == .repeated && !collected.isEmpty
+        ? " · add another (blank to finish)"
+        : ""
+      let prompt = editor.prompt(
+        "\(field.label) [\(field.control.rawValue) · \(field.kind.rawValue)]\(currentLabel)\(repeatedLabel)"
+      )
+      let result = try readLine(
+        editor: editor,
+        terminal: terminal,
+        commandIO: commandIO,
+        prompt: prompt,
+        help: field.summary.isEmpty ? nil : field.summary,
+        maximumCharacters: max(1, maximumCharacters),
+        history: history.values(
+          commandPath: "\(actionID) \(objectID)",
+          fieldID: field.id
+        ),
+        suggestions: suggestions
+      )
+      switch result {
+      case .cancelled, .interrupted, .endOfInput:
+        return nil
+      case .suspended:
+        preconditionFailure("readLine resolves suspension internally")
+      case .submitted(let submitted):
+        if let action = LineEditorSuggestionAction(rawValue: submitted) {
+          selectedAction = action == .keepCurrent ? .keepCurrent : .useFromGeneral
+          finished = true
+        } else if submitted.isEmpty {
+          if collected.isEmpty {
+            if current?.isPresent == true {
+              selectedAction = .keepCurrent
+            } else if let defaultValue {
+              collected.append(defaultValue)
+            }
+          }
+          finished = true
+        } else {
+          collected.append(submitted)
+          if let option = dynamicOptions(submitted).first(where: { $0.value == submitted }) {
+            selectedResolvedValues = option.resolvedValues
+          }
+          if field.valueShape != .repeated { finished = true }
+        }
+      }
+    } while !finished
+
+    return ManagementFieldPromptResult(
+      values: collected,
+      action: selectedAction,
+      resolvedValues: selectedResolvedValues
+    )
   }
 
   private static func readLine(
@@ -1156,7 +1854,17 @@ public enum InteractiveConsole {
       maximumCharacters: maximumCharacters,
       history: [],
       suggestions: { source in
-        field.canonicalChoices.compactMap { canonical in
+        var suggestions: [LineEditorSuggestion] = []
+        let keepCurrent = LineEditorSuggestion.keepCurrent(
+          current == nil ? nil : currentDisplay,
+          secret: false
+        )
+        if source.isEmpty
+          || keepCurrent.displayValue.localizedCaseInsensitiveContains(source)
+        {
+          suggestions.append(keepCurrent)
+        }
+        suggestions += field.canonicalChoices.compactMap { canonical in
           let display = aliases.displayValue(for: canonical)
           guard
             source.isEmpty
@@ -1164,34 +1872,168 @@ public enum InteractiveConsole {
               || display.localizedCaseInsensitiveContains(source)
           else { return nil }
           return LineEditorSuggestion(
-            value: display,
+            acceptedValue: canonical,
+            displayLabel: display,
             summary: display == canonical ? nil : canonical
           )
         }
+        return suggestions
       }
     )
     guard case .submitted(let value) = result else { return current }
+    if value == LineEditorSuggestionAction.keepCurrent.rawValue { return current }
     if value.isEmpty { return current }
     let canonical = aliases.canonicalValue(for: value) ?? value
     return canonical == "default" ? nil : canonical
   }
 
   private static func loadConfiguration(
-    for globals: CommandGlobalOptions
+    for globals: CommandGlobalOptions,
+    applicationSession: PersistentProductApplicationSession? = nil
   ) throws -> RuntimeConfiguration {
-    try ConfigurationStore.load(
-      from: globals.configurationPath.map(URL.init(fileURLWithPath:))
-        ?? ConfigurationStore.defaultURL
+    if let applicationSession {
+      return try applicationSession.configuration()
+    }
+    let url =
+      globals.configurationPath.map(URL.init(fileURLWithPath:))
+      ?? ConfigurationStore.defaultURL
+    return try ProductDataResetService.withRecoveredPendingReset(
+      root: MikroKhorosPaths.root
+    ) { _ in
+      try ConfigurationStore.load(from: url)
+    }
+  }
+
+  private static func makeApplicationSession(
+    for globals: CommandGlobalOptions
+  ) throws -> PersistentProductApplicationSession {
+    try PersistentProductApplicationSession(
+      layout: ProductLayout(
+        canonicalRoot: MikroKhorosPaths.root,
+        configurationURL: globals.configurationPath.map { URL(fileURLWithPath: $0) }
+      )
     )
+  }
+
+  /// Resolves values that are already persisted when the built-in guided
+  /// forms open. The resolver is deliberately host-side and injectable so
+  /// object SDK providers can add their own world/inventory values without
+  /// changing the line editor. Failure to resolve a selector must not prevent
+  /// the user from entering a new value and receiving normal validation.
+  private static let defaultCurrentValueResolver: CommandCurrentValueResolver = {
+    definition,
+    field,
+    enteredValues,
+    context
+    in
+    try resolveDefaultCurrentValue(
+      definition: definition,
+      field: field,
+      enteredValues: enteredValues,
+      context: context
+    )
+  }
+
+  private static func currentValueResolver(
+    for applicationSession: PersistentProductApplicationSession
+  ) -> CommandCurrentValueResolver {
+    { definition, field, enteredValues, context in
+      try resolveDefaultCurrentValue(
+        definition: definition,
+        field: field,
+        enteredValues: enteredValues,
+        context: context,
+        applicationSession: applicationSession
+      )
+    }
+  }
+
+  /// Internal for focused CLI tests and for the command runner's integration
+  /// layer. Selector misses return nil so a new value can still be entered.
+  static func resolveDefaultCurrentValue(
+    definition: CommandDefinition,
+    field: CommandField,
+    enteredValues: [String: [String]],
+    context: CommandResolutionContext,
+    applicationSession: PersistentProductApplicationSession? = nil
+  ) throws -> CommandFieldCurrentValue? {
+    guard definition.kind == .agentConfigure || definition.kind == .agentProfileSet,
+      let query = enteredValues["agent-id"]?.first,
+      !query.isEmpty,
+      let record = try? resolveAgentRecord(
+        query: query,
+        configuration: context.configuration,
+        applicationSession: applicationSession
+      )
+    else {
+      return nil
+    }
+
+    if definition.kind == .agentConfigure, field.id == "max-actions" {
+      return CommandFieldCurrentValue(
+        value: String(record.maximumActionsPerResponse),
+        source: .stored
+      )
+    }
+
+    guard definition.kind == .agentProfileSet, let profile = record.profile else {
+      return nil
+    }
+    let value: String?
+    switch field.id {
+    case "adapter": value = profile.adapterID
+    case "model": value = profile.model
+    case "name": value = profile.name
+    case "working-directory": value = profile.workingDirectory
+    case "endpoint": value = profile.endpoint
+    case "credential-env": value = profile.credentialEnvironmentVariable
+    case "temperature": value = profile.temperature.map { String($0) }
+    case "max-output-tokens": value = profile.maximumOutputTokens.map { String($0) }
+    case "reasoning": value = profile.reasoningEffort
+    case "service-tier": value = profile.serviceTier
+    default: return nil
+    }
+    guard let value else { return nil }
+    return CommandFieldCurrentValue(value: value, source: .stored)
+  }
+
+  private static func resolveAgentRecord(
+    query: String,
+    configuration: RuntimeConfiguration,
+    applicationSession: PersistentProductApplicationSession?
+  ) throws -> UserAgentRecord {
+    if let applicationSession {
+      return try applicationSession.withAuthoritativeRead { context in
+        try context.agentStore().resolve(query)
+      }
+    }
+    let agents = try AgentStore(
+      // Use the active runtime limit rather than silently switching to the
+      // package default when a user supplied --config file is in use.
+      maximumBytes: configuration.runtime.maximumAgentStoreBytes
+    )
+    return try agents.resolve(query)
   }
 
   private static func selectedWorldID(
     globals: CommandGlobalOptions,
-    configuration: RuntimeConfiguration
+    configuration: RuntimeConfiguration,
+    applicationSession: PersistentProductApplicationSession? = nil
   ) throws -> String? {
-    let catalog = try WorldCatalogStore(maximumBytes: configuration.runtime.maximumWorldBytes)
-    guard !catalog.document.worlds.isEmpty else { return nil }
-    return try catalog.selected(globals.worldID).id
+    if let applicationSession {
+      return try applicationSession.withAuthoritativeRead { context in
+        let catalog = try context.catalog()
+        guard !catalog.document.worlds.isEmpty else { return nil }
+        return try catalog.selected(globals.worldID).id
+      }
+    }
+    return try ProductDataResetService.withRecoveredPendingReset(
+      root: MikroKhorosPaths.root
+    ) { _ -> String? in
+      let catalog = try WorldCatalogStore(maximumBytes: configuration.runtime.maximumWorldBytes)
+      guard !catalog.document.worlds.isEmpty else { return nil }
+      return try catalog.selected(globals.worldID).id
+    }
   }
 
   private static func render(snapshot: ConsoleQueueSnapshot) -> String {
@@ -1251,36 +2093,59 @@ enum CompletionResolver {
     for completion: CommandCompletion,
     globals: CommandGlobalOptions,
     configuration: RuntimeConfiguration,
-    source: String = ""
+    source: String = "",
+    applicationSession: PersistentProductApplicationSession? = nil
   ) -> [String] {
     switch completion {
     case .none: return []
     case .choices(let values): return values
     case .configurationKey: return ConfigurationKey.all.map(\.path).sorted()
-    case .adapterID: return AIAdapterCatalog.definitions.map(\.id).sorted()
+    case .adapterID: return AIAdapterRegistry.loadDefault().definitions.map(\.id).sorted()
     case .filesystemPath:
       return filesystemValues(
         source: source,
         limit: configuration.console.maximumSuggestions
       )
     case .agentID:
-      let agents =
-        (try? AgentStore(
-          maximumBytes: configuration.runtime.maximumAgentStoreBytes
-        ).allAgents()) ?? []
+      let agents: [UserAgentRecord]
+      if let applicationSession {
+        agents = (try? applicationSession.agentStore().allAgents()) ?? []
+      } else {
+        agents =
+          (try? AgentStore(
+            maximumBytes: configuration.runtime.maximumAgentStoreBytes
+          ).allAgents()) ?? []
+      }
       return humanValues(agents, id: \.id, name: { $0.name })
     case .inventoryID:
-      let objects = inventory(configuration)?.allInventoryObjects() ?? []
+      let objects =
+        inventory(
+          configuration,
+          applicationSession: applicationSession
+        )?.allInventoryObjects() ?? []
       return humanValues(objects, id: \.id, name: { $0.name })
     case .inventoryFolderID:
-      guard let inventory = inventory(configuration) else { return [] }
+      guard
+        let inventory = inventory(
+          configuration,
+          applicationSession: applicationSession
+        )
+      else { return [] }
       return inventory.allInventoryFolders().flatMap { folder in
         [folder.id, inventory.folderPath(for: folder.id)]
       }.sorted()
     case .packageID:
-      return inventory(configuration)?.installedPackages.map { $0.manifest.id }.sorted() ?? []
+      return inventory(
+        configuration,
+        applicationSession: applicationSession
+      )?.installedPackages.map { $0.manifest.id }.sorted() ?? []
     case .worldObjectID:
-      guard let harness = try? runtime(globals: globals, configuration: configuration)?.harness
+      guard
+        let harness = try? runtime(
+          globals: globals,
+          configuration: configuration,
+          applicationSession: applicationSession
+        )?.harness
       else {
         return []
       }
@@ -1290,33 +2155,99 @@ enum CompletionResolver {
         name: { $0.name }
       )
     case .merchantID:
-      guard let runtime = try? runtime(globals: globals, configuration: configuration) else {
+      guard
+        let runtime = try? runtime(
+          globals: globals,
+          configuration: configuration,
+          applicationSession: applicationSession
+        )
+      else {
         return []
       }
       let merchants = runtime.harness.objects.filter { $0 is MerchantObject }
       return humanValues(merchants, id: \.hash, name: { $0.name })
     case .reportID:
-      let reports = (try? runtime(globals: globals, configuration: configuration))?.reports ?? []
-      return reports.map {
-        HumanSelectorResolver.uniquePrefix(for: $0, among: reports, id: \.id)
+      guard
+        let runtime = try? runtime(
+          globals: globals,
+          configuration: configuration,
+          applicationSession: applicationSession
+        )
+      else {
+        return []
+      }
+      let notifications = WorldNotificationProjection.orderedSnapshots(from: runtime)
+      return notifications.map {
+        HumanSelectorResolver.uniquePrefix(for: $0, among: notifications, id: \.id)
       }.sorted()
     case .restockRuleID:
       let rules =
-        (try? runtime(globals: globals, configuration: configuration)).map {
+        (try? runtime(
+          globals: globals,
+          configuration: configuration,
+          applicationSession: applicationSession
+        )).map {
           Array($0.restockRules.values)
         } ?? []
       return rules.map {
         HumanSelectorResolver.uniquePrefix(for: $0, among: rules, id: \.id)
       }.sorted()
+    case .inventoryScope:
+      guard
+        let catalog = try? catalog(
+          configuration: configuration,
+          applicationSession: applicationSession
+        )
+      else { return ["general"] }
+      let destinations = catalog.allWorlds().flatMap { [$0.name, $0.id] }
+      return Array(Set(["general"] + destinations)).sorted {
+        if $0.caseInsensitiveCompare("general") == .orderedSame {
+          return $1.caseInsensitiveCompare("general") != .orderedSame
+        }
+        if $1.caseInsensitiveCompare("general") == .orderedSame { return false }
+        return $0.localizedCaseInsensitiveCompare($1) == .orderedAscending
+      }
     case .worldID:
       guard
-        let catalog = try? WorldCatalogStore(
-          maximumBytes: configuration.runtime.maximumWorldBytes
+        let catalog = try? catalog(
+          configuration: configuration,
+          applicationSession: applicationSession
         )
       else { return [] }
       return humanValues(catalog.allWorlds(), id: \.id, name: { $0.name })
+
     case .worldTemplateID:
-      return WorldTemplateCatalog.installedCLI().definitions.map(\.id)
+      let layout =
+        applicationSession?.layout
+        ?? ProductLayout(
+          canonicalRoot: MikroKhorosPaths.root,
+          configurationURL: globals.configurationPath.map { URL(fileURLWithPath: $0) }
+        )
+
+      if let choices = try? PersistentWorldTemplateProductService(layout: layout).choices(
+        includeEmpty: true
+      ) {
+        return choices.map(templateSelectionToken)
+      }
+      // Keep completion useful while a first-run product is being recovered;
+      // the runner still performs authoritative resolution before mutation.
+      return ["empty", "default-khoros"]
+    }
+  }
+
+  /// A user template's id alone is not a durable identity when a later
+  /// version is published. Completion therefore carries the exact current
+  /// version and content hash in its accepted value. Built-ins retain their
+  /// short human spelling and Empty is an explicit creation choice.
+  private static func templateSelectionToken(_ choice: WorldTemplateChoice) -> String {
+    switch choice.selection {
+    case .empty:
+      return "empty"
+    case .builtIn(let id):
+      return id.rawValue
+    case .user(let id, let version, let contentHash):
+      guard let version, let contentHash else { return id.rawValue }
+      return "\(id.rawValue)@\(version)#\(contentHash)"
     }
   }
 
@@ -1337,53 +2268,45 @@ enum CompletionResolver {
     }.sorted()
   }
 
-  private static func inventory(_ configuration: RuntimeConfiguration) -> InventoryStore? {
-    try? InventoryStore(limits: configuration.runtime, runtimeRegistry: .installedCLI())
+  private static func inventory(
+    _ configuration: RuntimeConfiguration,
+    applicationSession: PersistentProductApplicationSession? = nil
+  ) -> InventoryStore? {
+    if let applicationSession {
+      return try? applicationSession.inventoryStore()
+    }
+    return try? InventoryStore(limits: configuration.runtime, runtimeRegistry: .installedCLI())
   }
 
-  private static func treasuryAuthority(for configuration: RuntimeConfiguration) throws
-    -> TreasuryAuthorityState
-  {
-    let treasuryAuthorityStore = try TreasuryAuthorityStore(
-      maximumBytes: configuration.runtime.maximumWorldBytes
-    )
-    do {
-      return try treasuryAuthorityStore.load()
-    } catch {
-      guard (error as? MikroKhorosError)?.issue.code == "treasury.authority_not_found" else {
-        throw error
-      }
-      let agents = try AgentStore(maximumBytes: configuration.runtime.maximumAgentStoreBytes)
-      let worlds = try WorldCatalogStore(maximumBytes: configuration.runtime.maximumWorldBytes)
-      return try treasuryAuthorityStore.bootstrap(
-        confirmNoExistingEconomy: agents.allAgents().isEmpty && worlds.document.worlds.isEmpty
-      )
+  private static func catalog(
+    configuration: RuntimeConfiguration,
+    applicationSession: PersistentProductApplicationSession? = nil
+  ) throws -> WorldCatalogStore {
+    if let applicationSession {
+      return try applicationSession.catalog()
     }
+    return try WorldCatalogStore(maximumBytes: configuration.runtime.maximumWorldBytes)
   }
 
   private static func runtime(
     globals: CommandGlobalOptions,
-    configuration: RuntimeConfiguration
+    configuration: RuntimeConfiguration,
+    applicationSession: PersistentProductApplicationSession? = nil
   ) throws -> WorldRuntime? {
-    guard
-      let inventory = inventory(configuration),
-      let catalog = try? WorldCatalogStore(maximumBytes: configuration.runtime.maximumWorldBytes),
-      let record = try? catalog.selected(globals.worldID),
-      let url = try? WorldStore.url(for: record.id),
-      let document = try? WorldStore.load(
-        from: url,
-        maximumBytes: configuration.runtime.maximumWorldBytes
-      )
-    else {
-      return nil
+    if let applicationSession {
+      return try applicationSession.withAuthoritativeRead { context in
+        let catalog = try context.catalog()
+        let record = try catalog.selected(globals.worldID)
+        return try context.worldRuntime(worldID: record.id)
+      }
     }
-    let treasuryAuthority = try Self.treasuryAuthority(for: configuration)
-    return try? WorldRuntime(
-      document: document,
-      configuration: configuration,
-      inventory: inventory,
-      treasuryAuthority: treasuryAuthority
+    let layout = ProductLayout(
+      canonicalRoot: MikroKhorosPaths.root,
+      configurationURL: globals.configurationPath.map { URL(fileURLWithPath: $0) }
     )
+    let context = try ProductReadContext(layout: layout)
+    let record = try context.catalog().selected(globals.worldID)
+    return try context.worldRuntime(worldID: record.id)
   }
 
   private static func filesystemValues(source: String, limit: Int) -> [String] {

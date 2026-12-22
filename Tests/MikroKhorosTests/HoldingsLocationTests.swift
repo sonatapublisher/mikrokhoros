@@ -248,6 +248,149 @@ final class HoldingsLocationTests: XCTestCase {
     XCTAssertTrue(harness.world.container?.object(at: Coordinate(x: 2, y: 0)) === container)
   }
 
+  func testFixedBackpackRejectsEveryRelocationEntryPointWithoutMutation() throws {
+    func assertFixed(_ operation: () throws -> Void) {
+      XCTAssertThrowsError(try operation()) { error in
+        let issue = (error as? MikroKhorosError)?.issue
+        XCTAssertEqual(issue?.code, "object.fixed_agent_attachment")
+        XCTAssertTrue(issue?.suggestions.contains(where: { $0.contains("backpack open") }) == true)
+        XCTAssertTrue(issue?.suggestions.contains(where: { $0.contains("backpack close") }) == true)
+      }
+    }
+
+    do {
+      let harness = try Harness()
+      let agent = try activeAgent(in: harness, name: "place-backpack")
+      assertFixed { try harness.place(agent.backpack, at: Coordinate(x: 2, y: 0)) }
+      XCTAssertNil(agent.backpack.parentSpace)
+      XCTAssertTrue(harness.findObject(agent.backpack.hash) === agent.backpack)
+    }
+
+    do {
+      let harness = try Harness()
+      let agent = try activeAgent(in: harness, name: "move-backpack")
+      assertFixed {
+        try harness.moveObject(
+          agent.backpack,
+          to: Coordinate(x: 2, y: 0),
+          in: harness.world.container
+        )
+      }
+      XCTAssertNil(agent.backpack.parentSpace)
+      XCTAssertNil(agent.backpack.coordinate)
+    }
+
+    do {
+      let harness = try Harness()
+      let agent = try activeAgent(in: harness, name: "remove-backpack")
+      assertFixed { try harness.removeObject(agent.backpack) }
+      XCTAssertTrue(harness.findObject(agent.backpack.hash) === agent.backpack)
+    }
+
+    do {
+      let harness = try Harness()
+      let agent = try activeAgent(in: harness, name: "pickup-backpack")
+      try harness.selectHolding(.two, for: agent)
+      try agent.space.place(agent.backpack, at: agent.coordinate)
+      assertFixed { _ = try harness.pickup(for: agent) }
+      XCTAssertTrue(agent.space.object(at: agent.coordinate) === agent.backpack)
+      XCTAssertNil(agent.primaryHeldObject)
+    }
+
+    do {
+      let harness = try Harness()
+      let agent = try activeAgent(in: harness, name: "drop-backpack")
+      try harness.selectHolding(.two, for: agent)
+      agent.holdings[.two] = agent.backpack
+      assertFixed { _ = try harness.drop(for: agent) }
+      XCTAssertTrue(agent.holdings[.two] === agent.backpack)
+      XCTAssertNil(agent.backpack.parentSpace)
+    }
+
+    do {
+      let harness = try Harness()
+      let agent = try activeAgent(in: harness, name: "stow-backpack")
+      try harness.selectHolding(.two, for: agent)
+      agent.holdings[.two] = agent.backpack
+      assertFixed { try harness.stowHeldObject(for: agent) }
+      XCTAssertTrue(agent.holdings[.two] === agent.backpack)
+      XCTAssertNil(agent.backpack.parentSpace)
+    }
+
+    do {
+      let harness = try Harness()
+      let agent = try activeAgent(in: harness, name: "summon-backpack")
+      try harness.selectHolding(.two, for: agent)
+      try harness.world.container!.place(agent.backpack, at: Coordinate(x: 3, y: 0))
+      agent.knownHashes.insert(agent.backpack.hash)
+      assertFixed { _ = try harness.summon(agent.backpack.hash, for: agent) }
+      XCTAssertTrue(
+        harness.world.container?.object(at: Coordinate(x: 3, y: 0)) === agent.backpack
+      )
+      XCTAssertNil(agent.primaryHeldObject)
+    }
+
+    do {
+      let harness = try Harness()
+      let agent = try activeAgent(in: harness, name: "stow-and-summon-backpack")
+      let target = try MikroObject(typeName: "summon-target.object")
+      try harness.place(target, at: agent.coordinate)
+      agent.knownHashes.insert(target.hash)
+      try harness.selectHolding(.two, for: agent)
+      agent.holdings[.two] = agent.backpack
+      assertFixed { _ = try harness.stowPrimaryAndSummon(target.hash, for: agent) }
+      XCTAssertTrue(agent.holdings[.two] === agent.backpack)
+      XCTAssertTrue(agent.space.object(at: agent.coordinate) === target)
+      XCTAssertNil(agent.backpack.parentSpace)
+    }
+  }
+
+  func testFixedBackpackSubtreeCannotBePlacedMovedOrRemoved() throws {
+    func assertFixed(_ operation: () throws -> Void) {
+      XCTAssertThrowsError(try operation()) { error in
+        XCTAssertEqual(
+          (error as? MikroKhorosError)?.issue.code,
+          "object.fixed_agent_attachment"
+        )
+      }
+    }
+
+    do {
+      let harness = try Harness()
+      let agent = try activeAgent(in: harness, name: "place-subtree")
+      let outer = try createContainer(name: "backpack-subtree-place")
+      try outer.container!.place(agent.backpack, at: .origin)
+      assertFixed { try harness.place(outer, at: Coordinate(x: 2, y: 0)) }
+      XCTAssertNil(outer.parentSpace)
+      XCTAssertTrue(outer.container?.object(at: .origin) === agent.backpack)
+    }
+
+    do {
+      let harness = try Harness()
+      let agent = try activeAgent(in: harness, name: "move-subtree")
+      let outer = try createContainer(name: "backpack-subtree-move")
+      try harness.place(outer, at: Coordinate(x: 2, y: 0))
+      try outer.container!.place(agent.backpack, at: .origin)
+      assertFixed {
+        try harness.moveObject(outer, to: Coordinate(x: 4, y: 0), in: harness.world.container)
+      }
+      XCTAssertEqual(outer.coordinate, Coordinate(x: 2, y: 0))
+      XCTAssertTrue(outer.container?.object(at: .origin) === agent.backpack)
+    }
+
+    do {
+      let harness = try Harness()
+      let agent = try activeAgent(in: harness, name: "remove-subtree")
+      let outer = try createContainer(name: "backpack-subtree-remove")
+      try harness.place(outer, at: Coordinate(x: 2, y: 0))
+      try outer.container!.place(agent.backpack, at: .origin)
+      assertFixed { try harness.removeObject(outer) }
+      XCTAssertTrue(harness.findObject(outer.hash) === outer)
+      XCTAssertEqual(outer.coordinate, Coordinate(x: 2, y: 0))
+      XCTAssertTrue(outer.container?.object(at: .origin) === agent.backpack)
+    }
+  }
+
   func testOccupiedContainerCannotBePickedUpMovedOrSummoned() throws {
     let harness = try Harness()
     let occupant = try activeAgent(in: harness, name: "occupant")

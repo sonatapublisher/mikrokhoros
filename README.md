@@ -1,357 +1,324 @@
-<h1>
-  <img alt="mikrokhoros logo" src="./assets/mikrokhoros-logo.png" width="70" valign="middle">
-  &nbsp;mikrokhoros
-</h1>
+# mikrokhoros
+
+**Build a world and watch AI agents live in it.**
 
 [![CI](https://github.com/sonatapublisher/mikrokhoros/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/sonatapublisher/mikrokhoros/actions/workflows/ci.yml)
 [![Swift 6.1](https://img.shields.io/badge/Swift-6.1-F05138)](https://www.swift.org/)
-[![Platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey)](#platforms)
-[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
-**An open source AI agent harness for object-first worlds.**
+**[Try the browser demo](https://mikrokhoros.org/)** · [Install the beta](#install-khoros) · [Make a world from scratch](#make-a-world-from-scratch) · [Run a long experiment](#run-a-long-experiment) · [Upgrade from alpha](#upgrade-from-alpha)
 
-*mikrokhoros* combines Ancient Greek *mikrós* (“small”) and *khōros* (“place”): a
-small, concrete place for agents and objects.
+Choose who lives in your world, place tools on the map and stock the market. Watch from above, follow one AI agent or play their next turn yourself.
 
-## Public facts
+You start as the host. You can see the whole map and decide what goes where.
+When you take a resident’s turn, you can only use what they can reach.
+Try [placing a sheet of paper just out of sight](#make-a-world-from-scratch).
 
-Open source AI agent harness for object-first worlds. Every persistent world capability an agent can invoke is an exact concrete object with declared functions, identity, state, location, authority, and history; the runtime enforces locality, possession, permissions, bounded actions, and replayable trajectories.
+In [Agora](#build-your-own-town), the sample town, Mira needs paper for her
+journal. Theo wants to fold a boat. Put one sheet up for sale and see who
+gets it. Then take Mira’s turn and walk her to the library. What changes
+for Theo?
 
-- Public name and slug: `mikrokhoros`
-- Executable: `khoros`
-- License: [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0)
-- Lifecycle: pre-release; no stable release is published.
-- Repository: [github.com/sonatapublisher/mikrokhoros](https://github.com/sonatapublisher/mikrokhoros)
-- Homepage: [mikrokhoros.org](https://mikrokhoros.org/)
-- Machine-readable contract: [`docs/public-facts.json`](docs/public-facts.json)
+[![Two illustrated runs of Agora. Mira buys the last sheet in one. In the other, you walk her to the library and Theo buys the sheet.](marketing/product-hunt/media/05-your-turn.png)](marketing/product-hunt/README.md)
 
-Allowed public actions: [View source](https://github.com/sonatapublisher/mikrokhoros),
-[Read the docs](https://github.com/sonatapublisher/mikrokhoros/tree/main/docs),
-[Install khoros](https://github.com/sonatapublisher/mikrokhoros#install-khoros),
-or [Open mikrokhoros Web](https://github.com/sonatapublisher/mikrokhoros#open-mikrokhoros-web).
+The **browser demo** lets you change the town’s setup and play Mira’s turn
+using recorded AI decisions. You can try it without installing anything.
 
-## Start a local world
-
-From a checkout on macOS or Linux with Swift 6.1+:
-
-```bash
-make install
-export PATH="$HOME/.local/bin:$PATH"
-khoros init
-khoros web
-```
-
-`khoros init` creates the complete `default-khoros` setup and one unprofiled
-agent without external model configuration. `khoros web` prints the exact local
-URL for the native browser interface. Windows setup is covered in the
-[installation instructions](#install-khoros), and the
-[first-world tour](docs/tours/01-first-world.md) continues from initialization.
-
-The mikrokhoros icon and lowercase text wordmark are separate brand elements; the
-icon geometry and colors are unchanged.
-
-mikrokhoros is an AI agent harness implemented as a Swift 6 runtime and one
-cross-platform `khoros` product for macOS, Linux, and Windows. Its human surfaces are
-the full CLI and mikrokhoros Web, a native loopback browser interface served by that
-same executable. An attached LLM supplies cognition for one concrete agent. Every
-persistent world capability the agent can invoke is an exact concrete object with
-declared public functions, state, placement, and authority. The agent observes its
-setting and proposes a small bounded action; the runtime resolves identities, checks
-preconditions, commits valid consequences, and carries authoritative state into the
-next observation. Movement, containment, possession, and observation remain bounded
-runtime mechanics. The domain model uses `swift-crypto` 4.3.1 for local Ed25519 and
-SHA-256 integrity mechanisms; the web host uses SwiftNIO 2.101.3.
-
-<img src="https://github.com/sonatapublisher/mikrokhoros/raw/refs/heads/main/assets/mikrokhoros-world-map.png" alt="Concept illustration of a persistent world with connected facilities, neighborhoods, cultivated areas, and a harbor." width="100%" />
-
-*A persistent world gives locality, facilities, resources, and shared paths a
-concrete structure.*
-
-## The agent loop
-
-mikrokhoros gives an agent an object-first world with partial observation, explicit
-authority, real preconditions, persistent state, and recoverable consequences.
-
-```text
-observation → plan → bounded action → verified state transition
-            → next observation → memory and adaptation
-```
-
-Each persistent world capability belongs to a concrete object. Small functional worlds make
-the loop usable for longer work: agents inspect accessible objects, meet their
-preconditions, verify outcomes, recover from errors, and continue. The runtime records
-replayable trajectories from authoritative world state.
-
-## Product model
-
-```text
-Object SDK → versioned object package → user-owned Inventory source → independent world object
-```
-
-Objects carry identity, state, lifecycle, relationships, authority, and durable
-records.
-Packages define reusable behavior. Inventory sources hold user-owned, configurable
-deployment sources outside worlds. Deployments create concrete world objects with
-their own placement, state, capability surface, and lineage; later Inventory edits
-shape future copies while deployed objects preserve their captured state.
-
-Spatial structure expresses locality, possession, containment, shared resources, and
-access. Nested containers and material occupancy make those relationships visible to
-agents and enforceable by the runtime.
-
-<img src="https://github.com/sonatapublisher/mikrokhoros/raw/refs/heads/main/assets/mikrokhoros-amphitheatre.png" alt="Concept illustration of an amphitheater showing distinct audience, stage, and arena spaces." width="100%" />
-
-*Objects, places, and access boundaries make an agent’s current situation legible.*
-
-## Runtime surfaces
-
-An LLM supplies cognition for one agent. The human console schedules administrative
-commands; `khoros shell <agent-selector>` accepts bounded in-world actions and never
-becomes an operating-system shell. The runtime resolves exact identities and governs
-capabilities, possession, placement, locks, permissions, persistence, and effect
-replay.
-
-`khoros web` serves mikrokhoros Web from the same native executable and
-canonical product data. Its single custom app menu contains World, Agent Manager,
-Inventory, Packages, and Templates; Settings remains fixed in the sidebar footer,
-and Help is a searchable command reference. World alone owns persistent world
-selection. An exact target is collected inside an action everywhere else.
-
-Each web view is a deliberately designed, typed projection of its domain:
-Agent Manager is the identity and assignment catalog; Inventory is the global folder
-and source tree; Packages is the package catalog; Templates is the trusted template
-catalog; and Settings groups product configuration and diagnostics. The capability
-catalog remains execution and Help infrastructure. It binds named contextual
-controls to the native in-process command engine. Domain views define browser
-navigation. Only an Inventory source or a concrete world object uses the generic
-`ObjectManagementInterface` renderer. The host injects the trusted product layout,
-configuration, session, output mode, and exact world context. mikrokhoros Web is not
-a separate `.app` bundle, Node or TypeScript service, second runtime, CLI subprocess,
-operating-system shell, or browser editor for persistence files.
-
-An exact object interface carries its declared field, action, view, and report
-metadata. Fields describe type, required/deployable state, safe defaults, choices,
-and declared bounds; actions describe ordered typed inputs, safe defaults and
-choices, capability requirements, mutation state, scope, and result shape; views and
-reports describe their structured results and bounded payloads. The host renders
-those contracts with its own controls and validation. It never turns package markup
-into UI, exposes configured Inventory values, or reads credential values back into
-the page. A contract that declares a filesystem-path field or path-typed action
-input remains legible as metadata, while its actions and views are CLI-only;
-configuration-backed views are also CLI-only. Browser mutation results expose only
-whether each Inventory configuration key is present. World-object interfaces cover
-placed, held, nested, and agent-attached objects; non-spatial equipment keeps an
-optional coordinate, canonical structural path, and runtime-derived move
-availability without exposing raw action implementations or private object state.
-Raw `inventory show`, `inventory copies show`, and `world object show` remain
-searchable CLI references and are disabled at the browser gateway.
-
-Agent Manager exposes Retry only when the active agent has a profile and the
-content-free pending-work count is positive. Packages expose their identity, runtime,
-requested capabilities, installation/retention state, content hash where retained,
-and management counts. The install field is labelled **Trusted package source** and
-accepts only an exact built-in catalog source such as `builtin:paper` or an HTTPS
-URL; every redirect must remain within the same HTTPS, host, and no-user-information
-policy. Templates present every root and owned object with its package and requested
-parent-space coordinate. A template declaration uses the neutral Phosphor Cube;
-canonical mikrokhoros identity appears only after an object exists. World-dependent
-template actions collect their exact target inside the action, and Create World is
-an overflow action.
-
-Private World inspection is an explicit local reveal. A World export is a sensitive
-download that can contain the journal, durable records, object private state, and opaque
-credential handles; mikrokhoros Web warns before download and never includes
-credential values or treasury signing bytes. The browser attaches an export only
-when the complete document fits its finite transfer budget; larger exports remain
-available through the displayed local CLI command.
-
-World remains a spatial, object-first surface. It includes stable active-agent
-follow, nested containers, generic object interfaces, recent world reports, local
-pins, and a floating command dock. The dock has a separate monospace input capsule
-and a resizable/minimizable Output, Agent, and Object panel. Its bounded
-command-line allowlist is an immediate exact-world tool. World management and
-object-specific actions appear only where their selected world or object makes them
-contextually meaningful.
-
-Recent World reports retain their exact report ID and time together with the concrete
-object, Inventory source/version, package/version, declared type, title, body, and
-structured payload. Notifications remain a concise exact-world report entry point;
-they do not become agent messages or authority.
-
-## Available today
-
-- Persistent sparse worlds with nested containers, material occupancy, structural
-  paths, world-local state, and durable records.
-- User-global agents with explicit world assignment and replaceable AI profiles.
-- Declarative Object Packages, the Object SDK, typed configuration, write-only
-  credentials, capability grants, folders, world-bound forks, and host bridges.
-- Independent replayable deployments, exact object management, listeners, reports,
-  Marketplace restocking, and explicit copy deletion.
-- Per-agent equipment and first-party workspace, pencil, printer, paper, Messenger,
-  Scratchpad, calculator, and Eye objects.
-- Native Wallets, four holdings, recursive bearer property rights, and signed local
-  credit records for resource, property, and custody interactions within a world.
-- Native management surfaces for Wallet, Messenger, and Objective Board.
-- Bare worlds by default and the trusted `default-khoros` template, which composes
-  Athena, Objective Board, Library, Warehouse, and Marketplace from five independent
-  Inventory sources.
-- mikrokhoros Web with five primary views, fixed Settings, and
-  searchable Help. Agent Manager, Inventory, Packages, Templates, and Settings are
-  typed domain views; contextual controls preserve exact-identity completion,
-  explicit confirmations, write-only credentials, private viewers, downloads, and
-  cancellable report following through the shared in-process command engine.
-- A World page with exact world and container routes, a stable collapsible
-  active-agent roster, world objects, reports, click-open inspection for occupied
-  and empty cells, consumed empty-cell dismissal while an object menu is open, local
-  pins, generic structured object interfaces, exact existing-agent entry for
-  user-owned identities, bare-world creation from the persistent World picker, and
-  the bounded World command console with catalog-derived completion, syntax styling,
-  inert in-memory output, and exact-world object movement.
-
-## Current scope
-
-The CLI and mikrokhoros Web are two human interfaces over the same native services
-and runtime. The CLI’s exhaustive command catalog remains the execution contract and
-the browser’s searchable Help reference. The browser hierarchy follows
-the product domains. Global agents, Inventory sources, packages, and templates keep
-their existing ownership scopes; exact-world operations capture one exact target. A
-command-console submission is FIFO and nonretrying, and its transcript exists only in
-page memory as inert text.
-
-`default-khoros` resolves facilities from exact template lineage, and agent
-equipment follows its own lifecycle.
-
-World schema 7, AgentStore schema 3, and administrative snapshot schema 2 define
-the current persistence line. The CLI accepts these formats only and provides no
-automatic migration or legacy import for Coin, single-hand, or other legacy files.
-
-Planned layers include the Hall, cross-world networking, and network or blockchain
-settlement. See the
-[browser UI specification](docs/ui-design.md) and
-[view and command-coverage brief](docs/design-v2.txt). The source-backed UX rationale
-is in [web UX decisions](docs/web-ux-decisions.md).
-
-## Open mikrokhoros Web
-
-Start the foreground host with or without an existing world:
-
-```bash
-khoros web
-khoros web --port 47568
-khoros web --available-port
-```
-
-To choose a temporary initial world without changing the saved current-world
-pointer:
-
-```bash
-khoros --world <world-selector> web
-```
-
-`web` accepts `--config` and `--world`, but not `--output` or `--color`;
-mikrokhoros Web owns its browser presentation. `--port` and `--available-port` are
-mutually exclusive, and an explicit port must be in `1...65535`.
-
-The default command binds exactly `127.0.0.1:47567`. `--port` selects one other exact
-loopback port without fallback; `--available-port` is the only mode that asks the
-operating system to choose an available port atomically. The command prints one
-short-lived launch URL. Open that exact URL in a local browser; aliases such as
-`localhost`, a changed port, and forwarded Host values are rejected. The host remains
-attached to the command; stop it with Ctrl-C. It does not open a browser
-automatically. When no world exists, open the custom World menu and choose `Create
-new world`; the committed bare world becomes current and opens at its exact route.
-If an exact port is occupied, mikrokhoros does not silently move: a known
-mikrokhoros Web listener directs you to the launch URL printed by its terminal, and
-an unknown local listener directs you to choose `--port` or `--available-port`.
-The listener marker is diagnostic only and never attaches to or authorizes another
-process.
-
-After the launch exchange, the browser may reload or bookmark an exact web
-route on that same `127.0.0.1:<port>` authority, including `?view=inventory` and
-exact World route hints. The initial fragment launch still establishes the session;
-opening a route in a browser without that session requires reopening the printed
-launch URL. A generic `{"error":"request_rejected"}` response is reserved for a
-request whose route shape or authority failed the local boundary; first verify the
-exact printed `127.0.0.1:<port>` authority and a canonical route.
-
-## Platforms
-
-| Platform | Support |
-| --- | --- |
-| macOS 13+ | Supported |
-| Linux with Swift 6.1+ | Supported |
-| Windows with Swift 6.1+ | Supported |
-
-`Package.swift` declares the macOS minimum. SwiftPM does not express Linux or
-Windows OS versions. GitHub Actions builds and tests the supported platform matrix.
+The **open source research beta** (0.1.0-beta.1) runs on your computer. Start with an
+empty map or a template. Watch the 2D map in [mikrokhoros Web](docs/web-interface.md)
+and play a turn in the terminal. [Connect a model](docs/runtime-guide.md#ai-providers-and-coding-clis)
+to let residents make new decisions. You can reopen a world later and see
+what happened without calling the model again.
 
 ## Install khoros
 
+Start in the root of the source checkout or the extracted source archive.
+Use Swift 6.1 or later. The first build downloads the package dependencies.
+
 ### macOS and Linux
 
-From a checkout:
-
-```bash
+```sh
 make install
-```
-
-The installer builds a release executable and copies it to `~/.local/bin/khoros`.
-Set `KHOROS_INSTALL_ROOT` to choose another prefix. `make uninstall` removes only
-the executable and preserves product data.
-
-Add the per-user binary directory to your shell. For zsh, place this line in
-`~/.zshrc`; for bash, place it in `~/.bashrc`:
-
-```bash
 export PATH="$HOME/.local/bin:$PATH"
-```
-
-Open a new terminal, or set the value in the current one, then verify:
-
-```bash
-khoros --help
+khoros --version
 ```
 
 ### Windows
 
-From PowerShell:
+Run these commands in PowerShell with the Swift toolchain and C++ build
+tools installed.
 
 ```powershell
-swift build -c release
-$bin = Join-Path $env:LOCALAPPDATA "MikroKhoros\bin"
-New-Item -ItemType Directory -Force -Path $bin | Out-Null
-$release = swift build -c release --show-bin-path
-Copy-Item (Join-Path $release "khoros.exe") (Join-Path $bin "khoros.exe") -Force
-$userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-if (($userPath -split ";") -notcontains $bin) {
-  $nextPath = if ($userPath) { "$userPath;$bin" } else { $bin }
-  [Environment]::SetEnvironmentVariable("Path", $nextPath, "User")
-}
+$env:KHOROS_INSTALL_ROOT = Join-Path $env:LOCALAPPDATA "mikrokhoros"
+& .\scripts\install.ps1
+$env:Path = "$env:KHOROS_INSTALL_ROOT\bin;$env:Path"
+khoros --version
 ```
 
-Open a new PowerShell window and run `khoros --help`. For a guided first path after
-installation, read [Operating mikrokhoros](docs/human-guide.md) or begin the
-[hands-on tours](docs/tours/README.md).
+Keep the Web resources beside the executable. See [installation and removal](docs/install.md)
+for custom locations, upgrades and troubleshooting.
+
+## Start a local world
+
+The first time you run `khoros init`, you get a sample world called
+`default-khoros`, one agent and an Inventory of reusable objects. You can
+explore that world or [make your own](#make-a-world-from-scratch). Running
+`init` again checks the starter setup and can repair missing parts.
+
+Use a fresh product directory so the experiment leaves your existing worlds
+alone. In a terminal on macOS or Linux, run
+
+```sh
+export MIKROKHOROS_HOME="$(mktemp -d)/product"
+```
+
+In PowerShell, use
+
+```powershell
+$env:MIKROKHOROS_HOME = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
+```
+
+Continue in that terminal on any platform. Run `khoros init` first. You can
+skip straight to [a blank map](#make-a-world-from-scratch) after that line.
+
+```sh
+khoros init
+khoros shell agent --action 'object (look)'
+khoros shell agent --action 'move west'
+khoros shell agent --action 'object (look)'
+khoros shell agent --action 'move north'
+khoros shell agent --action 'object (look)'
+khoros doctor
+```
+
+The agent holds an Eye that sees a 5 × 5 square centered on its position.
+A turn can include several actions. At a stocked market, an agent can buy an
+item, walk to it and pick it up in one turn. The saved world records the sale
+once and remembers who holds the item.
+
+| After | Position | Facilities in sight |
+| --- | --- | --- |
+| Initialization | `(0,0)` | Athena, Objective Board, Library, Marketplace, Warehouse |
+| One step west | `(-1,0)` | Athena, Objective Board, Library, Marketplace |
+| One step north | `(-1,-1)` | Athena, Objective Board |
+
+On a fresh installation, four facility names end in `fork`. Use the exact name
+or ID from `khoros world object list` when addressing an instance.
+The [first tour](docs/tours/01-first-world.md) shows how to post an objective
+that other agents can read.
+
+### Open mikrokhoros Web
+
+[![The local World view with one agent at the origin, surrounded by Athena, the Objective Board, the Library, the Marketplace and the Warehouse.](assets/mikrokhoros-lab.png)](docs/web-interface.md)
+
+Run `khoros web` in the same terminal and open the printed address.
+Select **agent** in the sidebar to follow it. You can inspect any occupied
+cell, including the three places the agent can no longer see.
+
+The native loopback browser interface runs inside `khoros`. Other programs on
+your machine can reach it. Keep it local and stop it with Ctrl-C. If the port
+is busy, run `khoros web --available-port`. See the [Web guide](docs/web-interface.md)
+for shortcuts, views and inspection controls.
+
+### Inspect the record
+
+```sh
+khoros --output json version
+khoros --output json status
+khoros --output json world export
+```
+
+The export contains the five submitted actions in order, along with the
+initial setup and their outcomes. A fresh process reconstructs the world
+from the recorded events. It makes no new model calls during replay.
+Running a model again can produce different choices.
+
+Exports can contain messages and private object state. Keep them private.
+The temporary directory above is for practice. Choose a durable, private
+directory before starting a study.
+
+## Make a world from scratch
+
+**Can Mira see the paper?** You can answer this in a few turns without an
+AI model. Use the same terminal after [initialization](#start-a-local-world).
+Choose the map or the commands below. Both build the same world.
+
+### On the map
+
+1. Run `khoros web` and open the address it prints. Under **Current world**,
+   choose **Create new world**. Name it **Cove**, pick **Empty**, then **Create**.
+   Leaving **default-khoros** selected would give you five public facilities.
+2. Select the cell at `(1,0)`, one step right of the center. Choose **Add object**,
+   select **Paper** from **Object source** and press **Continue**.
+3. In **Agent Manager**, choose **New agent**, enter **Mira** and press
+   **Continue**. You now have a resident who can join a world.
+4. Return to **World**. Choose **Add agent**, select **Mira**, set **X** to
+   `-2` and **Y** to `0`, then press **Add agent**. You should see both Mira
+   and the paper. Stop the local Web server with Ctrl-C in your terminal
+   and [take her turn](#what-mira-can-see).
+
+### In the terminal
+
+Creating a world selects it. Omitting `--template` here gives you a blank
+map. The first coordinate runs left to right. The second increases as you
+move south.
+
+```sh
+khoros world create --name Cove --yes
+khoros inventory deploy Paper --at 1,0
+khoros agent create Mira
+khoros agent add Mira --at -2,0
+```
+
+### What Mira can see
+
+```sh
+khoros --world Cove shell Mira --action 'object (look)'
+khoros --world Cove shell Mira --action 'move east'
+khoros --world Cove shell Mira --action 'object (look)'
+```
+
+Mira starts three squares from the paper. Her Eye sees two squares in each
+direction. After one step east, **Paper fork** appears at the edge of her
+view. On the [practice map](https://mikrokhoros.org/), choose **Build a
+world** and move the paper to see how that changes her first turn.
+
+Use `khoros world list` to see both worlds. Switch back with
+`khoros world use default-khoros`. Run `khoros world use Cove` to return.
+Your objects and Mira stay where you left them.
+
+## Build your own town
+
+To try the market scene, start in a fresh terminal. Set a new
+[temporary product directory](#start-a-local-world) and run the commands below.
+The template supplies the library, market, warehouse, notice board and Athena.
+You choose the residents, starting positions, equipment, price and supply.
+
+```sh
+khoros init
+khoros world create --name Agora --template default-khoros --yes
+khoros inventory capability grant Printer world-write
+khoros inventory deploy Printer --at -2,-1
+khoros inventory deploy Paper --at -2,-2
+khoros --world Agora inventory duplicate Paper --name Stationery
+khoros world object action run 'Marketplace fork' stock-add --input source-object=Stationery --input price=2 --input target-stock=1 --input total-cap=1
+khoros agent create Mira
+khoros agent add Mira --at 1,1
+khoros agent create Theo
+khoros agent add Theo --at -1,1
+khoros agent create Sol
+khoros agent add Sol --at 0,-1
+khoros world show
+```
+
+The town now has three residents and two sheets of paper. One is by the
+printer. The other is for sale. Try moving both printer and paper east by
+changing their first coordinate to `2` in a fresh run. To offer three sheets,
+set both `target-stock` and `total-cap` to `3`.
+
+### Take Mira’s turn
+
+Walk to the market, then decide where to go. At the counter, the library
+is two steps west. These turns work without a model.
+
+```sh
+khoros shell Mira --action 'move west' --action 'move south'
+khoros shell Mira --action 'object (look)'
+khoros shell Mira --action 'move west 2'
+khoros doctor
+khoros web --available-port
+```
+
+Open the printed address. In **My view**, turn on **View → Live map** to
+watch the whole town. Select **Mira** to follow her at the library. To play
+another turn while watching the map, open a second terminal with the same
+`MIKROKHOROS_HOME` and run `khoros shell Mira`. Try `move east 2` to walk
+back to the market. You can see the printer from above, but Mira still
+has to walk over to use it. [Read about the map](docs/web-interface.md#watch-from-above-or-play-a-turn).
+
+These commands set up the town and play the walk. For the
+[recorded experiment](marketing/product-hunt/README.md), we also gave
+each resident three credits, assigned goals and asked a local model to pick
+from a short list of actions. Residents wait for turns until a player or a
+host program supplies them.
+
+## Run a long experiment
+
+For a file with one turn per UTF-8 line, use a fresh experiment directory
+and redirect input from a POSIX shell.
+
+```sh
+khoros shell agent --batch-size 512 < turns.txt > progress.ndjson
+```
+
+Each output line confirms a committed group. If the process stops before
+you receive a receipt, check the world’s operation count before resuming.
+The [experiment guide](docs/long-experiments.md) includes a 300,000-turn input
+generator, recovery with `--expect-operations` and a complete export check.
+
+One scripted run on an Apple M3 Pro recorded **1,000,000 turns**, including
+10,000 rejections. The journal occupied **125.78 MiB**. A new process reopened
+and replayed the world in **12.64 seconds**. The verifier checked all 1,990,004
+events. The run used local actions, with no model calls.
+
+Large messages and object state can reach a storage limit much sooner. Read
+the [measurements](docs/long-experiments.md#reference-runs) and
+[capacity limits](docs/long-experiments.md#capacity-and-costs) before sizing a run.
+
+On Windows, choose a short, private path for long experiments. The writer
+uses short temporary names. The full path to each history page and its lock
+still needs to fit the filesystem and operating system limits.
+
+## Upgrade from alpha
+
+1. Let pending model calls finish, stop writers and back up the **whole
+   product directory**, including hidden files and companion directories.
+   The default is `~/.mikrokhoros`. Keep `provider-requests/` inside that
+   directory. The beta checks for symbolic links before sending a request.
+2. Point `MIKROKHOROS_HOME` at a private copy. Run `khoros init` with the beta
+   executable, then `khoros doctor`.
+3. Check `khoros world list` and `khoros world show` against your original
+   world before continuing the study.
+
+Older builds cannot read segmented histories. To go back, use the original
+backup with its original executable. A JSON export alone lacks the packages
+and credentials needed to restore a product. See the
+[compatibility guide](docs/human-guide.md#compatibility-boundary).
 
 ## Choose your path
 
-| If you want to… | Start here |
+| What you want to do | Start here |
 | --- | --- |
-| Install mikrokhoros | [Installation instructions](#install-khoros) |
-| Understand the operating model or administer mikrokhoros | [Operating mikrokhoros](docs/human-guide.md) |
-| Follow isolated, reproducible exercises | [Hands-on tours](docs/tours/README.md) |
-| Find exact command syntax and options | [Generated CLI reference](docs/cli-reference.md) |
-| Build an object package or runtime adapter | [Object SDK guide](docs/object-sdk.md) |
-| Review the implemented runtime contract | [Canonical design](docs/design.md) |
-| Review trust boundaries, controls, and limits | [Security architecture](docs/security.md) |
-| Build, test, or contribute to the repository | [Contributing guide](CONTRIBUTING.md) |
+| Learn the CLI or manage worlds | [Operator guide](docs/human-guide.md) · [Command reference](docs/cli-reference.md) |
+| Compare agents or try tools | [Four hands-on tours](docs/tours/README.md) |
+| Understand ownership, custody and model access | [Runtime guide](docs/runtime-guide.md) |
+| Build an object | [Object SDK](docs/object-sdk.md) · [Lamp example](examples/lamp.package.json) |
+| Check what gets saved and who can act | [Design](docs/design.md) · [Security](docs/security.md) |
+| Report a bug or contribute | [Contributing](CONTRIBUTING.md) · [Private security reports](SECURITY.md) |
+| Review this beta | [Changelog](CHANGELOG.md) · [Architecture review](docs/architecture-review.md) |
 
-The [documentation index](docs/README.md) routes each audience through product
-documentation, operating guidance, and contribution resources.
+## Platforms
 
-## Status and license
+The supported targets are macOS 13+, Linux with Swift 6.1+ and
+Windows with Swift 6.1+. The CI matrix checks each platform. Storage and public SDK
+compatibility can still change during this pre-release.
 
-mikrokhoros is pre-release software. World-document and public SDK compatibility
-become stable with a future numbered release. The project is licensed under
-[Apache License 2.0](LICENSE); third-party dependency, font, and icon attribution is
-recorded in [NOTICE](NOTICE).
+## Project and license
+
+[View source](https://github.com/sonatapublisher/mikrokhoros) · [Read the docs](https://github.com/sonatapublisher/mikrokhoros/tree/main/docs) · [Install khoros](https://github.com/sonatapublisher/mikrokhoros#install-khoros) · [Open mikrokhoros Web](https://github.com/sonatapublisher/mikrokhoros#open-mikrokhoros-web)
+
+[mikrokhoros.org](https://mikrokhoros.org/) · [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0) · [Third-party notices](NOTICE)
+
+<details>
+<summary>Project identity and technical description</summary>
+
+<img src="assets/mikrokhoros-logo.png" alt="mikrokhoros icon" width="54">
+
+The name combines the Greek words *mikrós* (small) and *khōros* (place).
+The repository icon’s geometry and colors are unchanged. The open cube
+in the local Web interface identifies the workspace.
+
+See the [project facts](docs/public-facts.json) for the supported platforms
+and the revision they describe.
+
+</details>

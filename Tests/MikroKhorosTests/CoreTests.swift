@@ -204,12 +204,19 @@ final class CoreTests: XCTestCase {
     XCTAssertEqual(agent.coordinate, .origin)
   }
 
-  func testShopReservesConcreteItemAndRestocksNearestMerchant() throws {
-    let runtime = try testWorldRuntime()
-    let harness = runtime.harness
-    let agent = try runtime.createAgent(name: "buyer")
-    _ = try runtime.addAgent(agent)
-    let creditService = runtime.creditService
+  func testShopReservesConcreteItemUntilPickup() throws {
+    // This shop is intentionally an ephemeral compatibility graph. Keep it
+    // on the standalone Harness, whose explicit compatibility mode still
+    // supports the legacy constructors, rather than manufacturing fake
+    // Inventory lineage for a graph that is never persisted.
+    let harness = try Harness()
+    let creditService = try CreditService(
+      worldID: harness.world.hash,
+      authorityState: testTreasuryAuthorityState
+    )
+    try harness.setCreditService(creditService)
+    let agent = try harness.createAgent(name: "buyer")
+    _ = try harness.addAgent(agent)
     try creditService.deposit(
       walletID: agent.wallet.hash,
       amount: try CreditAmount(minorUnits: 1_000),
@@ -219,8 +226,7 @@ final class CoreTests: XCTestCase {
     let item = try AppleObject(durability: 3)
     let built = try createShop(
       name: "Tool Shop",
-      inventory: [PricedObject(item, price: 4)],
-      autoRestock: true
+      inventory: [PricedObject(item, price: 4)]
     )
     try harness.place(built.shop)
     _ = try harness.enterContainer(for: agent)
@@ -233,8 +239,7 @@ final class CoreTests: XCTestCase {
     )
     XCTAssertEqual(try creditService.balance(for: agent.wallet.hash).minorUnits, 600)
     XCTAssertEqual(item.lockInfo?.allowedAgentIDs, [agent.hash])
-    XCTAssertNotNil(purchase.restocked)
-    XCTAssertEqual(purchase.restocked?.maximumDurability, 3)
+    XCTAssertNil(purchase.restocked)
     agent.coordinate = item.coordinate!
     XCTAssertTrue(try harness.pickup(for: agent) === item)
     XCTAssertNil(item.lockInfo)

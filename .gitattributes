@@ -6,3 +6,6 @@
 *.json text eol=lf
 *.yml text eol=lf
 *.yaml text eol=lf
+
+# Stamp Git archives without running Git from the executable or its build.
+Sources/MikroKhorosCLIKit/KhorosVersion.swift export-subst

@@ -1,8 +1,8 @@
-# Tour 2: install and deploy an object package
+# Tour 2: install and use an object source
 
-This tour follows the Object SDK lifecycle using the repository's declarative lamp:
-package installation, Inventory configuration, a write-only credential, capability
-grant, management action, deployment, and source/copy independence.
+Give a lamp a room, grant it a capability, and deploy it twice with two
+different configurations. The sample stores a test credential locally and
+performs no network requests. Start in the world you made in Tour 1.
 
 Set `MIKROKHOROS_SOURCE` to a mikrokhoros checkout containing `examples/`:
 
@@ -11,17 +11,18 @@ export MIKROKHOROS_SOURCE="$(git -C . rev-parse --show-toplevel)"
 test -f "$MIKROKHOROS_SOURCE/examples/lamp.package.json"
 ```
 
-## 1. Install and inspect the package
+## 1. Add and inspect the object source
 
 ```bash
 khoros inventory install "$MIKROKHOROS_SOURCE/examples/lamp.package.json"
-khoros inventory package show org.mikrokhoros.example.lamp
 khoros inventory show 'Connected Lamp'
 khoros inventory interface 'Connected Lamp'
 ```
 
-The package is the versioned implementation. `Connected Lamp` is the configurable
-Inventory source. No lamp exists in the world yet.
+The source is the configurable human-facing Inventory item. The implementation
+record and its content-addressed bytes are retained for validation and replay, but
+there is no package-management command or page in the normal human workflow. No lamp
+exists in the World yet.
 
 ## 2. Configure the source
 
@@ -47,33 +48,40 @@ khoros inventory view show 'Connected Lamp' dashboard
 
 The mutating action changes only the Inventory source and increments its revision.
 
-## 4. Deploy an independent concrete lamp
+## 4. Install two lamps with different settings
+
+Deploying from General creates a world-bound copy named `Connected Lamp fork`.
+Use that name when inspecting the installed lamp.
 
 ```bash
 khoros inventory deploy 'Connected Lamp' --at 4,0
 khoros inventory copies list 'Connected Lamp'
-khoros world object show 'Connected Lamp'
-khoros world object interface 'Connected Lamp'
+khoros world object show 'Connected Lamp fork'
+khoros world object interface 'Connected Lamp fork'
 ```
 
 Change the source and inspect the existing copy:
 
 ```bash
 khoros inventory configure 'Connected Lamp' --set room=studio
-khoros inventory copies show 'Connected Lamp'
+khoros inventory copies show 'Connected Lamp fork'
 ```
 
-The deployed copy retains the source revision captured at deployment. Create another
-copy from the updated source and compare their listed revisions:
+The installed copy retains the source revision captured at installation. An ordinary
+second install of the same source in this World is not another variant. To create a
+second independently configurable source, duplicate it explicitly, configure the
+duplicate, and install that source:
 
 ```bash
-khoros inventory deploy 'Connected Lamp' --at 4,1
-khoros inventory copies list 'Connected Lamp'
+khoros --world default-khoros inventory duplicate 'Connected Lamp' --name 'Studio Lamp'
+khoros inventory configure 'Studio Lamp' --set room=studio
+khoros inventory deploy 'Studio Lamp' --at 4,1
+khoros inventory copies list 'Studio Lamp'
 ```
 
-There are now two world objects with the same name. A direct name selector is
-ambiguous by design; use either unique short ID shown by `copies list` for exact
-inspection.
+There are now two independently configured World objects. A direct name selector is
+ambiguous only when names collide. Use the unique short ID shown by `copies list` for
+exact inspection. The first source remains reusable from General, while the
+duplicate is bound to this World and can be configured independently.
 
 Continue with [Tour 3](03-composable-tools.md).
-

@@ -2,6 +2,7 @@
   "schemaVersion": 1,
   "source": "SwiftPM processed resources under Sources/MikroKhorosWeb/Resources",
   "files": [
+    {"path": "Sources/MikroKhorosWeb/Resources/brand.svg", "sha256": "211875ded5b5c0be0ef30373b9d562787506b8d41bb505adf5cdbcf46285efe7", "kind": "brand"},
     {"path": "Sources/MikroKhorosWeb/Resources/fonts/google-sans-flex-latin-ext.woff2", "sha256": "d4cb271638d97c08301098b629bb7dc4e216b09cfe4b8dfae368bfa99412b3e2", "kind": "font"},
     {"path": "Sources/MikroKhorosWeb/Resources/fonts/google-sans-flex-latin.woff2", "sha256": "fa677db111b6e8c5db7c0ce6d5aec1f45e3a98fa25fd3fc75b39b4c5987bac58", "kind": "font"},
     {"path": "Sources/MikroKhorosWeb/Resources/fonts/google-sans-flex-vietnamese.woff2", "sha256": "88d3e82ce4da4f50d41cb3dceac2e4a5c211874449045cd7e3a114bbebe949a5", "kind": "font"},

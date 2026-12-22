@@ -29,15 +29,95 @@ public enum FirstPartyPackageID {
   public static let warehouse = "org.mikrokhoros.warehouse"
   public static let marketplace = "org.mikrokhoros.marketplace"
 
+  // Agent equipment is still an ordinary object source.  Each source is
+  // visible in General so it has the same definition/configuration surface as
+  // every other built-in.  Only Backpack is a fixed attachment: it cannot be
+  // dropped, moved, or deleted, and `backpack open|close` only changes the
+  // active space used by the carrying agent.  Wallet, Scratchpad, Messenger,
+  // Calculator, and Eye are ordinary agent-provisioned/held objects nested in
+  // that Backpack or carried through the normal holding lifecycle.
+  public static let backpack = "org.mikrokhoros.backpack"
+  public static let wallet = "org.mikrokhoros.wallet"
+  public static let eye = "org.mikrokhoros.eye"
+  public static let scratchpad = "org.mikrokhoros.scratchpad"
+  public static let messenger = "org.mikrokhoros.messenger"
+  public static let calculator = "org.mikrokhoros.calculator"
+
+  public static let marketplaceConfigureStockOperation =
+    "org.mikrokhoros.marketplace.using.configure-stock"
+  public static let marketplaceStockStatusOperation =
+    "org.mikrokhoros.marketplace.using.stock-status"
+
+  // Messenger is an ordinary source when installed in a World.  These
+  // operation ids are consumed by the generic Human Using host; the agent's
+  // genesis MessengerObject keeps its existing native function surface.
+  public static let messengerSendOperation =
+    "org.mikrokhoros.messenger.using.send"
+  public static let messengerReadOperation =
+    "org.mikrokhoros.messenger.using.read"
+  public static let messengerAcknowledgeOperation =
+    "org.mikrokhoros.messenger.using.acknowledge"
+  public static let messengerCreateThreadOperation =
+    "org.mikrokhoros.messenger.using.thread-create"
+  public static let messengerContactsViewOperation =
+    "org.mikrokhoros.messenger.using.view.contacts"
+  /// Decode/dispatch compatibility for the first generic Messenger surface.
+  public static let messengerAgentsViewOperation =
+    "org.mikrokhoros.messenger.using.view.agents"
+  public static let messengerThreadsViewOperation =
+    "org.mikrokhoros.messenger.using.view.threads"
+  public static let messengerConversationViewOperation =
+    "org.mikrokhoros.messenger.using.view.conversation"
+  public static let messengerInboxViewOperation =
+    "org.mikrokhoros.messenger.using.view.inbox"
+  public static let messengerUnreadViewOperation =
+    "org.mikrokhoros.messenger.using.view.unread"
+
   public static let all = [
     userWorkspace, pencil, printer, paper, athena, objectiveBoard, library, warehouse,
-    marketplace,
+    marketplace, backpack, wallet, eye, scratchpad, messenger, calculator,
   ]
+
+  /// Built-in sources materialized by agent provisioning.  They remain
+  /// ordinary Inventory sources; this classification is a lifecycle reason,
+  /// not a second object model or a world placement policy.
+  public static let agentProvisionedSources = [
+    backpack, wallet, eye, scratchpad, messenger, calculator,
+  ]
+
+  /// The only source with an immutable agent attachment location.
+  public static let fixedAgentAttachmentSources = [backpack]
+
+  public static func isFixedAgentAttachment(_ packageID: String) -> Bool {
+    fixedAgentAttachmentSources.contains(packageID)
+  }
 }
 
 public protocol AnchoredWorldObject: AnyObject {}
 
 public enum FirstPartyPackageCatalog {
+  /// Returns the canonical content hash for one exact built-in artifact.
+  ///
+  /// Hosts use this to include the retained artifact path in a recoverable
+  /// product transaction without depending on the catalog's hashing
+  /// implementation.
+  public static func contentHash(named name: String) throws -> String {
+    SHA256Digest.hex(try data(named: name))
+  }
+
+  /// Stable source identity used by the first-run General bootstrap.  The
+  /// package ID is the canonical definition identity; package version/hash
+  /// remain part of the retained artifact and source revision lineage.  This
+  /// keeps a source card stable when the built-in definition receives a
+  /// backwards-compatible package revision.
+  public static func builtInSourceID(for packageID: String) -> String {
+    String(
+      SHA256Digest.hex(
+        Data("org.mikrokhoros.inventory.builtin-source\u{0}\(packageID)".utf8)
+      ).prefix(32)
+    )
+  }
+
   public static var available: [ObjectPackageManifest] {
     FirstPartyPackageID.all.compactMap { try? manifest(named: $0) }
   }
@@ -55,11 +135,18 @@ public enum FirstPartyPackageCatalog {
     case "library", FirstPartyPackageID.library: id = FirstPartyPackageID.library
     case "warehouse", FirstPartyPackageID.warehouse: id = FirstPartyPackageID.warehouse
     case "marketplace", FirstPartyPackageID.marketplace: id = FirstPartyPackageID.marketplace
+    case "backpack", FirstPartyPackageID.backpack: id = FirstPartyPackageID.backpack
+    case "wallet", FirstPartyPackageID.wallet: id = FirstPartyPackageID.wallet
+    case "eye", FirstPartyPackageID.eye: id = FirstPartyPackageID.eye
+    case "scratchpad", FirstPartyPackageID.scratchpad: id = FirstPartyPackageID.scratchpad
+    case "messenger", "messager", FirstPartyPackageID.messenger:
+      id = FirstPartyPackageID.messenger
+    case "calculator", FirstPartyPackageID.calculator: id = FirstPartyPackageID.calculator
     default:
       throw MikroKhorosError.runtime(
         "object_package.builtin_not_found",
-        "the requested built-in object package does not exist",
-        details: ["package": name]
+        "the requested built-in object source does not exist",
+        details: ["object_source": name]
       )
     }
     let installation = PackageInstallationPolicy(
@@ -377,9 +464,13 @@ public enum FirstPartyPackageCatalog {
         )
       )
     case FirstPartyPackageID.marketplace:
+      let sourceField = try marketplaceSourceField()
+      let priceField = try marketplacePriceField()
+      let targetField = try marketplaceTargetField()
+      let capField = try marketplaceCapField()
       return try ObjectPackageManifest(
         id: id,
-        version: "1.0.0",
+        version: "1.1.0",
         displayName: "Marketplace",
         runtime: .nativeSwift,
         installation: templateInstallation,
@@ -408,7 +499,280 @@ public enum FirstPartyPackageCatalog {
           )
         ],
         management: try ObjectManagementInterface(
-          views: [try ManagementView(id: "stock", source: "state", scope: .world)]
+          actions: [
+            try ManagementAction(
+              id: "stock-add",
+              summary: "Add a world-local stock entry and fill it to the target stock.",
+              inputFields: [sourceField, priceField, targetField, capField],
+              mutating: true,
+              scope: .world,
+              action: try DeclarativeAction(kind: .return),
+              result: marketplaceStockResult
+            ),
+            try ManagementAction(
+              id: "stock-update",
+              summary: "Update a world-local stock entry and refill it immediately if needed.",
+              inputFields: [
+                try marketplaceStockIDField(), priceField, targetField, capField,
+              ],
+              mutating: true,
+              scope: .world,
+              action: try DeclarativeAction(kind: .return),
+              result: marketplaceStockResult
+            ),
+            try ManagementAction(
+              id: "stock-remove",
+              summary: "Remove a world-local stock entry without deleting existing items.",
+              inputFields: [try marketplaceStockIDField()],
+              mutating: true,
+              scope: .world,
+              action: try DeclarativeAction(kind: .return),
+              result: ["removed": .boolean]
+            ),
+          ],
+          views: [
+            try ManagementView(
+              id: "stock",
+              summary: "World-local stock entries and their concrete saleable items.",
+              source: "state",
+              scope: .world,
+              result: [
+                "merchant_id": .text,
+                "shop_id": .text,
+                "saleable_count": .integer,
+                "stock": .text,
+              ]
+            )
+          ]
+        )
+      )
+    case FirstPartyPackageID.backpack:
+      return try ObjectPackageManifest(
+        id: id,
+        version: "1.0.0",
+        displayName: "Backpack",
+        runtime: .nativeSwift,
+        installation: installation,
+        object: DeclarativeObjectDefinition(
+          type: "backpack.object",
+          name: "backpack",
+          summary: "A fixed infinite container attached to one agent.",
+          container: true,
+          invocationAccess: .held
+        )
+      )
+    case FirstPartyPackageID.wallet:
+      return try ObjectPackageManifest(
+        id: id,
+        version: "1.0.0",
+        displayName: "Wallet",
+        runtime: .nativeSwift,
+        installation: installation,
+        object: DeclarativeObjectDefinition(
+          type: "wallet.object",
+          name: "wallet",
+          summary: "A signed credit account fixed to one agent backpack.",
+          publicData: ["currency": .string("credit")],
+          invocationAccess: .held,
+          functions: [
+            "balance": try nativeFunction(),
+            "statement": try nativeFunction(parameters: ["cursor_optional", "count_optional"]),
+            "verify": try nativeFunction(),
+            "transfer": try nativeFunction(
+              parameters: ["destination_wallet_id", "amount", "note_optional"]
+            ),
+          ]
+        )
+      )
+    case FirstPartyPackageID.eye:
+      return try ObjectPackageManifest(
+        id: id,
+        version: "1.0.0",
+        displayName: "Eye",
+        runtime: .nativeSwift,
+        installation: installation,
+        object: DeclarativeObjectDefinition(
+          type: "eye.object",
+          name: "eye",
+          summary: "A handheld object for seeing the nearby 5-by-5 world.",
+          publicData: ["view_width": .number(5), "view_height": .number(5)],
+          invocationAccess: .held,
+          functions: ["look": try nativeFunction()]
+        )
+      )
+    case FirstPartyPackageID.scratchpad:
+      return try ObjectPackageManifest(
+        id: id,
+        version: "1.0.0",
+        displayName: "Scratchpad",
+        runtime: .nativeSwift,
+        installation: installation,
+        object: DeclarativeObjectDefinition(
+          type: "scratchpad.object",
+          name: "scratchpad",
+          summary: "Private persistent text for the carrying agent.",
+          invocationAccess: .held,
+          functions: [
+            "read": try nativeFunction(),
+            "write": try nativeFunction(parameters: ["text"]),
+            "append": try nativeFunction(parameters: ["text"]),
+            "clear": try nativeFunction(),
+          ]
+        )
+      )
+    case FirstPartyPackageID.messenger:
+      let contactField = try messengerContactField()
+      let threadField = try messengerThreadField()
+      let threadTitleField = try ManagementField(
+        id: "title",
+        label: "Thread title",
+        summary: "A short title for this conversation.",
+        kind: .text,
+        control: .shortText,
+        required: true,
+        minimumCharacters: 1,
+        maximumCharacters: 255
+      )
+      let messageField = try ManagementField(
+        id: "message",
+        label: "Message",
+        summary: "The message to add to the selected conversation.",
+        kind: .text,
+        control: .longText,
+        required: true,
+        minimumCharacters: 1,
+        maximumCharacters: MessengerObject.maximumMessageCharacters
+      )
+      let priorityField = try ManagementField(
+        id: "priority",
+        label: "Priority",
+        summary: "Optional broadcast priority for the message.",
+        kind: .choice,
+        control: .select,
+        defaultValue: .string("none"),
+        choices: ["none", "!", "!!", "!!!"]
+      )
+      let messageIDField = try ManagementField(
+        id: "message-id",
+        label: "Message",
+        summary: "The exact message to mark as read.",
+        kind: .text,
+        control: .autocomplete,
+        required: true,
+        optionSource: .dynamic,
+        completion: try ManagementCompletion(minimumCharacters: 0, maximumSuggestions: 20)
+      )
+      return try ObjectPackageManifest(
+        id: id,
+        version: "1.1.0",
+        displayName: "Messenger",
+        runtime: .nativeSwift,
+        installation: installation,
+        object: DeclarativeObjectDefinition(
+          // Keep the persisted runtime type spelling for compatibility with
+          // the existing native MessengerObject implementation.
+          type: "messager.object",
+          name: "messenger",
+          summary: "A persistent messenger with agent and human threads.",
+          publicData: ["broadcastable": .bool(true), "preview_limit": .number(255)],
+          invocationAccess: .held,
+          functions: [
+            "threads": try nativeFunction(),
+            "thread_create": try nativeFunction(parameters: ["title"]),
+            "read": try nativeFunction(parameters: ["thread", "index_or_slice"]),
+            "send": try nativeFunction(
+              parameters: ["recipient", "thread", "body", "priority_optional"]
+            ),
+            "unread": try nativeFunction(),
+          ]
+        ),
+        management: try ObjectManagementInterface(
+          actions: [
+            try ManagementAction(
+              id: "thread-create",
+              summary: "Create a persistent conversation with the selected contact.",
+              inputFields: [contactField, threadTitleField],
+              mutating: true,
+              scope: .world,
+              action: try DeclarativeAction(kind: .return),
+              result: [
+                "thread_id": .text, "contact_id": .text, "contact_kind": .text,
+              ],
+              usingOperationID: FirstPartyPackageID.messengerCreateThreadOperation
+            ),
+            try ManagementAction(
+              id: "send",
+              summary: "Send a message in the selected contact conversation.",
+              inputFields: [contactField, threadField, messageField, priorityField],
+              mutating: true,
+              scope: .world,
+              action: try DeclarativeAction(kind: .return),
+              result: [
+                "message_id": .text, "contact_id": .text, "contact_kind": .text,
+                "thread_id": .text,
+              ],
+              usingOperationID: FirstPartyPackageID.messengerSendOperation
+            ),
+            try ManagementAction(
+              id: "read",
+              summary: "Read the selected conversation.",
+              inputFields: [contactField, threadField],
+              mutating: false,
+              scope: .world,
+              action: try DeclarativeAction(kind: .return),
+              result: ["messages": .text],
+              usingOperationID: FirstPartyPackageID.messengerReadOperation
+            ),
+            try ManagementAction(
+              id: "acknowledge",
+              summary: "Mark one exact message as read.",
+              inputFields: [contactField, messageIDField],
+              mutating: true,
+              scope: .world,
+              action: try DeclarativeAction(kind: .return),
+              result: ["acknowledged": .boolean, "message_id": .text],
+              usingOperationID: FirstPartyPackageID.messengerAcknowledgeOperation
+            ),
+          ],
+          views: [
+            try messengerContactsView(),
+            try messengerThreadsView(),
+            try messengerConversationView(),
+            try messengerInboxView(),
+            try messengerUnreadView(),
+          ],
+          presentation: try ManagementPresentation(
+            regions: [
+              ManagementRegion(id: "contacts", role: .context, viewID: "contacts"),
+              ManagementRegion(
+                id: "threads",
+                role: .navigation,
+                viewID: "threads",
+                actionID: "thread-create"
+              ),
+              ManagementRegion(
+                id: "conversation",
+                role: .detail,
+                viewID: "conversation",
+                actionID: "send"
+              ),
+            ]
+          )
+        )
+      )
+    case FirstPartyPackageID.calculator:
+      return try ObjectPackageManifest(
+        id: id,
+        version: "1.0.0",
+        displayName: "Calculator",
+        runtime: .nativeSwift,
+        installation: installation,
+        object: DeclarativeObjectDefinition(
+          type: "calculator.object",
+          name: "calculator",
+          summary: "A small arithmetic calculator with no code execution.",
+          invocationAccess: .held,
+          functions: ["calculate": try nativeFunction(parameters: ["expression"])]
         )
       )
     default:
@@ -420,6 +784,431 @@ public enum FirstPartyPackageCatalog {
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
     return try encoder.encode(manifest(named: name))
+  }
+
+  /// Exact Marketplace contract shipped by default-khoros 1.0.0.
+  ///
+  /// Persisted deployment snapshots retain this manifest and must remain
+  /// replayable after Marketplace 1.1 adds its Human Using actions.  This is
+  /// deliberately a single, closed compatibility contract—not a request to
+  /// accept arbitrary older manifests by package id or semantic version.
+  static func legacyMarketplaceV1Manifest() throws -> ObjectPackageManifest {
+    try ObjectPackageManifest(
+      id: FirstPartyPackageID.marketplace,
+      version: "1.0.0",
+      displayName: "Marketplace",
+      runtime: .nativeSwift,
+      installation: PackageInstallationPolicy(
+        onInstall: .registerOnly,
+        additionalInventoryObjects: .allow
+      ),
+      object: DeclarativeObjectDefinition(
+        type: "shop.object",
+        name: "Marketplace",
+        summary: "An infinite shop container anchored by a Merchant.",
+        container: true,
+        invocationAccess: .surface
+      ),
+      ownedObjects: [
+        try DeclarativeOwnedObjectDefinition(
+          id: "merchant",
+          coordinate: .origin,
+          object: DeclarativeObjectDefinition(
+            type: "merchant.object",
+            name: "merchant",
+            summary:
+              "Accepts credit from an exact payer wallet and reserves concrete shop objects.",
+            invocationAccess: .surface,
+            functions: [
+              "catalog": try nativeFunction(),
+              "buy": try nativeFunction(parameters: ["item_selector", "payer_wallet_id"]),
+            ]
+          )
+        )
+      ],
+      management: try ObjectManagementInterface(
+        views: [try ManagementView(id: "stock", source: "state", scope: .world)],
+        legacyReportsEncoding: true
+      )
+    )
+  }
+
+  /// Exact Messenger contract retained before contact-scoped conversations.
+  /// Existing artifacts remain trusted by their exact bytes while the host
+  /// overlays the current 1.1 Human Using interface at runtime.
+  static func legacyMessengerV1Manifest() throws -> ObjectPackageManifest {
+    let agentField = try ManagementField(
+      id: "agent",
+      label: "Agent",
+      summary: "Choose the exact agent whose Messenger you want to use.",
+      kind: .text,
+      control: .objectSelector,
+      required: true,
+      optionSource: .dynamic
+    )
+    let threadField = try ManagementField(
+      id: "thread",
+      label: "Thread",
+      summary: "Choose a conversation belonging to the selected agent.",
+      kind: .text,
+      control: .autocomplete,
+      required: true,
+      optionSource: .dynamic,
+      completion: try ManagementCompletion(minimumCharacters: 0, maximumSuggestions: 20)
+    )
+    let messageField = try ManagementField(
+      id: "message",
+      label: "Message",
+      summary: "The message to send to the selected agent.",
+      kind: .text,
+      control: .longText,
+      required: true,
+      minimumCharacters: 1,
+      maximumCharacters: MessengerObject.maximumMessageCharacters
+    )
+    let priorityField = try ManagementField(
+      id: "priority",
+      label: "Priority",
+      summary: "Optional broadcast priority for the message.",
+      kind: .choice,
+      control: .select,
+      defaultValue: .string("none"),
+      choices: ["none", "!", "!!", "!!!"]
+    )
+    let messageIDField = try ManagementField(
+      id: "message-id",
+      label: "Message",
+      summary: "The exact message to mark as read.",
+      kind: .text,
+      control: .autocomplete,
+      required: true,
+      optionSource: .dynamic,
+      completion: try ManagementCompletion(minimumCharacters: 0, maximumSuggestions: 20)
+    )
+    let messageSchema = ManagementValueSchema.object([
+      "id": .scalar(.text),
+      "thread": .scalar(.text),
+      "sender": .scalar(.text),
+      "body": .scalar(.text),
+      "read": .scalar(.boolean),
+      "timestamp": .scalar(.text),
+      "priority": .scalar(.text),
+    ])
+    return try ObjectPackageManifest(
+      id: FirstPartyPackageID.messenger,
+      version: "1.0.0",
+      displayName: "Messenger",
+      runtime: .nativeSwift,
+      installation: PackageInstallationPolicy(
+        onInstall: .createInventoryObject,
+        additionalInventoryObjects: .allow
+      ),
+      object: DeclarativeObjectDefinition(
+        type: "messager.object",
+        name: "messenger",
+        summary: "A persistent messenger with agent and human threads.",
+        publicData: ["broadcastable": .bool(true), "preview_limit": .number(255)],
+        invocationAccess: .held,
+        functions: [
+          "threads": try nativeFunction(),
+          "thread_create": try nativeFunction(parameters: ["title"]),
+          "read": try nativeFunction(parameters: ["thread", "index_or_slice"]),
+          "send": try nativeFunction(
+            parameters: ["recipient", "thread", "body", "priority_optional"]
+          ),
+          "unread": try nativeFunction(),
+        ]
+      ),
+      management: try ObjectManagementInterface(
+        actions: [
+          try ManagementAction(
+            id: "send",
+            summary: "Send a message to the selected agent.",
+            inputFields: [agentField, threadField, messageField, priorityField],
+            mutating: true,
+            scope: .world,
+            action: try DeclarativeAction(kind: .return),
+            result: ["message_id": .text, "agent_id": .text, "thread_id": .text],
+            usingOperationID: FirstPartyPackageID.messengerSendOperation
+          ),
+          try ManagementAction(
+            id: "read",
+            summary: "Read the selected conversation.",
+            inputFields: [agentField, threadField],
+            mutating: false,
+            scope: .world,
+            action: try DeclarativeAction(kind: .return),
+            result: ["messages": .text],
+            usingOperationID: FirstPartyPackageID.messengerReadOperation
+          ),
+          try ManagementAction(
+            id: "acknowledge",
+            summary: "Mark one exact message as read.",
+            inputFields: [agentField, messageIDField],
+            mutating: true,
+            scope: .world,
+            action: try DeclarativeAction(kind: .return),
+            result: ["acknowledged": .boolean, "message_id": .text],
+            usingOperationID: FirstPartyPackageID.messengerAcknowledgeOperation
+          ),
+        ],
+        views: [
+          try ManagementView(
+            id: "agents",
+            summary: "Agents available to contact through their exact Messenger object.",
+            source: "state",
+            scope: .world,
+            result: ["agents": .text],
+            resultSchema: .array(
+              .object(["id": .scalar(.text), "name": .scalar(.text)])
+            )
+          ),
+          try ManagementView(
+            id: "threads",
+            summary: "Conversations for the selected agent.",
+            source: "state",
+            scope: .world,
+            result: ["threads": .text],
+            resultSchema: .array(
+              .object([
+                "id": .scalar(.text), "title": .scalar(.text),
+                "unread": .scalar(.integer),
+              ])
+            )
+          ),
+          try ManagementView(
+            id: "conversation",
+            summary: "Messages in the selected agent conversation.",
+            source: "state",
+            scope: .world,
+            result: ["messages": .text],
+            resultSchema: .array(messageSchema)
+          ),
+          try ManagementView(
+            id: "inbox",
+            summary: "All messages received by the selected agent.",
+            source: "state",
+            scope: .world,
+            result: ["messages": .text],
+            resultSchema: .array(messageSchema)
+          ),
+          try ManagementView(
+            id: "unread",
+            summary: "Unread messages awaiting the selected agent's attention.",
+            source: "state",
+            scope: .world,
+            result: ["messages": .text],
+            resultSchema: .array(messageSchema)
+          ),
+        ],
+        presentation: try ManagementPresentation(
+          regions: [
+            ManagementRegion(id: "agents", role: .context, viewID: "agents"),
+            ManagementRegion(id: "threads", role: .navigation, viewID: "threads"),
+            ManagementRegion(
+              id: "conversation",
+              role: .detail,
+              viewID: "conversation",
+              actionID: "send"
+            ),
+          ]
+        )
+      )
+    )
+  }
+
+  static func legacyMessengerV1Data() throws -> Data {
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+    return try encoder.encode(legacyMessengerV1Manifest())
+  }
+
+  static func legacyMessengerV1ContentHash() throws -> String {
+    SHA256Digest.hex(try legacyMessengerV1Data())
+  }
+
+  private static func marketplaceSourceField() throws -> ManagementField {
+    try ManagementField(
+      id: "source-object",
+      label: "Object source",
+      summary:
+        "Choose a General object or an existing fork in this world. Continuing with a General object automatically creates and installs its world fork.",
+      kind: .text,
+      control: .autocomplete,
+      required: true,
+      optionSource: .dynamic,
+      completion: try ManagementCompletion(
+        minimumCharacters: 0,
+        maximumSuggestions: 20
+      )
+    )
+  }
+
+  private static func marketplacePriceField() throws -> ManagementField {
+    try ManagementField(
+      id: "price",
+      label: "Price",
+      summary: "Credit price for every concrete item created by this stock entry.",
+      kind: .decimal,
+      control: .decimal,
+      required: true,
+      minimum: 0.01
+    )
+  }
+
+  private static func marketplaceTargetField() throws -> ManagementField {
+    try ManagementField(
+      id: "target-stock",
+      label: "Target stock",
+      summary: "The saleable quantity the merchant refills back to immediately.",
+      kind: .integer,
+      control: .integer,
+      required: true,
+      minimum: 0
+    )
+  }
+
+  private static func marketplaceCapField() throws -> ManagementField {
+    try ManagementField(
+      id: "total-cap",
+      label: "Total cap",
+      summary: "The lifetime total number of concrete instances this entry may create.",
+      kind: .integer,
+      control: .integer,
+      required: true,
+      minimum: 0
+    )
+  }
+
+  private static func marketplaceStockIDField() throws -> ManagementField {
+    try ManagementField(
+      id: "stock-id",
+      label: "Stock entry",
+      summary: "The exact world-local stock entry to change.",
+      kind: .text,
+      control: .autocomplete,
+      required: true,
+      optionSource: .dynamic,
+      completion: try ManagementCompletion(
+        minimumCharacters: 0,
+        maximumSuggestions: 20
+      )
+    )
+  }
+
+  private static var marketplaceStockResult: [String: ManagementFieldKind] {
+    [
+      "rule_id": .text,
+      "source_object_id": .text,
+      "price": .decimal,
+      "target_stock": .integer,
+      "total_cap": .integer,
+      "total_created": .integer,
+    ]
+  }
+
+  private static func messengerContactField() throws -> ManagementField {
+    try ManagementField(
+      id: "contact",
+      label: "Contact",
+      summary: "Choose the exact Agent or World Object to contact.",
+      kind: .text,
+      control: .objectSelector,
+      required: true,
+      optionSource: .dynamic
+    )
+  }
+
+  private static func messengerThreadField() throws -> ManagementField {
+    try ManagementField(
+      id: "thread",
+      label: "Thread",
+      summary: "Choose a persistent conversation with the selected contact.",
+      kind: .text,
+      control: .autocomplete,
+      required: true,
+      optionSource: .dynamic,
+      completion: try ManagementCompletion(minimumCharacters: 0, maximumSuggestions: 20)
+    )
+  }
+
+  private static var messengerMessageSchema: ManagementValueSchema {
+    .object([
+      "id": .scalar(.text),
+      "thread": .scalar(.text),
+      "sender": .scalar(.text),
+      "body": .scalar(.text),
+      "read": .scalar(.boolean),
+      "timestamp": .scalar(.text),
+      "priority": .scalar(.text),
+    ])
+  }
+
+  private static func messengerContactsView() throws -> ManagementView {
+    try ManagementView(
+      id: "contacts",
+      summary: "Exact Agents and World Objects available to contact.",
+      source: "state",
+      scope: .world,
+      result: ["contacts": .text],
+      resultSchema: .array(
+        .object([
+          "id": .scalar(.text),
+          "name": .scalar(.text),
+          "kind": .scalar(.text),
+        ])
+      )
+    )
+  }
+
+  private static func messengerThreadsView() throws -> ManagementView {
+    try ManagementView(
+      id: "threads",
+      summary: "Persistent conversations for the selected contact.",
+      source: "state",
+      scope: .world,
+      result: ["threads": .text],
+      resultSchema: .array(
+        .object([
+          "id": .scalar(.text),
+          "title": .scalar(.text),
+          "unread": .scalar(.integer),
+        ])
+      )
+    )
+  }
+
+  private static func messengerConversationView() throws -> ManagementView {
+    try ManagementView(
+      id: "conversation",
+      summary: "Messages in the selected contact conversation.",
+      source: "state",
+      scope: .world,
+      result: ["messages": .text],
+      resultSchema: .array(messengerMessageSchema)
+    )
+  }
+
+  private static func messengerInboxView() throws -> ManagementView {
+    try ManagementView(
+      id: "inbox",
+      summary: "All messages received by the selected agent.",
+      source: "state",
+      scope: .world,
+      result: ["messages": .text],
+      resultSchema: .array(messengerMessageSchema)
+    )
+  }
+
+  private static func messengerUnreadView() throws -> ManagementView {
+    try ManagementView(
+      id: "unread",
+      summary: "Unread messages awaiting the selected agent's attention.",
+      source: "state",
+      scope: .world,
+      result: ["messages": .text],
+      resultSchema: .array(messengerMessageSchema)
+    )
   }
 
   private static func nativeFunction(
@@ -554,16 +1343,27 @@ public struct FirstPartyObjectRuntimeAdapter: ObjectRuntimeAdapter {
     encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
     let canonical = try FirstPartyPackageCatalog.manifest(named: manifest.id)
     let received = try encoder.encode(manifest)
-    let expected = try encoder.encode(canonical)
+    var trustedContracts = [try encoder.encode(canonical)]
+    if manifest.id == FirstPartyPackageID.marketplace {
+      trustedContracts.append(
+        try encoder.encode(FirstPartyPackageCatalog.legacyMarketplaceV1Manifest())
+      )
+    }
+    if manifest.id == FirstPartyPackageID.messenger {
+      trustedContracts.append(
+        try encoder.encode(FirstPartyPackageCatalog.legacyMessengerV1Manifest())
+      )
+    }
     guard packageIDs.contains(manifest.id), manifest.runtime == .nativeSwift,
-      received == expected
+      trustedContracts.contains(received)
+        || PublishedFacility.matches(manifest: manifest, contract: received)
     else {
       throw MikroKhorosError.runtime(
         "object_package.adapter_mismatch",
-        "the built-in runtime adapter accepts only its exact signed-in package contract",
+        "the built-in runtime adapter accepts only its exact trusted object-source contract",
         details: [
           "received": SHA256Digest.hex(received),
-          "expected": SHA256Digest.hex(expected),
+          "expected": trustedContracts.map { SHA256Digest.hex($0) }.joined(separator: ","),
         ]
       )
     }
@@ -588,10 +1388,13 @@ public struct FirstPartyObjectRuntimeAdapter: ObjectRuntimeAdapter {
       return ["content": .string("")]
     case FirstPartyPackageID.pencil, FirstPartyPackageID.athena,
       FirstPartyPackageID.objectiveBoard, FirstPartyPackageID.library,
-      FirstPartyPackageID.warehouse, FirstPartyPackageID.marketplace:
+      FirstPartyPackageID.warehouse, FirstPartyPackageID.marketplace,
+      FirstPartyPackageID.backpack, FirstPartyPackageID.wallet,
+      FirstPartyPackageID.eye, FirstPartyPackageID.scratchpad,
+      FirstPartyPackageID.messenger, FirstPartyPackageID.calculator:
       return [:]
     default:
-      throw MikroKhorosError.runtime("object_package.adapter_mismatch", "unsupported package")
+      throw MikroKhorosError.runtime("object_package.adapter_mismatch", "unsupported object source")
     }
   }
 
@@ -604,7 +1407,7 @@ public struct FirstPartyObjectRuntimeAdapter: ObjectRuntimeAdapter {
     guard record.packageID == FirstPartyPackageID.userWorkspace else {
       throw MikroKhorosError.runtime(
         "inventory.action_scope_denied",
-        "this first-party package has no Inventory-scoped action"
+        "this first-party object source has no Inventory-scoped action"
       )
     }
     guard record.worldBinding != nil else {
@@ -681,6 +1484,22 @@ public struct FirstPartyObjectRuntimeAdapter: ObjectRuntimeAdapter {
     record: InventoryObjectRecord,
     limits: RuntimeLimits
   ) throws -> [String: JSONValue] {
+    if record.packageID == FirstPartyPackageID.printer {
+      // Inventory configuration is the source of truth for a new concrete
+      // deployment.  `managementState` is intentionally a separate runtime
+      // snapshot and can still contain the package default (0,-1) when a
+      // General source was edited or a fork inherited that edit.  Capture the
+      // effective configuration so every ordinary/restock deployment starts
+      // with the values the user actually configured.
+      var state = record.managementState
+      if let outputX = record.configuration["output_x"] {
+        state["output_x"] = outputX
+      }
+      if let outputY = record.configuration["output_y"] {
+        state["output_y"] = outputY
+      }
+      return state
+    }
     guard record.packageID == FirstPartyPackageID.userWorkspace else {
       return record.managementState
     }
@@ -719,7 +1538,7 @@ public struct FirstPartyObjectRuntimeAdapter: ObjectRuntimeAdapter {
       let index = try ObjectiveIndexObject(
         boardID: board.hash,
         origin: .package,
-        lineage: snapshot.lineage,
+        lineage: Self.lineage(snapshot.lineage, nodeKey: child.localID),
         hash: child.objectID
       )
       index.restoreLock(child.pickupLock)
@@ -731,7 +1550,7 @@ public struct FirstPartyObjectRuntimeAdapter: ObjectRuntimeAdapter {
       let catalog = try LibraryCatalogObject(
         libraryID: library.hash,
         origin: .package,
-        lineage: snapshot.lineage,
+        lineage: Self.lineage(snapshot.lineage, nodeKey: child.localID),
         hash: child.objectID
       )
       catalog.restoreLock(child.pickupLock)
@@ -743,7 +1562,7 @@ public struct FirstPartyObjectRuntimeAdapter: ObjectRuntimeAdapter {
       let directory = try WarehouseDirectoryObject(
         warehouseID: warehouse.hash,
         origin: .package,
-        lineage: snapshot.lineage,
+        lineage: Self.lineage(snapshot.lineage, nodeKey: child.localID),
         hash: child.objectID
       )
       directory.restoreLock(child.pickupLock)
@@ -758,14 +1577,23 @@ public struct FirstPartyObjectRuntimeAdapter: ObjectRuntimeAdapter {
         autoRestock: false,
         name: "merchant",
         origin: .package,
-        lineage: snapshot.lineage,
+        lineage: Self.lineage(snapshot.lineage, nodeKey: child.localID),
         hash: child.objectID
       )
       merchant.restoreLock(child.pickupLock)
       try marketplace.container!.place(merchant, at: child.coordinate)
       return marketplace
+    case FirstPartyPackageID.backpack, FirstPartyPackageID.wallet,
+      FirstPartyPackageID.eye, FirstPartyPackageID.scratchpad,
+      FirstPartyPackageID.messenger, FirstPartyPackageID.calculator:
+      // These agent-provisioned definitions are ordinary Inventory sources,
+      // while their live agent attachment is still assembled by the agent
+      // lifecycle.  This generic lineaged instantiation keeps an explicit
+      // source-backed path available for inspection/replay.  The host still
+      // enforces Backpack's fixed attachment and the normal held-object rules.
+      return try Self.agentProvisionedDefinitionInstance(snapshot: snapshot)
     default:
-      throw MikroKhorosError.runtime("object_package.adapter_mismatch", "unsupported package")
+      throw MikroKhorosError.runtime("object_package.adapter_mismatch", "unsupported object source")
     }
   }
 
@@ -776,6 +1604,24 @@ public struct FirstPartyObjectRuntimeAdapter: ObjectRuntimeAdapter {
     limits: RuntimeLimits
   ) throws -> JSONValue {
     let object = context.object
+    if ["stock-add", "stock-update", "stock-remove"].contains(action.id),
+      object.lineage?.packageID == FirstPartyPackageID.marketplace
+    {
+      return try Self.runMarketplaceUsingAction(
+        action,
+        inputs: inputs,
+        context: context
+      )
+    }
+    if object.lineage?.packageID == FirstPartyPackageID.messenger,
+      action.scope.acceptsWorld
+    {
+      return try Self.runMessengerUsingAction(
+        action,
+        inputs: inputs,
+        context: context
+      )
+    }
     switch (object, action.id) {
     case (let workspace as UserWorkspaceObject, "mount-add"),
       (let workspace as UserWorkspaceObject, "mount-update"),
@@ -810,7 +1656,39 @@ public struct FirstPartyObjectRuntimeAdapter: ObjectRuntimeAdapter {
     context: WorldObjectManagementContext,
     limits: RuntimeLimits
   ) throws -> JSONValue {
+    try renderWorldView(
+      view,
+      context: context,
+      limits: limits,
+      query: "",
+      enteredValues: [:]
+    )
+  }
+
+  /// Renders a view with the typed query and sibling values supplied by the
+  /// human client. The three-argument overload above remains the protocol
+  /// entry point for existing adapters and callers.
+  public func renderWorldView(
+    _ view: ManagementView,
+    context: WorldObjectManagementContext,
+    limits: RuntimeLimits,
+    query: String,
+    enteredValues: [String: JSONValue]
+  ) throws -> JSONValue {
     let object = context.object
+    if view.id == "stock", object.lineage?.packageID == FirstPartyPackageID.marketplace {
+      return try Self.renderMarketplaceStock(context: context)
+    }
+    if object.lineage?.packageID == FirstPartyPackageID.messenger,
+      view.scope.acceptsWorld
+    {
+      return try Self.renderMessengerUsingView(
+        view,
+        context: context,
+        query: query,
+        enteredValues: enteredValues
+      )
+    }
     switch object {
     case let workspace as UserWorkspaceObject:
       if view.id == "mounts" { return .array(workspace.mounts.map(\.humanJSON)) }
@@ -860,6 +1738,308 @@ public struct FirstPartyObjectRuntimeAdapter: ObjectRuntimeAdapter {
     }
   }
 
+  /// Runs Marketplace Using through the host's generic operation boundary.
+  /// The adapter never opens Inventory or World persistence itself. The host
+  /// owns the atomic General -> world fork/install step and the durable stock
+  /// mutation, so a failed stock mutation cannot leave an orphan fork behind.
+  private static func runMarketplaceUsingAction(
+    _ action: ManagementAction,
+    inputs: [String],
+    context: WorldObjectManagementContext
+  ) throws -> JSONValue {
+    guard let host = context.humanHost else {
+      throw MikroKhorosError.runtime(
+        "object.human_using_unavailable",
+        "Marketplace Using requires a host that supports world Using operations",
+        suggestions: ["open Marketplace from the CLI or Web host"]
+      )
+    }
+    let merchant = try marketplaceMerchant(from: context.object)
+    let payload: [String: JSONValue]
+    switch action.id {
+    case "stock-add":
+      guard inputs.count == 4, !inputs[0].isEmpty,
+        let target = Int(inputs[2]), let cap = Int(inputs[3]),
+        target >= 0, cap >= target,
+        let price = Decimal(string: inputs[1]), price > 0
+      else {
+        throw MikroKhorosError.runtime(
+          "object.management_input_invalid",
+          "stock-add requires an object source, positive price, non-negative target stock, and total cap"
+        )
+      }
+      let sourceScope = try marketplaceSourceScope(inputs[0], host: host)
+      payload = [
+        "action": .string(action.id),
+        "marketplace_object_id": .string(context.objectID),
+        "merchant_id": .string(merchant.hash),
+        "source_object_id": .string(inputs[0]),
+        "source_scope": .string(sourceScope),
+        "price": .string(inputs[1]),
+        "target_stock": exactIntegerJSON(target),
+        "total_cap": exactIntegerJSON(cap),
+      ]
+    case "stock-update":
+      guard inputs.count == 4, !inputs[0].isEmpty,
+        let target = Int(inputs[2]), let cap = Int(inputs[3]),
+        target >= 0, cap >= target,
+        let price = Decimal(string: inputs[1]), price > 0
+      else {
+        throw MikroKhorosError.runtime(
+          "object.management_input_invalid",
+          "stock-update requires a stock entry, positive price, non-negative target stock, and total cap"
+        )
+      }
+      payload = [
+        "action": .string(action.id),
+        "marketplace_object_id": .string(context.objectID),
+        "merchant_id": .string(merchant.hash),
+        "stock_id": .string(inputs[0]),
+        "price": .string(inputs[1]),
+        "target_stock": exactIntegerJSON(target),
+        "total_cap": exactIntegerJSON(cap),
+      ]
+    case "stock-remove":
+      guard inputs.count == 1, !inputs[0].isEmpty else {
+        throw MikroKhorosError.runtime(
+          "object.management_input_invalid",
+          "stock-remove requires an exact stock entry"
+        )
+      }
+      payload = [
+        "action": .string(action.id),
+        "marketplace_object_id": .string(context.objectID),
+        "merchant_id": .string(merchant.hash),
+        "stock_id": .string(inputs[0]),
+      ]
+    default:
+      throw MikroKhorosError.runtime(
+        "object.management_action_unknown",
+        "Marketplace does not declare this Using action"
+      )
+    }
+    return try host.performUsingOperation(
+      operationID: FirstPartyPackageID.marketplaceConfigureStockOperation,
+      worldID: context.worldID,
+      objectID: context.objectID,
+      payload: .object(payload)
+    )
+  }
+
+  /// General sources are forked by the host inside the same atomic Using
+  /// operation. A non-General id is explicitly treated as a candidate
+  /// world-bound fork; the host performs the authoritative world-binding
+  /// check before it persists anything.
+  private static func marketplaceSourceScope(
+    _ sourceID: String,
+    host: ObjectHumanHostService
+  ) throws -> String {
+    let isGeneral = try host.listGeneralObjects().contains { $0.id == sourceID }
+    return isGeneral ? "general" : "world_bound_fork"
+  }
+
+  private static func renderMarketplaceStock(
+    context: WorldObjectManagementContext
+  ) throws -> JSONValue {
+    let merchant = try marketplaceMerchant(from: context.object)
+    if let host = context.humanHost {
+      return try host.performUsingOperation(
+        operationID: FirstPartyPackageID.marketplaceStockStatusOperation,
+        worldID: context.worldID,
+        objectID: context.objectID,
+        payload: .object([
+          "marketplace_object_id": .string(context.objectID),
+          "merchant_id": .string(merchant.hash),
+        ])
+      )
+    }
+
+    // A host without the optional status operation can still display the
+    // concrete catalogue. Target/cap/rule metadata remains host-owned and is
+    // intentionally not guessed from the number of concrete objects.
+    let shop = context.harness.findObject(merchant.shopHash)
+    let items =
+      shop?.container?.items.compactMap {
+        entry -> JSONValue? in
+        let object = entry.object
+        guard let shop,
+          object.parentSpace === shop.container,
+          let price = merchant.prices[object.hash]
+        else { return nil }
+        let state: String
+        if MerchantObject.isSaleableItem(object, in: shop, merchantID: merchant.hash) {
+          state = "available"
+        } else if MerchantObject.isReservedItem(object, in: shop, merchantID: merchant.hash) {
+          state = "reserved"
+        } else {
+          state = "sold"
+        }
+        return .object([
+          "object_id": .string(object.hash),
+          "name": .string(object.name),
+          "price": .number(NSDecimalNumber(decimal: price).doubleValue),
+          "state": .string(state),
+          "coordinate": .string(entry.coordinate.description),
+        ])
+      } ?? []
+    let saleableCount = items.reduce(into: 0) { count, item in
+      guard item.objectValue?["state"] == .string("available") else { return }
+      count += 1
+    }
+    return .object([
+      "merchant_id": .string(merchant.hash),
+      "shop_id": .string(merchant.shopHash),
+      "saleable_count": .number(Double(saleableCount)),
+      "stock": .array(items),
+    ])
+  }
+
+  private static func runMessengerUsingAction(
+    _ action: ManagementAction,
+    inputs: [String],
+    context: WorldObjectManagementContext
+  ) throws -> JSONValue {
+    guard let host = context.humanHost else {
+      throw MikroKhorosError.runtime(
+        "object.human_using_unavailable",
+        "Messenger Using requires a host that supports world Using operations",
+        suggestions: ["open Messenger from the CLI or Web host"]
+      )
+    }
+    let operationID: String
+    switch action.id {
+    case "thread-create":
+      guard inputs.count == 2, !inputs[0].isEmpty, !inputs[1].isEmpty else {
+        throw MikroKhorosError.runtime(
+          "object.management_input_invalid",
+          "thread-create requires a contact and title"
+        )
+      }
+      operationID = FirstPartyPackageID.messengerCreateThreadOperation
+    case "send":
+      guard inputs.count == 4, !inputs[0].isEmpty, !inputs[1].isEmpty,
+        !inputs[2].isEmpty
+      else {
+        throw MikroKhorosError.runtime(
+          "object.management_input_invalid",
+          "send requires a contact, thread, and message"
+        )
+      }
+      operationID = FirstPartyPackageID.messengerSendOperation
+    case "read":
+      guard inputs.count == 2, !inputs[0].isEmpty, !inputs[1].isEmpty else {
+        throw MikroKhorosError.runtime(
+          "object.management_input_invalid",
+          "read requires a contact and thread"
+        )
+      }
+      operationID = FirstPartyPackageID.messengerReadOperation
+    case "acknowledge":
+      guard inputs.count == 2, !inputs[0].isEmpty, !inputs[1].isEmpty else {
+        throw MikroKhorosError.runtime(
+          "object.management_input_invalid",
+          "acknowledge requires a contact and exact message"
+        )
+      }
+      operationID = FirstPartyPackageID.messengerAcknowledgeOperation
+    default:
+      throw MikroKhorosError.runtime(
+        "object.management_action_unknown",
+        "Messenger does not declare this Using action"
+      )
+    }
+    let keys: [String]
+    switch action.id {
+    case "thread-create": keys = ["contact", "title"]
+    case "send": keys = ["contact", "thread", "message", "priority"]
+    case "read": keys = ["contact", "thread"]
+    case "acknowledge": keys = ["contact", "message-id"]
+    default: keys = []
+    }
+    let values = Dictionary(
+      uniqueKeysWithValues: zip(keys, inputs).map { key, value in
+        (key, JSONValue.string(value))
+      }
+    )
+    return try host.performUsingAction(
+      ObjectHumanUsingActionRequest(
+        worldID: context.worldID,
+        objectID: context.objectID,
+        actionID: operationID,
+        values: values
+      )
+    )
+  }
+
+  private static func renderMessengerUsingView(
+    _ view: ManagementView,
+    context: WorldObjectManagementContext,
+    query: String = "",
+    enteredValues: [String: JSONValue] = [:]
+  ) throws -> JSONValue {
+    guard let host = context.humanHost else {
+      throw MikroKhorosError.runtime(
+        "object.human_using_unavailable",
+        "Messenger Using requires a host that supports world Using views",
+        suggestions: ["open Messenger from the CLI or Web host"]
+      )
+    }
+    let operationID: String
+    switch view.id {
+    case "contacts": operationID = FirstPartyPackageID.messengerContactsViewOperation
+    case "agents": operationID = FirstPartyPackageID.messengerAgentsViewOperation
+    case "threads": operationID = FirstPartyPackageID.messengerThreadsViewOperation
+    case "conversation":
+      operationID = FirstPartyPackageID.messengerConversationViewOperation
+    case "inbox": operationID = FirstPartyPackageID.messengerInboxViewOperation
+    case "unread": operationID = FirstPartyPackageID.messengerUnreadViewOperation
+    default:
+      throw MikroKhorosError.runtime(
+        "object.management_view_unknown",
+        "Messenger does not declare this Using view"
+      )
+    }
+    return try host.renderUsingView(
+      ObjectHumanUsingViewRequest(
+        worldID: context.worldID,
+        objectID: context.objectID,
+        viewID: operationID,
+        query: query,
+        enteredValues: enteredValues
+      )
+    )
+  }
+
+  private static func marketplaceMerchant(from object: MikroObject) throws -> MerchantObject {
+    guard object.typeName == "shop.object",
+      object.origin == .package,
+      object.lineage?.packageID == FirstPartyPackageID.marketplace,
+      let space = object.container,
+      let merchant = space.object(at: .origin) as? MerchantObject,
+      merchant.origin == .package,
+      merchant.parentSpace === space,
+      merchant.shopHash == object.hash,
+      let rootLineage = object.lineage,
+      rootLineage.definitionNodeKey == "root",
+      merchant.lineage == Self.lineage(rootLineage, nodeKey: "merchant")
+    else {
+      throw MikroKhorosError.runtime(
+        "object.management_unavailable",
+        "the selected Marketplace object is not an exact world Using root"
+      )
+    }
+    return merchant
+  }
+
+  /// JSONValue's numeric case is backed by Double. Use it for exactly
+  /// representable values so existing clients keep their numeric shape, and
+  /// use a decimal string for larger integers. The generic host accepts both
+  /// forms and therefore cannot round a lifetime cap above 2^53.
+  private static func exactIntegerJSON(_ value: Int) -> JSONValue {
+    let numeric = Double(value)
+    return Int(exactly: numeric) == value ? .number(numeric) : .string(String(value))
+  }
+
   private static func facilityContainer(
     snapshot: ObjectDeploymentSnapshot
   ) throws -> MikroObject {
@@ -890,18 +2070,74 @@ public struct FirstPartyObjectRuntimeAdapter: ObjectRuntimeAdapter {
     return object
   }
 
+  private static func agentProvisionedDefinitionInstance(
+    snapshot: ObjectDeploymentSnapshot
+  ) throws -> MikroObject {
+    let definition = snapshot.manifest.object
+    let object = try MikroObject(
+      typeName: definition.type,
+      name: snapshot.name,
+      summary: definition.summary,
+      publicData: definition.publicData,
+      durability: snapshot.currentDurability,
+      origin: .package,
+      invocationAccess: definition.invocationAccess,
+      capturedCapabilities: snapshot.capturedCapabilities,
+      lineage: snapshot.lineage,
+      credentialHandles: snapshot.credentialHandles,
+      instanceRevision: snapshot.instanceRevision,
+      hash: snapshot.objectID,
+      allowReservedNativeType: snapshot.manifest.id == FirstPartyPackageID.wallet
+    )
+    if definition.container { try object.addContainerCapability() }
+    return object
+  }
+
   private static func owned(
     _ snapshot: ObjectDeploymentSnapshot,
     key: String
   ) throws -> OwnedObjectDeploymentSnapshot {
-    guard let child = snapshot.ownedObjects.first(where: { $0.localID == key }),
-      child.parentObjectID == snapshot.objectID
+    guard snapshot.lineage.definitionNodeKey == "root",
+      snapshot.lineage.definitionID == snapshot.manifest.id,
+      snapshot.manifest.ownedObjects.filter({ $0.id == key }).count == 1,
+      let declaration = snapshot.manifest.ownedObjects.first(where: { $0.id == key }),
+      snapshot.ownedObjects.filter({ $0.localID == key }).count == 1,
+      let child = snapshot.ownedObjects.first(where: { $0.localID == key }),
+      child.definition == declaration.object,
+      child.parentObjectID
+        == (declaration.parent == "root"
+          ? snapshot.objectID
+          : snapshot.ownedObjects.first(where: { $0.localID == declaration.parent })?.objectID),
+      InventoryIdentity.isValid(child.objectID),
+      child.objectID != snapshot.objectID
     else {
       throw MikroKhorosError.persistence(
-        "the first-party facility deployment is missing its owned object"
+        "the first-party facility deployment has an invalid owned object lineage"
       )
     }
     return child
+  }
+
+  /// Derive the stable node identity for an owned object without changing any
+  /// of the materialization identity shared by the root and its children.  The
+  /// root snapshot remains the durable source of package, source, revision,
+  /// deployment, and operation identity; only the definition node changes.
+  private static func lineage(_ root: ObjectLineage, nodeKey: String) -> ObjectLineage {
+    ObjectLineage(
+      packageID: root.packageID,
+      packageVersion: root.packageVersion,
+      packageHash: root.packageHash,
+      inventoryObjectID: root.inventoryObjectID,
+      inventoryRevision: root.inventoryRevision,
+      deploymentID: root.deploymentID,
+      restockRuleID: root.restockRuleID,
+      worldTemplate: root.worldTemplate,
+      definitionID: root.definitionID,
+      definitionNodeKey: nodeKey,
+      materializationOperationID: root.materializationOperationID,
+      materializationReason: root.materializationReason,
+      provisioning: root.provisioning
+    )
   }
 
   private static func mounts(from state: [String: JSONValue]) throws -> [UserFolderMount] {
