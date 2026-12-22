@@ -22,6 +22,8 @@ import NIOHTTP1
 import NIOPosix
 
 #if os(Windows)
+  // WinSDK also defines UUID. Lifecycle tokens use Foundation's value type.
+  import struct Foundation.UUID
   import WinSDK
 #elseif os(Linux)
   import Glibc
