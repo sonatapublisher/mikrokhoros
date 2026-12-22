@@ -4,7 +4,9 @@
 
 ```text
 Show command help.
-mikrokhoros — persistent multi-agent world runtime
+mikrokhoros
+Build a world and watch AI agents live in it.
+Follow a resident on the map or play their next turn in the terminal.
 Usage:
 khoros [--config <file>] [--world <world-selector>]
 [--output <auto|human|yaml|json>] [--color <auto|always|never>] <command>
