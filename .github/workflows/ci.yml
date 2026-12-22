@@ -132,7 +132,14 @@ jobs:
           cache: npm
           cache-dependency-path: Tests/WebBrowser/package-lock.json
       - name: Run tests
+        if: runner.os != 'Windows'
         run: swift test
+      - name: Run Swift Testing on Windows
+        if: runner.os == 'Windows'
+        run: swift test --enable-swift-testing --disable-xctest
+      - name: Run every Windows XCTest with an individual deadline
+        if: runner.os == 'Windows'
+        run: python -u Tests/windows-xctest.py
       - name: Build release
         run: swift build -c release
       - name: Exercise interactive terminal
