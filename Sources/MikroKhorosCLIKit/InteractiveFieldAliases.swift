@@ -253,7 +253,7 @@ public enum InteractiveFieldAliasCatalog {
         on: "confirm deletion"
       )
     case (.agentCreate, "name"):
-      aliases("agent name", "Human-facing name for the new user-owned agent.")
+      aliases("agent name", "Choose a name, such as Mira. Place the agent on the map next.")
     case (.agentProfileSet, "name"):
       aliases("profile name", "Optional human-facing name for this AI profile.")
     case (.agentShell, "action"):
@@ -341,11 +341,11 @@ public enum InteractiveFieldAliasCatalog {
     case (.libraryFetch, "title"):
       aliases("document title", "Optional title shown for the fetched Library document.")
     case (.worldCreate, "name"):
-      aliases("world name", "Optional human-facing name for the new world.")
+      aliases("world name", "Give the map a name you will recognize in your list of worlds.")
     case (.worldCreate, "template"):
       aliases(
         "world template",
-        "Choose default-khoros, a user template, or Empty for a bare world.",
+        "Choose Empty for a blank map, default-khoros for five facilities, or a template you saved.",
         values: ["default-khoros": "default-khoros", "empty": "Empty"]
       )
     case (.worldTemplateCreate, "template-id"):

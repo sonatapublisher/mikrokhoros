@@ -5,6 +5,13 @@ runtime and the capabilities available in the current source tree.
 
 ## 0.1.0-beta.1
 
+### Create your first world
+
+- [Build a world from scratch](README.md#make-a-world-from-scratch) on the
+  map or in the terminal. Place a sheet of paper and walk Mira into view.
+- The new world dialog explains what each starting map contains. Run
+  `khoros help init` and `khoros help world create` for setup examples.
+
 ### Play a turn in Agora
 
 - [Build a town](README.md#build-your-own-town), choose where to put a

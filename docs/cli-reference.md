@@ -19,7 +19,7 @@ Show the mikrokhoros version and storage schemas.
 web [--port <port>] [--available-port]
 Start mikrokhoros Web.
 init
-Create the complete default-khoros product setup without prompts.
+Set up a starter world, one agent and an Inventory of reusable objects.
 status
 Show selected product status.
 doctor
@@ -43,7 +43,7 @@ Delete all mikrokhoros data and continue with an empty first-run state.
 adapters
 List available AI adapters.
 agent create <name> [--max-actions <max-actions>]
-Create a user-owned agent identity.
+Create an agent. Use agent add to place it in a world.
 agent list
 List user-owned agents.
 agent show <agent-id>
@@ -51,7 +51,7 @@ Show one agent.
 agent configure <agent-id> --max-actions <max-actions>
 Configure one agent.
 agent add <agent-id> [--at <at>] [--auto-adapt]
-Add an agent to the selected world.
+Place an existing agent at a starting position in the selected world.
 agent remove <agent-id>
 Remove an agent from the selected world.
 agent profile set <agent-id> --adapter <adapter> [--model <model>] [--name <name>] [--working-directory <working-directory>] [--endpoint <endpoint>] [--credential-env <credential-env>] [--temperature <temperature>] [--max-output-tokens <max-output-tokens>] [--reasoning <reasoning>] [--service-tier <service-tier>]
@@ -97,7 +97,7 @@ List human management views.
 inventory view show <inventory-id> <view> [--object <object>]
 Show a human management view.
 inventory deploy <inventory-id> [--at <at>] [--to <to>] [--auto-adapt]
-Install an Inventory object into the selected World.
+Place a copy of an Inventory object in the selected world.
 inventory copies list <inventory-id> [--deployment <deployment>] [--listened]
 List concrete descendants.
 inventory copies show <world-object-id>
@@ -119,9 +119,9 @@ Follow new human notifications.
 world list [--all]
 List worlds in this mikrokhoros application.
 world use <world>
-Select the current world.
+Switch to a saved world by name or ID.
 world create [--name <name>] [--template <template>] [--yes]
-Create an independent bare or templated world.
+Create and select a world. Start empty or choose a template.
 world rename <world> <name>
 Rename one world without changing its identity.
 world delete <world> [--yes]

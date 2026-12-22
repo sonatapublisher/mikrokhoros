@@ -2265,6 +2265,8 @@ final class WebBackendTests: XCTestCase {
     )
     XCTAssertTrue(markup.contains("aria-labelledby=\"worldCreateTitle\""))
     XCTAssertTrue(markup.contains("aria-describedby=\"worldCreateDescription\""))
+    XCTAssertTrue(markup.contains("Choose a starting map."))
+    XCTAssertFalse(markup.contains("A bare, independent mikrokhoros world."))
     XCTAssertTrue(markup.contains("<label class=\"field-label\" for=\"worldNameInput\">"))
     XCTAssertTrue(markup.contains("id=\"worldNameInput\""))
     XCTAssertTrue(markup.contains("maxlength=\"128\""))
@@ -2282,6 +2284,10 @@ final class WebBackendTests: XCTestCase {
     XCTAssertFalse(submitLine.contains("glass-control"))
 
     let script = try resource("/app.js")
+    XCTAssertTrue(
+      script.contains("Start with a library, market, warehouse, objective board and Athena.")
+    )
+    XCTAssertTrue(script.contains("Start with a blank map."))
     XCTAssertFalse(script.contains("createElement(\"svg\")"))
     XCTAssertFalse(script.contains("data:image"))
     XCTAssertTrue(

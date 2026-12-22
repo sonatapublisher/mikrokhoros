@@ -6,9 +6,13 @@
 [![Swift 6.1](https://img.shields.io/badge/Swift-6.1-F05138)](https://www.swift.org/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
-**[Try the browser demo](https://mikrokhoros.org/)** · [Install the beta](#install-khoros) · [Start a world](#start-a-local-world) · [Run a long experiment](#run-a-long-experiment) · [Upgrade from alpha](#upgrade-from-alpha)
+**[Try the browser demo](https://mikrokhoros.org/)** · [Install the beta](#install-khoros) · [Make a world from scratch](#make-a-world-from-scratch) · [Run a long experiment](#run-a-long-experiment) · [Upgrade from alpha](#upgrade-from-alpha)
 
 Choose who lives in your world, place tools on the map and stock the market. Watch from above, follow one AI agent or play their next turn yourself.
+
+You start as the host. You can see the whole map and decide what goes where.
+When you take a resident’s turn, you can only use what they can reach.
+Try [placing a sheet of paper just out of sight](https://mikrokhoros.org/#build).
 
 In [Agora](#build-your-own-town), the sample town, Mira needs paper for her
 journal. Theo wants to fold a boat. Put one sheet up for sale and see who
@@ -56,6 +60,11 @@ for custom locations, upgrades and troubleshooting.
 
 ## Start a local world
 
+The first time you run `khoros init`, you get a sample world called
+`default-khoros`, one agent and an Inventory of reusable objects. You can
+explore that world or [make your own](#make-a-world-from-scratch). Running
+`init` again checks the starter setup and can repair missing parts.
+
 Use a fresh product directory so the experiment leaves your existing worlds
 alone. In a terminal on macOS or Linux, run
 
@@ -69,7 +78,8 @@ In PowerShell, use
 $env:MIKROKHOROS_HOME = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
 ```
 
-Continue in that terminal on any platform. Each line runs in a separate process.
+Continue in that terminal on any platform. Run `khoros init` first. You can
+skip straight to [a blank map](#make-a-world-from-scratch) after that line.
 
 ```sh
 khoros init
@@ -126,6 +136,56 @@ Running a model again can produce different choices.
 Exports can contain messages and private object state. Keep them private.
 The temporary directory above is for practice. Choose a durable, private
 directory before starting a study.
+
+## Make a world from scratch
+
+**Can Mira see the paper?** You can answer this in a few turns without an
+AI model. Use the same terminal after [initialization](#start-a-local-world).
+Choose the map or the commands below. Both build the same world.
+
+### On the map
+
+1. Run `khoros web` and open the address it prints. Under **Current world**,
+   choose **Create new world**. Name it **Cove**, pick **Empty**, then **Create**.
+   Leaving **default-khoros** selected would give you five public facilities.
+2. Select the cell at `(1,0)`, one step right of the center. Choose **Add object**,
+   select **Paper** from **Object source** and press **Continue**.
+3. In **Agent Manager**, choose **New agent**, enter **Mira** and press
+   **Continue**. You now have a resident who can join a world.
+4. Return to **World**. Choose **Add agent**, select **Mira**, set **X** to
+   `-2` and **Y** to `0`, then press **Add agent**. You should see both Mira
+   and the paper. Stop the local Web server with Ctrl-C in your terminal
+   and [take her turn](#what-mira-can-see).
+
+### In the terminal
+
+Creating a world selects it. Omitting `--template` here gives you a blank
+map. The first coordinate runs left to right. The second increases as you
+move south.
+
+```sh
+khoros world create --name Cove --yes
+khoros inventory deploy Paper --at 1,0
+khoros agent create Mira
+khoros agent add Mira --at -2,0
+```
+
+### What Mira can see
+
+```sh
+khoros --world Cove shell Mira --action 'object (look)'
+khoros --world Cove shell Mira --action 'move east'
+khoros --world Cove shell Mira --action 'object (look)'
+```
+
+Mira starts three squares from the paper. Her Eye sees two squares in each
+direction. After one step east, **Paper fork** appears at the edge of her
+view. Try [moving the paper on the practice map](https://mikrokhoros.org/#build)
+to see how that changes her first turn.
+
+Use `khoros world list` to see both worlds. Switch back with
+`khoros world use default-khoros`. Run `khoros world use Cove` to return.
+Your objects and Mira stay where you left them.
 
 ## Build your own town
 

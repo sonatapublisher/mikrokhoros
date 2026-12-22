@@ -343,13 +343,13 @@
           <header class="compact-dialog-header">
             <div>
               <h1 id="worldCreateTitle">Create new world</h1>
-              <p id="worldCreateDescription">A bare, independent mikrokhoros world.</p>
+              <p id="worldCreateDescription">Choose a starting map. You can place objects and add agents after you create the world.</p>
             </div>
           </header>
           <form class="compact-form" id="worldCreateForm" novalidate>
             <label class="field-label" for="worldNameInput">World name</label>
             <input class="text-field" id="worldNameInput" name="name" type="text" value="world" maxlength="128" autocomplete="off" required aria-describedby="worldNameHint worldCreateError">
-            <p class="field-hint" id="worldNameHint">You can rename it later without changing its identity.</p>
+            <p class="field-hint" id="worldNameHint">You can rename it later.</p>
             <label class="field-label" id="worldTemplateChoiceLabel">Template</label>
             <div class="menu-anchor form-menu-anchor">
               <button class="text-field select-field" id="worldTemplateChoiceTrigger" type="button" aria-labelledby="worldTemplateChoiceLabel worldTemplateChoiceValue" aria-haspopup="menu" aria-expanded="false" aria-controls="worldTemplateChoiceMenu">
@@ -358,7 +358,7 @@
               </button>
               <div class="floating-menu form-select-menu" id="worldTemplateChoiceMenu" role="menu" hidden></div>
             </div>
-            <p class="field-hint" id="worldTemplateChoiceHint">Choose default-khoros for the standard World foundation, or Empty to start blank.</p>
+            <p class="field-hint" id="worldTemplateChoiceHint">Start with a library, market, warehouse, objective board and Athena.</p>
             <p class="form-error" id="worldCreateError" role="alert" hidden></p>
             <div class="compact-dialog-actions">
               <button class="dialog-button" id="worldCreateCancel" type="button">Cancel</button>

@@ -3368,7 +3368,7 @@ function worldCreateTemplateOptions() {
       key: "built-in:default-khoros",
       kind: "built-in",
       label: "default-khoros",
-      summary: "Standard World foundation",
+      summary: "Start with a library, market, warehouse, objective board and Athena.",
       builtIn: true,
     },
     {
@@ -3376,7 +3376,7 @@ function worldCreateTemplateOptions() {
       key: "empty",
       kind: "empty",
       label: "Empty",
-      summary: "Start with no template objects",
+      summary: "Start with a blank map. You decide what goes where.",
       builtIn: true,
     },
   ];

@@ -700,7 +700,10 @@ public enum CommandCatalog {
       return .init(
         kind: kind,
         path: ["init"],
-        summary: "Create the complete default-khoros product setup without prompts."
+        summary: "Set up a starter world, one agent and an Inventory of reusable objects.",
+        longDescription:
+          "On first use, create default-khoros with five facilities and an agent at (0,0). Run init again to check the setup or repair missing parts. Use world create for a separate map.",
+        examples: ["khoros init", "khoros world list", "khoros web"]
       )
     case .web:
       return .init(
@@ -788,7 +791,8 @@ public enum CommandCatalog {
       return .init(
         kind: kind,
         path: ["agent", "create"],
-        summary: "Create a user-owned agent identity.",
+        summary: "Create an agent. Use agent add to place it in a world.",
+        examples: ["khoros agent create Mira", "khoros agent add Mira --at -2,0"],
         fields: [
           id("name"),
           .option(
@@ -822,7 +826,8 @@ public enum CommandCatalog {
       return .init(
         kind: kind,
         path: ["agent", "add"],
-        summary: "Add an agent to the selected world.",
+        summary: "Place an existing agent at a starting position in the selected world.",
+        examples: ["khoros agent add Mira --at -2,0"],
         fields: [
           id("agent-id", .required, completion: .agentID),
           .option("--at", default: .literal("0,0")),
@@ -1159,9 +1164,10 @@ public enum CommandCatalog {
       return .init(
         kind: kind,
         path: ["inventory", "deploy"],
-        summary: "Install an Inventory object into the selected World.",
+        summary: "Place a copy of an Inventory object in the selected world.",
         longDescription:
-          "Install one Human Using object in the selected World or one of its container objects. Selecting a General object automatically creates or reuses its World-specific duplicate; selecting a World object installs that exact source. One source can be installed only once in a World. Create an explicit duplicate when you need a separately configured variant.",
+          "Place an object on the map or in a container. A General source creates or reuses a source for this world. A World source is used directly. Each source can be installed once per world. Duplicate the source for a separately configured copy.",
+        examples: ["khoros inventory deploy Paper --at 1,0"],
         fields: [
           id("inventory-id", .required, completion: .inventoryID),
           .option("--at", default: .literal("0,0")),
@@ -1311,14 +1317,21 @@ public enum CommandCatalog {
       return .init(
         kind: kind,
         path: ["world", "use"],
-        summary: "Select the current world.",
+        summary: "Switch to a saved world by name or ID.",
+        examples: ["khoros world list", "khoros world use Cove"],
         fields: [id("world", .required, completion: .worldID)]
       )
     case .worldCreate:
       return .init(
         kind: kind,
         path: ["world", "create"],
-        summary: "Create an independent bare or templated world.",
+        summary: "Create and select a world. Start empty or choose a template.",
+        longDescription:
+          "Choose a name for the new world. Leave out --template for an empty map. The default-khoros template places five facilities. In either case, you choose which agents to add and where they start.",
+        examples: [
+          "khoros world create --name Cove --yes",
+          "khoros world create --name Agora --template default-khoros --yes",
+        ],
         fields: [
           .option("--name"),
           .option("--template", completion: .worldTemplateID),

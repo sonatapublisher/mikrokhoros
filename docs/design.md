@@ -1296,7 +1296,11 @@ not synthesize facilities. `world create` without a template selection persists 
 bare world named `world` unless the human supplies another name. The Web Create
 World dialog explicitly offers a selector defaulting to `default-khoros@1.1.0`
 plus an `Empty` choice; scripts and APIs that omit the selection retain the
-compatibility Empty behavior.
+compatibility Empty behavior. The selector describes the five facilities
+supplied by the built-in template. Neither creation path adds an agent on its
+own. The starter agent belongs to the initial product setup performed by
+`khoros init`. Creating an agent identity and placing it at a world coordinate
+are separate operations.
 
 `WorldCatalogStore` owns the user-global `worlds/index.json` document. World file
 locations are derived only from runtime-issued IDs. The catalog’s current-world ID
