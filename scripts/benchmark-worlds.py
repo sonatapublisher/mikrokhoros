@@ -15,7 +15,7 @@
 
 """Compare one or more khoros builds against the same disposable histories.
 
-Run with local release executables as positional arguments. The first executable
+Run with local release executables you trust as positional arguments. The first executable
 creates every fixture. Outputs JSON lines. No provider, GUI or live product is used.
 """
 
@@ -25,6 +25,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import statistics
 import subprocess
@@ -33,11 +34,21 @@ import tempfile
 import time
 
 
-def binary_path(value: str) -> Path:
-    path = Path(value).resolve(strict=True)
-    if not path.is_file() or path.name not in ("khoros", "khoros.exe") or not os.access(path, os.X_OK):
-        raise argparse.ArgumentTypeError("expected a built khoros executable")
+def binary_path(value: Path) -> Path:
+    try:
+        path = value.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError) as error:
+        raise argparse.ArgumentTypeError("cannot resolve the khoros executable") from error
+    expected = "khoros.exe" if os.name == "nt" else "khoros"
+    if path.name != expected or not path.is_file() or not os.access(path, os.X_OK):
+        raise argparse.ArgumentTypeError(f"expected a built {expected} executable")
     return path
+
+
+def world_id(value: object) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{32}", value):
+        raise ValueError("unexpected ID for the initialized world")
+    return value
 
 
 def environment(root: Path) -> dict[str, str]:
@@ -134,19 +145,25 @@ def measure(binaries: list[Path], fixture: Path, label: str, args: list[str], re
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("binaries", type=binary_path, nargs="+")
+    parser.add_argument("binaries", type=Path, nargs="+")
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--worlds", type=int, nargs="+", default=[1, 8, 24])
     parser.add_argument("--turns", type=int, nargs="+", default=[0, 64, 256])
     options = parser.parse_args()
     if options.repeats < 1 or min(options.worlds) < 1 or min(options.turns) < 0:
         parser.error("counts must be positive, except for a zero-turn history")
-    first = options.binaries[0]
+    # Resolve all selections before running any of them. A disposable data
+    # directory isolates world state, but does not sandbox a program.
+    try:
+        binaries = [binary_path(value) for value in options.binaries]
+    except argparse.ArgumentTypeError as error:
+        parser.error(str(error))
+    first = binaries[0]
     with tempfile.TemporaryDirectory(prefix="khoros-benchmark-") as temp:
         seed = Path(temp).resolve() / "seed"
         seed.mkdir()
         invoke(first, seed, ["init"])
-        current = json.loads((seed / "worlds/index.json").read_bytes())["currentWorldID"]
+        current = world_id(json.loads((seed / "worlds/index.json").read_bytes())["currentWorldID"])
         selected_path = Path("worlds", f"{current}.json")
         initial = len(history(first, seed, (seed / selected_path).read_bytes()))
         turns = 0
@@ -163,25 +180,26 @@ def main() -> None:
                 successful_move(record, current) for record in operations[initial:]
             ):
                 raise RuntimeError("fixture history does not match the requested number of moves")
-            fixture = seed.parent / f"fixture-{target}"
-            shutil.copytree(seed, fixture)
-            count = 1
-            for worlds in sorted(set(options.worlds)):
-                while count < worlds:
-                    invoke(first, fixture, ["world", "create", "--name", f"Replica {count}",
-                                            "--template", "default-khoros", "--yes"])
-                    count += 1
-                invoke(first, fixture, ["world", "use", current])
-                catalog = json.loads((fixture / "worlds/index.json").read_bytes())
-                if len(catalog["worlds"]) != worlds or catalog["currentWorldID"] != current:
-                    raise RuntimeError("fixture catalog does not match the requested selection")
-                if (fixture / selected_path).read_bytes() != expected:
-                    raise RuntimeError("adding sibling worlds changed the selected journal")
-                for label, args in [
-                    ("list", ["inventory", "list"]),
-                    ("turn", ["shell", "agent", "--action", "move west" if turns % 2 else "move east"]),
-                ]:
-                    measure(options.binaries, fixture, label, args, options.repeats, worlds, target, current)
+            with tempfile.TemporaryDirectory(dir=seed.parent) as directory:
+                fixture = Path(directory) / "product"
+                shutil.copytree(seed, fixture)
+                count = 1
+                for worlds in sorted(set(options.worlds)):
+                    while count < worlds:
+                        invoke(first, fixture, ["world", "create", "--name", f"Replica {count}",
+                                                "--template", "default-khoros", "--yes"])
+                        count += 1
+                    invoke(first, fixture, ["world", "use", current])
+                    catalog = json.loads((fixture / "worlds/index.json").read_bytes())
+                    if len(catalog["worlds"]) != worlds or catalog["currentWorldID"] != current:
+                        raise RuntimeError("fixture catalog does not match the requested selection")
+                    if (fixture / selected_path).read_bytes() != expected:
+                        raise RuntimeError("adding sibling worlds changed the selected journal")
+                    for label, args in [
+                        ("list", ["inventory", "list"]),
+                        ("turn", ["shell", "agent", "--action", "move west" if turns % 2 else "move east"]),
+                    ]:
+                        measure(binaries, fixture, label, args, options.repeats, worlds, target, current)
 
 
 if __name__ == "__main__":
