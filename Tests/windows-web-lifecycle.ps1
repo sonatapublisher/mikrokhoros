@@ -284,12 +284,11 @@ function Wait-WebEndpoint($Child, [string] $Log, [int] $TimeoutSeconds = 15) {
       if ($output -match '#token=') {
         throw 'khoros web printed a deprecated launch token instead of a plain endpoint'
       }
-      $match = [regex]::Match(
-        $output,
-        'http://127\.0\.0\.1:(?<port>[0-9]+)/')
-      if ($output.Contains('web: ready') -and $match.Success) {
+      # The child opens the log before writing its first byte. A raw read
+      # can return null. Wait for the full ready line and its own port.
+      if ($output -cmatch '(?m)^web: ready on http://127\.0\.0\.1:(?<port>[0-9]+)/\r?$') {
         return [pscustomobject]@{
-          Port = [int]$match.Groups['port'].Value
+          Port = [int]$Matches['port']
         }
       }
     }
