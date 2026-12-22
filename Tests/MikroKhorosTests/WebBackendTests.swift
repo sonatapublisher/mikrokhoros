@@ -25,7 +25,7 @@ import XCTest
 
 final class WebBackendTests: XCTestCase {
   func testProductLayoutUsesExplicitRootAndKeepsConfigSeparate() throws {
-    let root = URL(fileURLWithPath: "/tmp/mikrokhoros-web-layout", isDirectory: true)
+    let root = isolatedWebRoot("layout")
     let layout = ProductLayout(canonicalRoot: root)
     XCTAssertEqual(layout.canonicalRoot.path, root.standardizedFileURL.path)
     XCTAssertEqual(layout.configurationURL.path, root.appendingPathComponent("config.json").path)
@@ -136,7 +136,7 @@ final class WebBackendTests: XCTestCase {
   }
 
   func testRouterRequiresExactHostOriginAndServesDirectAPIWithoutCredential() throws {
-    let root = URL(fileURLWithPath: "/tmp/mikrokhoros-web-router", isDirectory: true)
+    let root = isolatedWebRoot("router")
     let router = KhorosWebRouter(
       projection: WorldProjectionService(layout: ProductLayout(canonicalRoot: root))
     )
@@ -1729,7 +1729,7 @@ final class WebBackendTests: XCTestCase {
   }
 
   func testWorldCommandStaticConsoleAssetsExposeAccessibilityHooks() throws {
-    let root = URL(fileURLWithPath: "/tmp/mikrokhoros-web-command-console", isDirectory: true)
+    let root = isolatedWebRoot("command-console")
     let router = KhorosWebRouter(
       projection: WorldProjectionService(layout: ProductLayout(canonicalRoot: root))
     )
@@ -1951,7 +1951,7 @@ final class WebBackendTests: XCTestCase {
   }
 
   func testStaticResourcesRequireNoCredentialAndRejectPathQueries() {
-    let root = URL(fileURLWithPath: "/tmp/mikrokhoros-web-static", isDirectory: true)
+    let root = isolatedWebRoot("static")
     let router = KhorosWebRouter(
       projection: WorldProjectionService(layout: ProductLayout(canonicalRoot: root))
     )
@@ -2208,7 +2208,7 @@ final class WebBackendTests: XCTestCase {
   }
 
   func testWorldStaticResourcesKeepCellAndControlInteractionContracts() throws {
-    let root = URL(fileURLWithPath: "/tmp/mikrokhoros-web-contract", isDirectory: true)
+    let root = isolatedWebRoot("contract")
     let router = KhorosWebRouter(
       projection: WorldProjectionService(layout: ProductLayout(canonicalRoot: root))
     )
@@ -2636,7 +2636,7 @@ final class WebBackendTests: XCTestCase {
   func testLoopbackServerStartsAndStops() async throws {
     let server = KhorosWebServer()
     let request = WebLaunchRequest(
-      canonicalRoot: URL(fileURLWithPath: "/tmp/mikrokhoros-web-loopback", isDirectory: true),
+      canonicalRoot: isolatedWebRoot("loopback"),
       portSelection: .available
     )
     let serving = Task {
@@ -2654,10 +2654,7 @@ final class WebBackendTests: XCTestCase {
     for invalidSelection in [WebPortSelection.explicit(0), .explicit(65_536)] {
       let server = KhorosWebServer()
       let request = WebLaunchRequest(
-        canonicalRoot: URL(
-          fileURLWithPath: "/tmp/mikrokhoros-web-invalid-port-\(UUID().uuidString)",
-          isDirectory: true
-        ),
+        canonicalRoot: isolatedWebRoot("invalid-port"),
         portSelection: invalidSelection
       )
       do {
@@ -2671,24 +2668,31 @@ final class WebBackendTests: XCTestCase {
     }
   }
 
+  func testLaunchWaitSurfacesServerFailureBeforeTheCallback() async throws {
+    let request = WebLaunchRequest(
+      canonicalRoot: isolatedWebRoot("launch-error"),
+      portSelection: .explicit(0)
+    )
+    do {
+      let server = KhorosWebServer()
+      let (_, serving) = try await startWebServer(server, request)
+      await server.stop()
+      try await serving.value
+      XCTFail("an invalid port unexpectedly launched")
+    } catch let error as WebServerError {
+      XCTAssertEqual(error, .invalidPort)
+    }
+  }
+
   func testLoopbackServerClassifiesMikroKhorosPortCollisionAndReusesReleasedPort()
     async throws
   {
     let first = KhorosWebServer()
     let firstRequest = WebLaunchRequest(
-      canonicalRoot: URL(
-        fileURLWithPath: "/tmp/mikrokhoros-web-first-\(UUID().uuidString)",
-        isDirectory: true
-      ),
+      canonicalRoot: isolatedWebRoot("first"),
       portSelection: .available
     )
-    let (launches, continuation) = AsyncStream<URL>.makeStream()
-    let servingFirst = Task {
-      try await first.serve(firstRequest) { continuation.yield($0) }
-    }
-    var iterator = launches.makeAsyncIterator()
-    let nextLaunch = await iterator.next()
-    let firstURL = try XCTUnwrap(nextLaunch)
+    let (firstURL, servingFirst) = try await startWebServer(first, firstRequest)
     let port = try XCTUnwrap(firstURL.port)
 
     let probeGroup = MultiThreadedEventLoopGroup(numberOfThreads: 1)
@@ -2701,15 +2705,13 @@ final class WebBackendTests: XCTestCase {
 
     let second = KhorosWebServer()
     let secondRequest = WebLaunchRequest(
-      canonicalRoot: URL(
-        fileURLWithPath: "/tmp/mikrokhoros-web-second-\(UUID().uuidString)",
-        isDirectory: true
-      ),
+      canonicalRoot: isolatedWebRoot("second"),
       portSelection: .explicit(port)
     )
     do {
       try await second.serve(secondRequest) { _ in
         XCTFail("a colliding listener unexpectedly launched")
+        Task { await second.stop() }
       }
       XCTFail("a colliding listener unexpectedly succeeded")
     } catch let error as WebServingError {
@@ -2721,7 +2723,6 @@ final class WebBackendTests: XCTestCase {
 
     await first.stop()
     try await servingFirst.value
-    continuation.finish()
 
     let relaunched = Task {
       try await second.serve(secondRequest) { launchURL in
@@ -2745,10 +2746,7 @@ final class WebBackendTests: XCTestCase {
 
     let server = KhorosWebServer()
     let request = WebLaunchRequest(
-      canonicalRoot: URL(
-        fileURLWithPath: "/tmp/mikrokhoros-web-other-listener-\(UUID().uuidString)",
-        isDirectory: true
-      ),
+      canonicalRoot: isolatedWebRoot("other-listener"),
       portSelection: .explicit(port)
     )
 
@@ -2756,6 +2754,7 @@ final class WebBackendTests: XCTestCase {
     do {
       try await server.serve(request) { _ in
         XCTFail("a listener collision unexpectedly launched")
+        Task { await server.stop() }
       }
       XCTFail("a listener collision unexpectedly succeeded")
       servingError = nil
@@ -2912,15 +2911,9 @@ final class WebBackendTests: XCTestCase {
     let root = temporaryProductRoot("cancellation-insensitive-stream")
     let server = KhorosWebServer(webCapabilities: service)
     let request = WebLaunchRequest(canonicalRoot: root, portSelection: .available)
-    let (launches, continuation) = AsyncStream<URL>.makeStream()
-    let serving = Task {
-      try await server.serve(request) { continuation.yield($0) }
-    }
+    let (launch, serving) = try await startWebServer(server, request)
 
     do {
-      var iterator = launches.makeAsyncIterator()
-      let nextLaunch = await iterator.next()
-      let launch = try XCTUnwrap(nextLaunch)
       let port = try XCTUnwrap(launch.port)
       let streamBody = Data(#"{"operationID":"stream.fixture","fields":{}}"#.utf8)
       let streamRequest =
@@ -2959,10 +2952,8 @@ final class WebBackendTests: XCTestCase {
     } catch {
       await server.stop()
       _ = try? await serving.value
-      continuation.finish()
       throw error
     }
-    continuation.finish()
     try? FileManager.default.removeItem(at: root)
   }
 
@@ -2971,15 +2962,9 @@ final class WebBackendTests: XCTestCase {
     let root = temporaryProductRoot("cancellation-responsive-stream")
     let server = KhorosWebServer(webCapabilities: service)
     let request = WebLaunchRequest(canonicalRoot: root, portSelection: .available)
-    let (launches, continuation) = AsyncStream<URL>.makeStream()
-    let serving = Task {
-      try await server.serve(request) { continuation.yield($0) }
-    }
+    let (launch, serving) = try await startWebServer(server, request)
 
     do {
-      var iterator = launches.makeAsyncIterator()
-      let nextLaunch = await iterator.next()
-      let launch = try XCTUnwrap(nextLaunch)
       let port = try XCTUnwrap(launch.port)
       let streamBody = Data(#"{"operationID":"stream.infinite","fields":{}}"#.utf8)
       let streamRequest =
@@ -3005,11 +2990,9 @@ final class WebBackendTests: XCTestCase {
     } catch {
       await server.stop()
       _ = try? await serving.value
-      continuation.finish()
       try? FileManager.default.removeItem(at: root)
       throw error
     }
-    continuation.finish()
     try? FileManager.default.removeItem(at: root)
   }
 
@@ -3018,15 +3001,9 @@ final class WebBackendTests: XCTestCase {
     let root = temporaryProductRoot("stream-incomplete-next-message")
     let server = KhorosWebServer(webCapabilities: service)
     let request = WebLaunchRequest(canonicalRoot: root, portSelection: .available)
-    let (launches, continuation) = AsyncStream<URL>.makeStream()
-    let serving = Task {
-      try await server.serve(request) { continuation.yield($0) }
-    }
+    let (launch, serving) = try await startWebServer(server, request)
 
     do {
-      var iterator = launches.makeAsyncIterator()
-      let nextLaunch = await iterator.next()
-      let launch = try XCTUnwrap(nextLaunch)
       let port = try XCTUnwrap(launch.port)
       let streamBody = Data(#"{"operationID":"stream.fixture","fields":{}}"#.utf8)
       let streamRequest =
@@ -3058,10 +3035,8 @@ final class WebBackendTests: XCTestCase {
       await service.state.releaseProducer()
       await server.stop()
       _ = try? await serving.value
-      continuation.finish()
       throw error
     }
-    continuation.finish()
     try? FileManager.default.removeItem(at: root)
   }
 
@@ -3069,13 +3044,7 @@ final class WebBackendTests: XCTestCase {
     let server = KhorosWebServer()
     let root = temporaryProductRoot("keep-alive-stop")
     let request = WebLaunchRequest(canonicalRoot: root, portSelection: .available)
-    let (launches, continuation) = AsyncStream<URL>.makeStream()
-    let serving = Task {
-      try await server.serve(request) { continuation.yield($0) }
-    }
-    var iterator = launches.makeAsyncIterator()
-    let nextLaunch = await iterator.next()
-    let launch = try XCTUnwrap(nextLaunch)
+    let (launch, serving) = try await startWebServer(server, request)
     let port = try XCTUnwrap(launch.port)
 
     do {
@@ -3102,28 +3071,18 @@ final class WebBackendTests: XCTestCase {
     } catch {
       await server.stop()
       _ = try? await serving.value
-      continuation.finish()
       throw error
     }
-    continuation.finish()
     try? FileManager.default.removeItem(at: root)
   }
 
   func testLoopbackServerRejectsASecondStartWithoutReplacingTheActiveListener() async throws {
     let server = KhorosWebServer()
     let request = WebLaunchRequest(
-      canonicalRoot: URL(fileURLWithPath: "/tmp/mikrokhoros-web-loopback", isDirectory: true),
+      canonicalRoot: isolatedWebRoot("loopback"),
       portSelection: .available
     )
-    let (launches, launchContinuation) = AsyncStream<URL>.makeStream()
-    let serving = Task {
-      try await server.serve(request) { launchURL in
-        launchContinuation.yield(launchURL)
-      }
-    }
-    var iterator = launches.makeAsyncIterator()
-    let nextLaunch = await iterator.next()
-    let launchURL = try XCTUnwrap(nextLaunch)
+    let (launchURL, serving) = try await startWebServer(server, request)
     XCTAssertEqual(launchURL.host, "127.0.0.1")
 
     do {
@@ -3137,7 +3096,6 @@ final class WebBackendTests: XCTestCase {
 
     await server.stop()
     try await serving.value
-    launchContinuation.finish()
   }
 
   func testLoopbackServerJoinsOverlappingStopsBeforeReturningAndCanRestart() async throws {
@@ -3146,21 +3104,10 @@ final class WebBackendTests: XCTestCase {
       await gate.observe(event)
     })
     let request = WebLaunchRequest(
-      canonicalRoot: URL(
-        fileURLWithPath: "/tmp/mikrokhoros-web-joined-stop-\(UUID().uuidString)",
-        isDirectory: true
-      ),
+      canonicalRoot: isolatedWebRoot("joined-stop"),
       portSelection: .available
     )
-    let (launches, launchContinuation) = AsyncStream<URL>.makeStream()
-    let serving = Task {
-      try await server.serve(request) { launchURL in
-        launchContinuation.yield(launchURL)
-      }
-    }
-    var iterator = launches.makeAsyncIterator()
-    let firstLaunch = await iterator.next()
-    _ = try XCTUnwrap(firstLaunch)
+    let (_, serving) = try await startWebServer(server, request)
 
     let owningStop = Task { await server.stop() }
     await gate.waitUntilShutdownCompletionIsHeld()
@@ -3181,7 +3128,6 @@ final class WebBackendTests: XCTestCase {
     }
     try await restarted.value
     XCTAssertEqual(restartLaunches.value, 1)
-    launchContinuation.finish()
   }
 
   func testLoopbackServerDoesNotLaunchAfterStopWinsBeforeCallback() async throws {
@@ -3191,19 +3137,24 @@ final class WebBackendTests: XCTestCase {
       await gate.observe(event)
     })
     let request = WebLaunchRequest(
-      canonicalRoot: URL(
-        fileURLWithPath: "/tmp/mikrokhoros-web-suppressed-launch-\(UUID().uuidString)",
-        isDirectory: true
-      ),
+      canonicalRoot: isolatedWebRoot("suppressed-launch"),
       portSelection: .available
     )
     let serving = Task {
-      try await server.serve(request) { _ in
-        launches.record()
+      do {
+        try await server.serve(request) { _ in
+          launches.record()
+        }
+      } catch {
+        await gate.startupFailed()
+        throw error
       }
     }
 
-    await gate.waitUntilLaunchCallbackIsHeld()
+    guard await gate.waitUntilLaunchCallbackIsHeld() else {
+      try await serving.value
+      return XCTFail("server exited before launch")
+    }
     let stopping = Task { await server.stop() }
     await gate.waitUntilShutdownCompletionIsObserved()
     await stopping.value
@@ -3394,25 +3345,17 @@ final class WebBackendTests: XCTestCase {
     let root = temporaryProductRoot("real-socket")
     let server = KhorosWebServer(webCapabilities: webCapabilities)
     let request = WebLaunchRequest(canonicalRoot: root, portSelection: .available)
-    let (launches, continuation) = AsyncStream<URL>.makeStream()
-    let serving = Task {
-      try await server.serve(request) { continuation.yield($0) }
-    }
+    let (launch, serving) = try await startWebServer(server, request)
     do {
-      var iterator = launches.makeAsyncIterator()
-      let nextLaunch = await iterator.next()
-      let launch = try XCTUnwrap(nextLaunch)
       let port = try XCTUnwrap(launch.port)
       let result = try await operation(server, port)
       await server.stop()
       try await serving.value
-      continuation.finish()
       try? FileManager.default.removeItem(at: root)
       return result
     } catch {
       await server.stop()
       _ = try? await serving.value
-      continuation.finish()
       try? FileManager.default.removeItem(at: root)
       throw error
     }
@@ -3470,6 +3413,30 @@ final class WebBackendTests: XCTestCase {
   private struct DirectFixture {
     let router: KhorosWebRouter
     let layout: ProductLayout
+  }
+
+  private func isolatedWebRoot(_ label: String) -> URL {
+    let root = temporaryProductRoot(label)
+    addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+    return root
+  }
+
+  /// Close the launch stream even when the server throws before its callback.
+  /// Awaiting the task then reports the real startup error to XCTest.
+  private func startWebServer(
+    _ server: KhorosWebServer, _ request: WebLaunchRequest
+  ) async throws -> (URL, Task<Void, Error>) {
+    let (launches, continuation) = AsyncStream<URL>.makeStream()
+    let serving = Task {
+      defer { continuation.finish() }
+      try await server.serve(request) { continuation.yield($0) }
+    }
+    var iterator = launches.makeAsyncIterator()
+    guard let url = await iterator.next() else {
+      try await serving.value
+      throw CancellationError()
+    }
+    return (url, serving)
   }
 
   private func temporaryProductRoot(_ label: String) -> URL {
@@ -3797,6 +3764,7 @@ final class WebBackendTests: XCTestCase {
 
   private actor LoopbackLaunchGate {
     private var launchCallbackHeld = false
+    private var launchFailed = false
     private var launchCallbackReleased = false
     private var shutdownCompletionObserved = false
     private var launchCallbackWaiter: CheckedContinuation<Void, Never>?
@@ -3822,11 +3790,19 @@ final class WebBackendTests: XCTestCase {
       }
     }
 
-    func waitUntilLaunchCallbackIsHeld() async {
-      guard !launchCallbackHeld else { return }
-      await withCheckedContinuation { continuation in
-        launchCallbackWaiter = continuation
+    func startupFailed() {
+      launchFailed = true
+      launchCallbackWaiter?.resume()
+      launchCallbackWaiter = nil
+    }
+
+    func waitUntilLaunchCallbackIsHeld() async -> Bool {
+      if !launchCallbackHeld && !launchFailed {
+        await withCheckedContinuation { continuation in
+          launchCallbackWaiter = continuation
+        }
       }
+      return launchCallbackHeld
     }
 
     func waitUntilShutdownCompletionIsObserved() async {
