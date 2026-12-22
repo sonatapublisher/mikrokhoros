@@ -8,7 +8,8 @@ runtime and the capabilities available in the current source tree.
 ### Create your first world
 
 - [Build a world from scratch](README.md#make-a-world-from-scratch) on the
-  map or in the terminal. Place a sheet of paper and walk Mira into view.
+  map or in the terminal. Build a workshop where Mira can print a message
+  for Theo to read.
 - The new world dialog explains what each starting map contains. Run
   `khoros help init` and `khoros help world create` for setup examples.
 
@@ -38,8 +39,8 @@ runtime and the capabilities available in the current source tree.
 
 ### Installing and upgrading
 
-- Follow [two moves in a fresh world](README.md#start-a-local-world).
-  The same experiment runs in the CLI, the local browser and the tests.
+- Start with a [sample world](README.md#start-a-local-world), post a job on
+  its notice board and open the local map.
 - The PowerShell installer recognizes the SwiftPM Web `.resources` directory,
   checks ownership at its portable `.bundle` destination and rejects
   ambiguous builds before changing the existing installation.
