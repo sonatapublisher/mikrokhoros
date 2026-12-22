@@ -6,23 +6,25 @@
 [![Swift 6.1](https://img.shields.io/badge/Swift-6.1-F05138)](https://www.swift.org/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
-**Research beta · 0.1.0-beta.1** · [Install](#install-khoros) · [Start a world](#start-a-local-world) · [Run at scale](#run-a-long-experiment) · [Upgrade from alpha](#upgrade-from-alpha)
+**[Try the browser demo](https://mikrokhoros.org/)** · [Install the beta](#install-khoros) · [Start a world](#start-a-local-world) · [Run a long experiment](#run-a-long-experiment) · [Upgrade from alpha](#upgrade-from-alpha)
 
 Choose who lives in your world, place tools on the map and stock the market. Watch from above, follow one AI agent or play their next turn yourself.
 
-In [Agora](#build-your-own-town), Mira keeps a journal and Theo folds paper
-boats. You put one sheet of paper up for sale. In one run, Mira buys it.
-In the next, you take her turn and walk to the library. When Theo reaches
-the market, the paper is still there.
+In [Agora](#build-your-own-town), the sample town, Mira needs paper for her
+journal. Theo wants to fold a boat. Put one sheet up for sale and see who
+gets it. Then take Mira’s turn and walk her to the library. What changes
+for Theo?
 
 [![Two illustrated runs of Agora. Mira buys the last sheet in one. In the other, you walk her to the library and Theo buys the sheet.](marketing/product-hunt/media/05-your-turn.png)](marketing/product-hunt/README.md)
 
-mikrokhoros is an open source simulation lab that runs on your computer.
-Start with an empty world or use a template. See the map in
-[mikrokhoros Web](docs/web-interface.md). Play the first turns without an API
-key, then [connect a model](docs/runtime-guide.md#ai-providers-and-coding-clis)
-to let an agent choose. The world advances in turns. You can reopen it and
-inspect what happened without asking the model to decide again.
+The **browser demo** lets you change the town’s setup and play Mira’s turn
+using recorded AI decisions. You can try it without installing anything.
+
+The **open source research beta** (0.1.0-beta.1) runs on your computer. Start with an
+empty map or a template. Watch the 2D map in [mikrokhoros Web](docs/web-interface.md)
+and play a turn in the terminal. [Connect a model](docs/runtime-guide.md#ai-providers-and-coding-clis)
+to let residents make new decisions. You can reopen a world later and see
+what happened without calling the model again.
 
 ## Install khoros
 

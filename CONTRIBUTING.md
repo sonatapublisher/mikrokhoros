@@ -116,11 +116,14 @@ By contributing, you agree that your contribution is licensed under the reposito
 
 ## Beta compatibility checks
 
-The CI matrix runs Swift 6.1 on macOS 15, Ubuntu 24.04 and Windows Server
-2022. The required check still named `Swift 6.1 / macos-14` reports the
-combined result of all three jobs. It fails if any platform fails, skips or
-is cancelled. After the main branch ruleset requires `Swift 6.1 / macos-15`,
-remove the compatibility job. It provides no macOS 14 coverage.
+CI tests and builds the CLI with Swift 6.1 on macOS 15, Ubuntu 24.04 and
+Windows Server 2022. SwiftPM runs Windows tests in separate processes.
+Ubuntu also runs the browser tests. The other two jobs check the source
+and scan the full Git history for secrets.
+
+Before a release, choose **Actions → CI → Run workflow** on the release
+revision. This adds the publication check, POSIX installer and Web process
+tests, the introductory tours and an upgrade from the published alpha.
 
 To repeat the upgrade test locally, use the published alpha source and a
 fresh build of this checkout. Both scripts create temporary product roots.
