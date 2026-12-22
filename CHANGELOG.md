@@ -69,6 +69,8 @@ runtime and the capabilities available in the current source tree.
   generation. Duplicate provider requests for one agent are rejected.
   A redirected lease path or an invalid lease ID stops the request before
   the provider is contacted. The notification stays available for retry.
+- Short temporary filenames let the writer publish a journal page in a deep
+  Windows folder where the old staging path exceeded the system limit.
 - Long worlds now store immutable history pages beside an atomic head.
   Replay indexes operation identities, checks the full ordered history and
   preserves the last 10,000 activities for display. Existing worlds convert

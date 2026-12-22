@@ -4534,12 +4534,14 @@ public enum AtomicFileStore {
       try manager.createDirectory(at: directory, withIntermediateDirectories: true)
       return try withLock(lockURL) {
         try body { data in
+          // A page already has a 64-character name. Appending it to a
+          // staging name can exceed Windows path or POSIX component limits.
           let temporary = directory.appendingPathComponent(
-            ".\(url.lastPathComponent).\(InventoryIdentity.make()).tmp",
+            ".\(InventoryIdentity.make()).tmp",
             isDirectory: false
           )
+          try data.write(to: temporary, options: .withoutOverwriting)
           defer { try? manager.removeItem(at: temporary) }
-          try data.write(to: temporary, options: [])
           let handle = try FileHandle(forWritingTo: temporary)
           try handle.synchronize()
           try handle.close()
@@ -4602,21 +4604,31 @@ public enum AtomicFileStore {
     for _ in 0..<100 {
       do {
         try manager.createDirectory(at: url, withIntermediateDirectories: false)
-        let ownerURL = url.appendingPathComponent("owner", isDirectory: false)
-        do {
-          try Data(String(ProcessInfo.processInfo.processIdentifier).utf8).write(
-            to: ownerURL,
-            options: [.atomic]
-          )
-        } catch {
-          try? manager.removeItem(at: url)
-          throw error
-        }
-        acquired = true
-        break
       } catch {
         if Self.removeAbandonedLock(at: url) { continue }
         Thread.sleep(forTimeInterval: 0.05)
+        continue
+      }
+      do {
+        let ownerURL = url.appendingPathComponent("owner", isDirectory: false)
+        let owner = Data(String(ProcessInfo.processInfo.processIdentifier).utf8)
+        #if os(Windows)
+          // The lock directory name also contains the page digest. Stage
+          // beside it so Foundation never needs a long temp path inside it.
+          let marker = url.deletingLastPathComponent().appendingPathComponent(
+            ".\(InventoryIdentity.make()).pid", isDirectory: false
+          )
+          try owner.write(to: marker, options: .withoutOverwriting)
+          defer { try? manager.removeItem(at: marker) }
+          try manager.moveItem(at: marker, to: ownerURL)
+        #else
+          try owner.write(to: ownerURL, options: .atomic)
+        #endif
+        acquired = true
+        break
+      } catch {
+        try? manager.removeItem(at: url)
+        throw MikroKhorosError.persistence("could not publish the persistent state lock owner")
       }
     }
     guard acquired else {

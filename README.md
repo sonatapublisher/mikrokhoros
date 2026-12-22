@@ -265,6 +265,10 @@ Large messages and object state can reach a storage limit much sooner. Read
 the [measurements](docs/long-experiments.md#reference-runs) and
 [capacity limits](docs/long-experiments.md#capacity-and-costs) before sizing a run.
 
+On Windows, choose a short, private path for long experiments. The writer
+uses short temporary names. The full path to each history page and its lock
+still needs to fit the filesystem and operating system limits.
+
 ## Upgrade from alpha
 
 1. Let pending model calls finish, stop writers and back up the **whole

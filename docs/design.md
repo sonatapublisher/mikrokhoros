@@ -223,6 +223,12 @@ requires its complete page chain. Retention that removes an old report rebuilds
 the affected history in order. Collection after rollback, commit or deletion
 operates only on pages belonging to the corresponding world.
 
+Writers stage each replacement beside the destination using a short random
+filename independent of the destination name. On Windows the per-file lock
+also stages its process ID beside the lock directory, then moves the complete
+marker inside. This keeps temporary paths short even for a 64-digit journal
+page name. The final paths, lock names and on-disk format stay unchanged.
+
 Template preflight and application compare the sealed page digests and
 the complete mutable part of a segmented world. Edits to older reports
 also bind the revised event positions. An unchanged `init` can check the
