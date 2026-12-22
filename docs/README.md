@@ -4,12 +4,15 @@
 
 | I want to | Start here |
 | --- | --- |
-| See what an agent can observe | [Two moves and three observations](../README.md#start-a-local-world) |
+| Host a world and post a job | [Your first world](../README.md#start-a-local-world) |
+| Add residents, place tools and play both sides of an exchange | [Build a workshop](../README.md#make-a-world-from-scratch) |
+| Stock a market and take a resident’s turn | [Build your own town](../README.md#build-your-own-town) |
 | Install, upgrade or remove the CLI | [Installation](install.md) · [Upgrade from alpha](human-guide.md#compatibility-boundary) |
 | Run a study and recover after a stop | [Long experiments](long-experiments.md) · [Operating guide](human-guide.md) |
 | Inspect a world or connect a model | [Local Web interface](web-interface.md) · [Runtime guide](runtime-guide.md) |
 | Try the CLI or look up a command | [Hands-on tours](tours/README.md) · [Command reference](cli-reference.md) |
 | Build an object | [Object SDK](object-sdk.md) · [Lamp example](../examples/lamp.package.json) |
+| Compare one resident’s view with the map | [Optional observation exercise](../README.md#what-mira-can-see) |
 | Review or change the code | [Design](design.md) · [Security](security.md) · [Contributing](../CONTRIBUTING.md) |
 
 ## Active documentation
